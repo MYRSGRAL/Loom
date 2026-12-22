@@ -238,6 +238,8 @@ final class ChunkedKeyIndex {
     private var blocks: [Block] = []
     private var locations: [Value: KeyLocation] = [:]
     private var hasOriginalLayout = true
+    private var blockEnds: [Int] = []
+    private var blockPositions: [Int: Int] = [:]
     private var nextBlockId = 0
     private var duplicateCounts: [Value: Int] = [:]
     private var needsIndexRepair = false
@@ -280,23 +282,40 @@ final class ChunkedKeyIndex {
         }
         guard let location = locations[key] else { return nil }
         if hasOriginalLayout { return location.block * Self.blockSize + location.offset }
-        var offset = 0
-        var i = 0
-        while i < blocks.count {
-            let block = blocks[i]
-            if block.id == location.block {
-                if location.offset < block.keys.count, block.keys[location.offset] == key { return offset + location.offset }
-                var j = 0
-                while j < block.keys.count {
-                    if block.keys[j] == key { return offset + j }
-                    j += 1
-                }
-                return nil
-            }
-            offset += block.keys.count
-            i += 1
+        guard let i = position(ofBlock: location.block) else { return nil }
+        let keys = blocks[i].keys
+        let start = blockStart(i)
+        if location.offset < keys.count, keys[location.offset] == key { return start + location.offset }
+        guard let offset = keys.firstIndex(of: key) else { return nil }
+        return start + offset
+    }
+
+    private func position(ofBlock id: Int) -> Int? {
+        if id < blocks.count, blocks[id].id == id { return id }
+        if blockPositions.isEmpty {
+            for i in blocks.indices { blockPositions[blocks[i].id] = i }
         }
-        return nil
+        return blockPositions[id]
+    }
+
+    private func appendBlockEnd() {
+        blockEnds.append((blockEnds.last ?? 0) + blocks[blockEnds.count].keys.count)
+    }
+
+    private func blockStart(_ block: Int) -> Int {
+        while blockEnds.count < block { appendBlockEnd() }
+        return block == 0 ? 0 : blockEnds[block - 1]
+    }
+
+    private func blockContaining(_ index: Int) -> Int {
+        while blockEnds.count < blocks.count, (blockEnds.last ?? 0) <= index {
+            appendBlockEnd()
+        }
+        return blockEnds.indices.partitionPoint { blockEnds[$0] <= index }
+    }
+
+    private func invalidateEnds(from block: Int) {
+        if block < blockEnds.count { blockEnds.removeSubrange(block...) }
     }
 
     private func register(_ key: Value, at location: KeyLocation) {
@@ -327,13 +346,9 @@ final class ChunkedKeyIndex {
             register(key, at: KeyLocation(id, 0))
             return
         }
-        var remaining = index
-        var bi = 0
-        while bi + 1 < blocks.count && remaining > blocks[bi].keys.count {
-            remaining -= blocks[bi].keys.count
-            bi += 1
-        }
-        let pos = Swift.max(0, Swift.min(blocks[bi].keys.count, remaining))
+        let bi = index <= 0 ? 0 : Swift.min(blockContaining(index - 1), blocks.count - 1)
+        let pos = Swift.min(blocks[bi].keys.count, Swift.max(index, 0) - blockStart(bi))
+        invalidateEnds(from: bi)
         let bid = blocks[bi].id
         blocks[bi].keys.insert(key, at: pos)
         register(key, at: KeyLocation(bid, pos))
@@ -351,24 +366,21 @@ final class ChunkedKeyIndex {
             guard block < blocks.count, offset < blocks[block].keys.count else { return nil }
             return (block, offset)
         }
-        var remaining = index
-        var bi = 0
-        while bi < blocks.count && remaining >= blocks[bi].keys.count {
-            remaining -= blocks[bi].keys.count
-            bi += 1
-        }
+        let bi = blockContaining(index)
         guard bi < blocks.count else { return nil }
-        return (bi, remaining)
+        return (bi, index - blockStart(bi))
     }
 
     @inline(__always)
     private func removeKey(at index: Int) -> Value? {
         guard let location = locate(index) else { return nil }
         hasOriginalLayout = false
+        invalidateEnds(from: location.block)
         let removed = blocks[location.block].keys.remove(at: location.offset)
         unregister(removed)
         if blocks[location.block].keys.isEmpty && blocks.count > 1 {
             blocks.remove(at: location.block)
+            blockPositions.removeAll(keepingCapacity: true)
         }
         return removed
     }
@@ -398,6 +410,7 @@ final class ChunkedKeyIndex {
         let newId = nextBlockId
         nextBlockId += 1
         blocks.insert(Block(id: newId, keys: tail), at: bi + 1)
+        blockPositions.removeAll(keepingCapacity: true)
         for (offset, key) in tail.enumerated() {
             locations[key] = KeyLocation(newId, offset)
         }

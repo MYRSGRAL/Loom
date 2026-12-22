@@ -75,6 +75,41 @@ final class ListKeyIndexRecoveryTests: XCTestCase {
         }
     }
 
+    func testBlockPositionsSurviveRepeatedSplitsAndRemovalOfAnEarlierBlock() {
+        let size = ChunkedKeyIndex.blockSize
+        var keys = (0..<(5 * size)).map(Value.int)
+        let index = ChunkedKeyIndex(keys)
+
+        func checkPositions(line: UInt = #line) {
+            for position in keys.indices.reversed() {
+                XCTAssertEqual(index.index(of: keys[position]), position, line: line)
+            }
+        }
+
+        for round in 1...2 {
+            for i in 0..<size {
+                let key = Value.int(-round * size - i)
+                index.insert(key, at: size)
+                keys.insert(key, at: size)
+            }
+            checkPositions()
+        }
+        for _ in 0..<size {
+            index.remove(at: size)
+            keys.remove(at: size)
+        }
+        checkPositions()
+        let last = keys.count - 1
+        index.move(from: last, to: size - 1)
+        let moved = keys.removeLast()
+        keys.insert(moved, at: size - 1)
+        index.replace(at: 3 * size, with: moved)
+        XCTAssertTrue(index.hasDuplicates)
+        index.replace(at: 3 * size, with: .int(-1))
+        keys[3 * size] = .int(-1)
+        checkPositions()
+    }
+
     func testRepairsTheIndexAfterMoreThanOneDuplicateSetDisappears() {
         var keys = (0..<2000).map(Value.int)
         keys.insert(.int(1800), at: 20)

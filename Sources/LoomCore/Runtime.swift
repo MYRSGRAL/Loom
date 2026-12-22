@@ -3078,6 +3078,11 @@ public final class LoomRuntime {
         func itemKey(_ item: Value, _ index: Int) -> Value {
             extractor.key(of: item, index: index, eval: { x, locals in self.eval(x, locals) })
         }
+        func updateKey(_ key: Value, at index: Int, with item: Value) {
+            guard let keyIndex else { return }
+            let replacement = itemKey(item, index)
+            if replacement != key { keyIndex.replace(at: index, with: replacement) }
+        }
         func findIndex(key: Value, hint: Int?) -> Int? {
             if let h = hint, h >= 0, h < list.count, itemKey(list[h], h) == key { return h }
             if needsFullReconcile {
@@ -3202,7 +3207,7 @@ public final class LoomRuntime {
                     originalRows[idx] = old
                 }
                 list[idx] = record
-                keyIndex?.replace(at: idx, with: itemKey(record, idx))
+                updateKey(key, at: idx, with: record)
                 patchIndex?.replace(old: itemKey(old, idx), new: itemKey(record, idx), at: idx)
                 if !needsFullReconcile { resolved.append(.update(at: idx, item: record, changedFields: changedKeysList)) }
             case let .patch(key, fields, at):
@@ -3223,7 +3228,7 @@ public final class LoomRuntime {
                     originalRows[idx] = old
                 }
                 list[idx] = updated
-                keyIndex?.replace(at: idx, with: itemKey(updated, idx))
+                updateKey(key, at: idx, with: updated)
                 patchIndex?.replace(old: itemKey(old, idx), new: itemKey(updated, idx), at: idx)
                 if !needsFullReconcile { resolved.append(.update(at: idx, item: updated, changedFields: changedKeysList)) }
             }
