@@ -1634,11 +1634,20 @@ public final class LoomRuntime {
     private var markCounter: UInt32 = 0
     public var lazyAllowed = true
     public var rowHeightHint: ((_ list: Element, _ item: Value) -> CGFloat?)?
+    private struct ParkedLazyRow {
+        let element: Element
+        let stateRevision: UInt64
+    }
+
     private var lazyRowResources: LazyRowResources?
     private var lazyLists: [Element] = []
-    private var parkedLazyRows: [ObjectIdentifier: [Element]] = [:]
+    private var parkedLazyRows: [ObjectIdentifier: [ParkedLazyRow]] = [:]
     private var parkedLazyRowWindows: [ObjectIdentifier: Int] = [:]
     private let parkedLazyRowFloor = 16
+    private var parkedStateRevision: UInt64 = 0
+    private var slotChangeRevisions: [UInt64] = []
+    private var activeSlotChanges = SlotSet()
+    private var rebindingLazyRowDepth = 0
     private var storedLazyListGeneration = 0
     public var lazyListGeneration: Int { storedLazyListGeneration }
 
@@ -1893,11 +1902,11 @@ public final class LoomRuntime {
         dropGeometryTargets(in: row)
         let id = ObjectIdentifier(list)
         var pool = parkedLazyRows[id] ?? []
-        pool.append(row)
+        pool.append(ParkedLazyRow(element: row, stateRevision: parkedStateRevision))
         let limit = parkedLazyRowLimit(for: list)
         if pool.count > limit {
             let extra = pool.count - limit
-            for dropped in pool.prefix(extra) { discardNestedParkedLazyRows(dropped) }
+            for dropped in pool.prefix(extra) { discardNestedParkedLazyRows(dropped.element) }
             pool.removeFirst(extra)
         }
         parkedLazyRows[id] = pool
@@ -1931,18 +1940,28 @@ public final class LoomRuntime {
         let planned = plannedLazyRowStructure(list, node: node, item: item, index: index)
         let match: Int
         if let planned {
-            guard let found = pool.lastIndex(where: { lazyRowStructure($0) == planned }) else { return nil }
+            guard let found = pool.lastIndex(where: { lazyRowStructure($0.element) == planned }) else { return nil }
             match = found
         } else {
             match = pool.count - 1
         }
-        let row = pool.remove(at: match)
+        let parked = pool.remove(at: match)
         if pool.isEmpty { parkedLazyRows[id] = nil } else { parkedLazyRows[id] = pool }
-        rebindLazyRow(row, list: list, node: node, item: item, index: index)
-        return row
+        rebindLazyRow(parked, list: list, node: node, item: item, index: index)
+        return parked.element
     }
 
-    private func rebindLazyRow(_ row: Element, list: Element, node: Node, item: Value, index: Int) {
+    private func recordParkedSlotChanges(_ changed: SlotSet) {
+        guard !parkedLazyRows.isEmpty || rebindingLazyRowDepth > 0 else { return }
+        parkedStateRevision &+= 1
+        if slotChangeRevisions.isEmpty { slotChangeRevisions = [UInt64](repeating: 0, count: slots.count) }
+        for slot in changed.slots { slotChangeRevisions[slot] = parkedStateRevision }
+    }
+
+    private func rebindLazyRow(_ parked: ParkedLazyRow, list: Element, node: Node, item: Value, index: Int) {
+        rebindingLazyRowDepth += 1
+        defer { rebindingLazyRowDepth -= 1 }
+        let row = parked.element
         cancelParkedLazyRowRemoval(row)
         dropPendingRemoved(row)
         liveElements += lazyRowElementCount(row)
@@ -1957,9 +1976,25 @@ public final class LoomRuntime {
         prepareLazyRowResources(row, list: list, item: item)
         restoreParkedTooltips(row)
         restoreParkedPointerCensus(row)
-        Element.withEach(row.children) { child in
-            update(child, changed: SlotSet(), localsChanged: true)
+        var changed = changedSlots
+        changed.formUnion(activeSlotChanges)
+        if parked.stateRevision != parkedStateRevision {
+            for slot in row.subtreeDeps.slots where slot < slotChangeRevisions.count && slotChangeRevisions[slot] > parked.stateRevision {
+                changed.insert(slot)
+            }
         }
+        let savedFieldsKnown = fieldsKnown
+        let savedHasFlushListOps = hasFlushListOps
+        let savedLocal = localPatchLocal
+        fieldsKnown = false
+        hasFlushListOps = false
+        localPatchLocal = -1
+        Element.withEach(row.children) { child in
+            update(child, changed: changed, localsChanged: true)
+        }
+        fieldsKnown = savedFieldsKnown
+        hasFlushListOps = savedHasFlushListOps
+        localPatchLocal = savedLocal
         recomputeSubtree(row)
         refreshReboundLazyRow(row)
         row.invalidateSubtreeLayout()
@@ -4411,8 +4446,12 @@ public final class LoomRuntime {
                 hasFlushListOps = true
             }
             let saved = beginMarks()
+            let savedActiveSlotChanges = activeSlotChanges
+            activeSlotChanges.formUnion(changed)
             runSelectors(changed)
             update(root, changed: changed, localsChanged: false)
+            recordParkedSlotChanges(changed)
+            activeSlotChanges = savedActiveSlotChanges
             if hasFlushListOps {
                 hasFlushListOps = false
                 flushListOps.removeAll(keepingCapacity: true)
