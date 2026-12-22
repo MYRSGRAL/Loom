@@ -4,6 +4,67 @@ import LoomCore
 
 final class CompilerSymbolScanTests: XCTestCase {
 
+    func testHoverAndDefinitionFollowShadowedBindings() throws {
+        let source = """
+        state title: int = 1
+        component Badge(title: string) {
+            VStack {
+                Text(title + "/before")
+                VStack {
+                    let title =
+                        title + "/initializer"
+                    Text(title + "/inside")
+                }
+                Text(title + "/after")
+            }
+        }
+        VStack {
+            Badge(title: "parameter")
+            VStack {
+                let title = title + 1
+                Text(title)
+            }
+            Text(str(title))
+        }
+        """
+        let symbols = DocumentSymbols.scan(source)
+        XCTAssertEqual(symbols.locals.map(\.name), ["title", "title", "title"])
+        let text = source as NSString
+        let data = LoomCompletionData()
+        let identifierLength = "title".utf16.count
+        let nestedDeclaration = "title =\n"
+        for (reference, declaration, signature) in [
+            (#"title + "/before""#, "title: string", "let title: string"),
+            (#"title + "/initializer""#, "title: string", "let title: string"),
+            (#"title + "/inside""#, nestedDeclaration, "let title"),
+            (#"title + "/after""#, "title: string", "let title: string"),
+            ("title + 1", "title: int", "state title: int"),
+            ("title))", "title: int", "state title: int"),
+        ] {
+            let use = text.range(of: reference).location
+            let definition = text.range(of: declaration).location
+            let hover = try XCTUnwrap(LoomCompletion.documentation(source, at: use + 1, data: data), reference)
+            XCTAssertEqual(hover.range, NSRange(location: use, length: identifierLength), reference)
+            XCTAssertEqual(hover.doc.signature, signature, reference)
+            XCTAssertEqual(hover.doc.sourceLocation, .document(NSRange(location: definition, length: identifierLength)), reference)
+        }
+    }
+
+    func testHoverInIncompleteInitializerUsesOuterBinding() throws {
+        let source = """
+        state title: int = 1
+        VStack {
+            let title = title +
+            ¿
+        """
+        let text = source as NSString
+        let reference = text.range(of: "title +").location
+        let declaration = text.range(of: "title: int").location
+        let hover = try XCTUnwrap(LoomCompletion.documentation(source, at: reference + 1, data: LoomCompletionData()))
+        XCTAssertEqual(hover.doc.signature, "state title: int")
+        XCTAssertEqual(hover.doc.sourceLocation, .document(NSRange(location: declaration, length: "title".utf16.count)))
+    }
+
     func testLocalVisibilityAcrossCompletedNestedSiblingAndOpenScopes() throws {
         let source = """
         state entries: [string] = ["A"]
