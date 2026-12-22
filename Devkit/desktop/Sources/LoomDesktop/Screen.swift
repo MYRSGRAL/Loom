@@ -306,7 +306,7 @@ final class Screen: LoomRuntimeDelegate {
     }
 
     private func uncover(_ e: Element) {
-        type.spoilers.reveal(e, e.textRuns.string)
+        type.spoilers.reveal(e)
         var p: Element? = e
         while let x = p {
             if let action = x.style.onTextAction {
