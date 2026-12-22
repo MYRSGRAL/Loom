@@ -1,7 +1,7 @@
 import AppKit
 import LoomCore
 
-extension LoomView: LoomMenuPointHost {
+extension LoomView: @MainActor LoomMenuPointHost {
     func menuPointArguments(_ e: Element, _ event: NSEvent) -> [Value] {
         menuPointArguments(e, at: convert(event.locationInWindow, from: nil))
     }
