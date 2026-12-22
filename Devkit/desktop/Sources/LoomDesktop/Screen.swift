@@ -6,6 +6,7 @@ import LoomCore
 final class Screen: LoomRuntimeDelegate {
     private lazy var session = open()
     private lazy var focusedFieldSlot = document.slot(named: "$focusedField")
+    private lazy var hasFields = document.nodes.contains { Field.kinds.contains($0.kind) }
     private let document: Document
     private let state: [String: Value]
     private let libraries: LoomLibraries
@@ -201,7 +202,7 @@ final class Screen: LoomRuntimeDelegate {
             child.exit()
             hoveredChild = nil
         }
-        if hoveredChild == nil, pointer != nil { cursor() }
+        if hoveredChild == nil, let pointer { loom_cursor(cursor(at: pointer)) }
         publish()
         if parent == nil { describe() }
         let due = clock.next.map { max(0, $0 - time) }
@@ -306,8 +307,14 @@ final class Screen: LoomRuntimeDelegate {
         type.marks(e, at: local, slop: 1).lazy.compactMap(\.link).first
     }
 
+    private static func takesSpoilerHit(_ e: Element) -> Bool { enabledText(e) || interactive(e) }
+
     private func spoiler(at p: CGPoint) -> Element? {
-        guard let (e, local) = hit(p, { Self.enabledText($0) || Self.interactive($0) }), e.kind == .text,
+        spoiler(hit(runtime.root, p) { e, _ in Self.takesSpoilerHit(e) })
+    }
+
+    private func spoiler(_ target: (Element, CGPoint)?) -> Element? {
+        guard let (e, local) = target, e.kind == .text, !isBusy(e),
               type.marks(e, at: local).contains(where: { $0.spoiler && $0.shown == 0 }) else { return nil }
         return e
     }
@@ -334,24 +341,27 @@ final class Screen: LoomRuntimeDelegate {
         if let opened { opened(link) } else { loom_host_open_url(link) }
     }
 
-    private func cursor() {
-        guard let p = pointer else { return }
-        if painter.menu != nil { return loom_cursor(0) }
+    private static let cursorKinds: [String: UInt32] = ["pointer": 1, "hand": 1, "pointingHand": 1, "text": 2, "ibeam": 2, "iBeam": 2, "ew": 3, "resizeLeftRight": 3, "resizeHorizontal": 3, "resizeUpDown": 4, "resizeVertical": 4]
+
+    func cursor(at p: CGPoint) -> UInt32 {
+        if painter.menu != nil { return 0 }
+        let checkFields = hasFields
         var firstText: (Element, CGPoint)?
+        var spoilerTarget: (Element, CGPoint)?
         var name = ""
-        let field = hit(runtime.root, p) { e, local in
-            if Field.takes(e), !e.style.disabled { return true }
+        let resolved = hit(runtime.root, p) { e, local in
+            if checkFields, Field.takes(e), !e.style.disabled { return true }
             if firstText == nil, Self.enabledText(e) { firstText = (e, local) }
+            if spoilerTarget == nil, Self.takesSpoilerHit(e) { spoilerTarget = (e, local) }
             if name.isEmpty { name = e.style.cursor }
             if name.isEmpty, e.kind == .chartPreview, !e.style.disabled { name = ChartState.of(e).cursor(at: local, in: e.frame.size) }
-            return false
+            return !checkFields && !name.isEmpty && Self.cursorKinds[name] == 1
         }
-        if field != nil { return loom_cursor(2) }
-        if spoiler(at: p) != nil { return loom_cursor(1) }
-        if let (e, local) = firstText, link(e, at: local) != nil { return loom_cursor(1) }
-        if let (e, local) = firstText, name.isEmpty, e.style.selectable, type.placed(e).covers(local) { return loom_cursor(2) }
-        let kinds: [String: UInt32] = ["pointer": 1, "hand": 1, "pointingHand": 1, "text": 2, "ibeam": 2, "iBeam": 2, "ew": 3, "resizeLeftRight": 3, "resizeHorizontal": 3, "resizeUpDown": 4, "resizeVertical": 4]
-        loom_cursor(kinds[name] ?? 0)
+        if resolved != nil { return checkFields ? 2 : 1 }
+        if spoiler(spoilerTarget) != nil { return 1 }
+        if let (e, local) = firstText, link(e, at: local) != nil { return 1 }
+        if let (e, local) = firstText, name.isEmpty, e.style.selectable, type.placed(e).covers(local) { return 2 }
+        return Self.cursorKinds[name] ?? 0
     }
 
     private func hover(_ p: CGPoint?) {
