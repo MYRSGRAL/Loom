@@ -103,6 +103,14 @@ final class LinkScannerTests: XCTestCase {
         XCTAssertEqual(scanned("mailto:#tag@example.com"), [])
     }
 
+    func testInvalidMailtoKeepsAdjacentLinksOutsideItsBrackets() {
+        let address = "mailto:john#tag@example.com"
+        let url = "https://example.org"
+        for text in ["\(address)(\(url))", "[\(address)]\(url)", "{\(address)}\(url)"] {
+            XCTAssertEqual(scanned(text), [url], text)
+        }
+    }
+
     func testUnsupportedSchemesStayPlain() {
         for text in ["slack://open?x&example.com", "mongodb://a.com:27017,b.com:27017/db", "javascript://example.com"] {
             XCTAssertEqual(scanned(text), [], text)

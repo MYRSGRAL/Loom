@@ -44,7 +44,16 @@ enum LoomLinkScanner {
             } else if atom.upperBound < word.upperBound, units[atom.upperBound] == 58,
                       atom.count >= 6, text(units, (atom.upperBound - 6) ..< atom.upperBound) == "mailto" {
                 link = mailtoLink(units, at: atom.upperBound, before: word.upperBound)
-                if link == nil { return }
+                if link == nil {
+                    cursor = atom.upperBound + 1
+                    while cursor < word.upperBound {
+                        let unit = units[cursor]
+                        if unit == 40 || unit == 91 || unit == 123 || openingBracket(for: unit) != nil { break }
+                        cursor += 1
+                    }
+                    free = cursor
+                    continue
+                }
             } else if atom.upperBound < word.upperBound, units[atom.upperBound] == 64 {
                 link = mailLink(units, at: atom.upperBound, from: free, before: word.upperBound)
             } else {
