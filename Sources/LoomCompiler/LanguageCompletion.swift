@@ -240,6 +240,9 @@ struct DocumentSymbols {
                                 } else {
                                     k += 1
                                 }
+                                if k < closeIdx && tokens[k].kind == .symbol("=") {
+                                    k = LoomTokenScan.readDefaultValue(in: tokens, from: k + 1, source: ns).nextIndex
+                                }
                                 pendingParams.append((p, pType, pRange))
                                 while k < closeIdx && tokens[k].kind != .symbol(",") { k += 1 }
                             }
