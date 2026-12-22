@@ -31,6 +31,18 @@ private final class ManualClock {
 }
 
 final class TimeSourceTests: XCTestCase {
+    func testMediaTimeUsesUptimeInSeconds() throws {
+        let source = "import time\nstate sample = 0\non read { sample = time.media() }\nText(\"\")"
+        let document = try LoomCompiler.compile(source, libraries: .standard, trust: .app)
+        let runtime = LoomRuntime(document: document, libraries: .standard, trust: .app)
+        let before = Double(LoomTraceClock.uptimeNanoseconds()) / 1_000_000_000
+        XCTAssertTrue(runtime.handle("read", []))
+        let sample = try XCTUnwrap(runtime.value(of: "sample")?.asDouble)
+        let after = Double(LoomTraceClock.uptimeNanoseconds()) / 1_000_000_000
+        XCTAssertGreaterThanOrEqual(sample, before)
+        XCTAssertLessThanOrEqual(sample, after)
+    }
+
     func testTickCountsToItsLimitAndStops() throws {
         let clock = ManualClock()
         LoomStandardLibrary.clockFactory = clock.make
