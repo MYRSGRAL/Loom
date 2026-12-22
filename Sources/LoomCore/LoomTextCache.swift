@@ -37,6 +37,7 @@ struct LoomSearch {
                   let query = Operand(code[2]), query.isLoopInvariant(before: Int(item)),
                   case let .apply(fn, 2) = code[3], program.indices.contains(Int(fn)),
                   program[Int(fn)].code == LoomSearch.predicate else { return nil }
+            if case .constant = query { return nil }
             self.query = query
             if code.count == 4 {
                 fields = [first]

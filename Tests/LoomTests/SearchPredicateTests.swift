@@ -113,6 +113,28 @@ final class SearchPredicateTests: XCTestCase {
         XCTAssertEqual(tested, 2)
     }
 
+    func testEquivalentLiteralsWithDifferentByteCostsUseTheInterpreter() throws {
+        let composed = String(repeating: "é", count: 12)
+        let decomposed = String(repeating: "e\u{301}", count: 12)
+        let document = try LoomCompiler.compile("""
+        state rows = []
+        func matches(text, q) = q == "" || contains(lower(text), q)
+        VStack {
+            let hits = filter(rows, r => matches(r.text, "\(composed)") || matches(r.author, "\(decomposed)"))
+            Text(count(hits))
+        }
+        """)
+        let index = try XCTUnwrap(document.exprs.firstIndex { expr in
+            if case .each(.filter, _, _)? = expr.code.last { return true }
+            return false
+        })
+        let slots: [Value] = [.list([row(1, "")])]
+        var search = LoomSearch()
+        var work = 0
+        XCTAssertNil(search.eval(index, slots: slots, locals: .empty, program: document.exprs, work: &work))
+        XCTAssertEqual(work, 0)
+    }
+
     private func makeRuntime(
         _ rows: [Value],
         action: String = """
