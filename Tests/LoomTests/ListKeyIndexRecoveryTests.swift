@@ -3,6 +3,22 @@ import XCTest
 @testable import LoomCore
 
 final class ListKeyIndexRecoveryTests: XCTestCase {
+    func testHintRepairsExpressionKeyAfterEvaluationResumes() throws {
+        let document = try LoomCompiler.compile("""
+            state rows = []
+            ScrollView { List { for row in rows key row.id + 1 { Text(row.revision) } } }
+            """)
+        let row: Value = .record(["id": .int(1), "revision": .int(0)])
+        let runtime = LoomRuntime(document: document, initialState: ["rows": .list([row])], trust: .untrusted)
+        _ = runtime.flush()
+        runtime.storedExceeded = "frame instruction limit"
+        XCTAssertFalse(runtime.applyListOps("rows", [.patch(key: .int(2), fields: ["revision": .int(1)])]))
+        runtime.trust = .app
+        XCTAssertTrue(runtime.applyListOps("rows", [.patch(key: .int(2), fields: ["revision": .int(2)], at: 0)]))
+        XCTAssertTrue(runtime.applyListOps("rows", [.remove(key: .int(2))]))
+        XCTAssertEqual(runtime.value(of: "rows"), .list([]))
+    }
+
     func testFirstHostEditIndexesNestedKeysAcrossBlocksAndSubsequentRekeys() throws {
         let document = try LoomCompiler.compile("""
             state rows = []

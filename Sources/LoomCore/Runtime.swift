@@ -3078,10 +3078,11 @@ public final class LoomRuntime {
         func itemKey(_ item: Value, _ index: Int) -> Value {
             extractor.key(of: item, index: index, eval: { x, locals in self.eval(x, locals) })
         }
+        let evaluatesKey = if case .expr = extractor { true } else { false }
         func updateKey(_ key: Value, at index: Int, with item: Value) {
             guard let keyIndex else { return }
             let replacement = itemKey(item, index)
-            if replacement != key { keyIndex.replace(at: index, with: replacement) }
+            if evaluatesKey || replacement != key { keyIndex.replace(at: index, with: replacement) }
         }
         func findIndex(key: Value, hint: Int?) -> Int? {
             if let h = hint, h >= 0, h < list.count, itemKey(list[h], h) == key { return h }
