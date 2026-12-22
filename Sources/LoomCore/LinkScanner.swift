@@ -41,6 +41,10 @@ enum LoomLinkScanner {
             if hasSchemeMark(units, at: atom.upperBound, before: word.upperBound) {
                 link = schemeLink(units, atom, word)
                 if link == nil { return }
+            } else if atom.upperBound < word.upperBound, units[atom.upperBound] == 58,
+                      atom.count >= 6, text(units, (atom.upperBound - 6) ..< atom.upperBound) == "mailto" {
+                link = mailtoLink(units, at: atom.upperBound, before: word.upperBound)
+                if link == nil { return }
             } else if atom.upperBound < word.upperBound, units[atom.upperBound] == 64 {
                 link = mailLink(units, at: atom.upperBound, from: free, before: word.upperBound)
             } else {
@@ -67,11 +71,27 @@ enum LoomLinkScanner {
         var start = sign
         while start > limit, isMailUnit(units[start - 1]) { start -= 1 }
         while start < sign, !isHostUnit(units[start]), units[start] != 95 { start += 1 }
-        guard start < sign, units[sign - 1] != 46, sign + 1 < end, isHostUnit(units[sign + 1]),
-              let domain = domain(units, (sign + 1) ..< atomEnd(units, from: sign + 1, before: end)) else { return nil }
-        guard start - limit >= 7, text(units, (start - 7) ..< start) == "mailto:" else { return start ..< domain.upperBound }
+        guard start < sign, let domain = mailDomain(units, at: sign, before: end) else { return nil }
+        return start ..< domain.upperBound
+    }
+
+    private static func mailtoLink(_ units: [UInt16], at colon: Int, before end: Int) -> Range<Int>? {
+        let start = colon + 1
+        var sign = start
+        while sign < end, isMailUnit(units[sign]) {
+            guard units[sign] != 35 else { return nil }
+            sign += 1
+        }
+        guard start < sign, sign < end, units[sign] == 64,
+              isHostUnit(units[start]) || units[start] == 95 || units[start] == 37,
+              let domain = mailDomain(units, at: sign, before: end) else { return nil }
         let asks = domain.upperBound < end && units[domain.upperBound] == 63
-        return (start - 7) ..< (asks ? tailEnd(units, from: domain.upperBound, before: end) : domain.upperBound)
+        return (colon - 6) ..< (asks ? tailEnd(units, from: domain.upperBound, before: end) : domain.upperBound)
+    }
+
+    private static func mailDomain(_ units: [UInt16], at sign: Int, before end: Int) -> Range<Int>? {
+        guard units[sign - 1] != 46, sign + 1 < end, isHostUnit(units[sign + 1]) else { return nil }
+        return domain(units, (sign + 1) ..< atomEnd(units, from: sign + 1, before: end))
     }
 
     private static func hostLink(_ units: [UInt16], _ atom: Range<Int>, _ word: Range<Int>) -> Range<Int>? {

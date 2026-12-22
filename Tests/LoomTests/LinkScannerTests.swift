@@ -90,10 +90,17 @@ final class LinkScannerTests: XCTestCase {
         let address = "john#tag@example.com"
         let text = "\(address) #swift"
         XCTAssertEqual(scanned(text), [address])
-        XCTAssertEqual(scanned("mailto:\(address)?subject=hi."), ["mailto:\(address)?subject=hi"])
         #if !canImport(ObjectiveC)
         XCTAssertEqual(detected(text, hashtags: true), [address, "#swift"])
         #endif
+    }
+
+    func testMailtoRequiresAnEncodedHashInTheLocalPart() {
+        XCTAssertEqual(scanned("mailto:john%23tag@example.com?subject=hi."), ["mailto:john%23tag@example.com?subject=hi"])
+        XCTAssertEqual(scanned("mailto:%23john@example.com"), ["mailto:%23john@example.com"])
+        XCTAssertEqual(scanned("mailto:john#tag@example.com?subject=hi.test"), [])
+        XCTAssertEqual(scanned("MAILTO:john.com#tag@example.com https://example.com/#tag"), ["https://example.com/#tag"])
+        XCTAssertEqual(scanned("mailto:#tag@example.com"), [])
     }
 
     func testUnsupportedSchemesStayPlain() {
