@@ -135,6 +135,7 @@ def peer_preview(text):
 
 def closure(root: pathlib.Path, screens: dict[str, str]) -> dict[str, str]:
     found: dict[str, str] = {}
+    sources: dict[str, pathlib.Path] = {}
     queue = []
     for name, folder in screens.items():
         base = (root / folder).resolve()
@@ -142,14 +143,17 @@ def closure(root: pathlib.Path, screens: dict[str, str]) -> dict[str, str]:
         queue.append((base, path, path))
     while queue:
         folder, source, path = queue.pop()
-        if path.is_absolute() or ".." in path.parts:
-            continue
-        name = path.as_posix()
-        if name in found:
-            continue
         file = (folder / source).resolve()
         if not file.is_relative_to(folder) or file == folder:
             continue
+        name = path.as_posix()
+        if path.is_absolute() or ".." in path.parts:
+            raise ValueError(f"Импорт {name} выходит за каталог фикстур")
+        if name in sources:
+            if sources[name] != file:
+                raise ValueError(f"Два источника для {name}: {sources[name]} и {file}")
+            continue
+        sources[name] = file
         text = file.read_text(encoding="utf-8")
         found[name] = text
         parent = pathlib.PurePosixPath(file.parent.relative_to(folder))

@@ -73,3 +73,11 @@ class SyncFixturesTests(unittest.TestCase):
                     "shared.loom": 'Text("Real")',
                 },
             )
+            (screens / "alias.loom").symlink_to(real / "item.loom")
+            screen = screens / "sample.loom"
+            screen.write_text('import "./alias.loom"', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "shared.loom"):
+                closure(root, {"sample": "screens"})
+            screen.write_text(source + '\nimport "./shared.loom"', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "shared.loom"):
+                closure(root, {"sample": "screens"})
