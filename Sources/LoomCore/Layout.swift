@@ -662,7 +662,7 @@ public final class LayoutEngine {
             case .zstack:
                 childSize = self.size(c, inner)
             case .hstack, .button, .vstack:
-                if rowBaseline, size.width != e.measured.width || children.contains(where: { isFlexible($0, vertical: false) }) {
+                if rowBaseline, isFlexible(e, vertical: false) || children.contains(where: { isFlexible($0, vertical: false) }) {
                     return allocatedRowBaseline(e, children, inner, depth: depth).map { top + $0 }
                 }
                 if !e.baselineAligned {
@@ -688,18 +688,34 @@ public final class LayoutEngine {
         }
     }
 
+    private struct RowProposal: Hashable {
+        let row: ObjectIdentifier
+        let width: CGFloat
+        let height: CGFloat
+    }
+
+    private var baselineSlots: [RowProposal: [CGSize]]?
+
     private func allocatedRowBaseline(_ e: Element, _ children: [Element], _ inner: CGSize, depth: Int) -> CGFloat? {
-        var scratch = takeStackScratch(children.count)
-        defer { scratchBuffers.append(scratch) }
-        var range = MeasureWidthRange.exact
-        let spacing = e.storedStyle.spacing ?? (e.kind == .button ? 6 : 8)
-        _ = stack(e, children, inner, vertical: false, spacing: spacing, pass: .childSizes, origin: .zero,
-                  range: &range, sizes: &scratch.sizes, indices: &scratch.indices)
+        let key = RowProposal(row: ObjectIdentifier(e), width: inner.width, height: inner.height)
+        let sizes: [CGSize]
+        if let saved = baselineSlots?[key], saved.count == children.count {
+            sizes = saved
+        } else {
+            var scratch = takeStackScratch(children.count)
+            defer { scratchBuffers.append(scratch) }
+            var range = MeasureWidthRange.exact
+            let spacing = e.storedStyle.spacing ?? (e.kind == .button ? 6 : 8)
+            _ = stack(e, children, inner, vertical: false, spacing: spacing, pass: .childSizes, origin: .zero,
+                      range: &range, sizes: &scratch.sizes, indices: &scratch.indices)
+            sizes = Array(scratch.sizes.prefix(children.count))
+            baselineSlots?[key] = sizes
+        }
         let first = children.firstIndex { $0.storedStyle.alignSelfValue == nil } ?? 0
-        guard let baseline = firstBaseline(children[first], scratch.sizes[first], depth: depth + 1) else { return nil }
+        guard let baseline = firstBaseline(children[first], sizes[first], depth: depth + 1) else { return nil }
         var ascent = max(0, baseline)
         for i in children.indices where i != first && children[i].storedStyle.alignSelfValue == nil {
-            let size = scratch.sizes[i]
+            let size = sizes[i]
             ascent = max(ascent, firstBaseline(children[i], size, depth: depth + 1) ?? size.height)
         }
         return ascent
@@ -1292,6 +1308,9 @@ public final class LayoutEngine {
         guard !children.isEmpty else { return .zero }
         var scratch = takeStackScratch(children.count)
         defer { scratchBuffers.append(scratch) }
+        let startsBaselinePass = !vertical && e.baselineAligned && baselineSlots == nil
+        if startsBaselinePass { baselineSlots = [:] }
+        defer { if startsBaselinePass { baselineSlots = nil } }
         let pass: StackPass = place ? .place : .measure
         if vertical {
             return stack(e, children, inner, vertical: true, spacing: spacing, pass: pass, origin: origin, range: &range, sizes: &scratch.sizes, indices: &scratch.indices)
