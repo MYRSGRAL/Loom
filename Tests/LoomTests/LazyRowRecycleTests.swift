@@ -259,6 +259,244 @@ final class LazyRowRecycleTests: XCTestCase {
         XCTAssertEqual(freshRt.value(of: "name"), .string("new"))
     }
 
+    func testReboundRowReadsStateChangedWhileParked() throws {
+        let rt = try runtime("""
+        state draft = "old"
+        state title = "Old title"
+        state unrelated = false
+        ScrollView {
+            List {
+                for i in range(24) {
+                    VStack {
+                        Text(title)
+                        TextField("Message", text: $draft)
+                    }
+                }
+            }
+        }
+        """)
+        let rows = try list(rt)
+        let parked = try XCTUnwrap(rt.realize(rows, row: 0))
+        _ = rt.flush()
+        let text = try XCTUnwrap(first(.text, parked))
+        let field = try XCTUnwrap(first(.textField, parked))
+        XCTAssertEqual(text.style.text, "Old title")
+        XCTAssertEqual(field.style.text, "old")
+
+        rt.unrealize(rows, row: 0)
+        let beforeUnchanged = rt.stats.evaluations
+        let unchanged = try XCTUnwrap(rt.realize(rows, row: 1))
+        XCTAssertTrue(unchanged === parked)
+        let unchangedEvaluations = rt.stats.evaluations - beforeUnchanged
+        XCTAssertEqual(unchangedEvaluations, 1)
+
+        rt.unrealize(rows, row: 1)
+        rt.set("unrelated", .bool(true))
+        _ = rt.flush()
+        let beforeUnrelated = rt.stats.evaluations
+        let unrelated = try XCTUnwrap(rt.realize(rows, row: 2))
+        XCTAssertTrue(unrelated === parked)
+        XCTAssertEqual(rt.stats.evaluations - beforeUnrelated, unchangedEvaluations)
+
+        rt.unrealize(rows, row: 2)
+        rt.set("draft", .string("new"))
+        _ = rt.flush()
+        rt.set("title", .string("New title"))
+        _ = rt.flush()
+        XCTAssertNil(rows.lazyRows?[2])
+
+        let rebound = try XCTUnwrap(rt.realize(rows, row: 3))
+        XCTAssertTrue(rebound === parked)
+        XCTAssertTrue(first(.text, rebound) === text)
+        XCTAssertTrue(first(.textField, rebound) === field)
+        XCTAssertEqual(text.style.text, "New title")
+        XCTAssertEqual(field.style.text, "new")
+    }
+
+    func testReboundRowReadsStateDuringFlush() throws {
+        let rt = try runtime("""
+        state items = []
+        state draft = "old"
+        state title = "Old title"
+        VStack {
+            ScrollView {
+                List {
+                    for item in items { Text(item) }
+                }
+            }
+            ScrollView {
+                List {
+                    for i in range(24) {
+                        VStack {
+                            Text(title)
+                            TextField("Message", text: $draft)
+                        }
+                    }
+                }
+            }
+        }
+        """)
+        let heights = try list(rt)
+        let rows = try XCTUnwrap(rt.lazyForEaches.dropFirst().first)
+        let parked = try XCTUnwrap(rt.realize(rows, row: 0))
+        _ = rt.flush()
+        var rebound: Element?
+        rt.rowHeightHint = { [weak rt] list, _ in
+            if list === heights, rebound == nil, let rt {
+                rt.unrealize(rows, row: 0)
+                rt.set("draft", .string("new"))
+                rebound = rt.realize(rows, row: 1)
+                XCTAssertEqual(rebound.flatMap { self.first(.text, $0) }?.style.text, "New title")
+                XCTAssertEqual(rebound.flatMap { self.first(.textField, $0) }?.style.text, "new")
+            }
+            return nil
+        }
+        rt.set("items", .list([.string("item")]))
+        rt.set("title", .string("New title"))
+        _ = rt.flush()
+        XCTAssertTrue(rebound === parked)
+    }
+
+    func testReboundRowReadsStateFlushedWhileUpdatingChildren() throws {
+        let rt = try runtime("""
+        state items = []
+        state draft = "old"
+        List {
+            for i in range(24) {
+                VStack {
+                    TextField("Before", text: $draft)
+                    ScrollView {
+                        List {
+                            for item in items { Text(item) }
+                        }
+                    }
+                    TextField("After", text: $draft)
+                }
+            }
+        }
+        """)
+        let rows = try list(rt)
+        let parked = try XCTUnwrap(rt.realize(rows, row: 0))
+        let inner = try XCTUnwrap(first(.forEach, parked))
+        XCTAssertTrue(inner.isLazy)
+        _ = rt.flush()
+        rt.unrealize(rows, row: 0)
+        rt.set("items", .list([.string("item")]))
+        _ = rt.flush()
+
+        var hints = 0
+        rt.rowHeightHint = { [weak rt] list, _ in
+            if list === inner {
+                hints += 1
+                if hints == 1 {
+                    rt?.set("draft", .string("new"))
+                    _ = rt?.flush()
+                }
+            }
+            return nil
+        }
+        let rebound = try XCTUnwrap(rt.realize(rows, row: 1))
+        XCTAssertTrue(rebound === parked)
+        XCTAssertEqual(inner.rowCount, 1)
+        XCTAssertEqual(hints, 1)
+        let fields = try XCTUnwrap(rebound.children.first).children.filter { $0.kind == .textField }
+        XCTAssertEqual(fields.map { $0.style.text }, ["new", "new"])
+    }
+
+    func testReboundRowDoesNotReplayActiveListMove() throws {
+        let rt = try runtime("""
+        state items = []
+        state nested = []
+        VStack {
+            ScrollView {
+                List {
+                    for item in items { Text(item) }
+                }
+            }
+            ScrollView {
+                List {
+                    for i in range(24) {
+                        VStack {
+                            for item in nested key item.id { Text(item.id) }
+                        }
+                    }
+                }
+            }
+        }
+        """, state: ["nested": .list(["a", "b", "c"].map { .record(["id": .string($0)]) })])
+        let heights = try list(rt)
+        let rows = try XCTUnwrap(rt.lazyForEaches.dropFirst().first)
+        let parked = try XCTUnwrap(rt.realize(rows, row: 0))
+        let nested = try XCTUnwrap(first(.forEach, parked))
+        XCTAssertFalse(nested.isLazy)
+        _ = rt.flush()
+        rt.unrealize(rows, row: 0)
+        let expected: [Value] = [.string("b"), .string("c"), .string("a")]
+        var rebound: Element?
+        rt.rowHeightHint = { [weak rt] list, _ in
+            if list === heights, rebound == nil {
+                rebound = rt?.realize(rows, row: 1)
+                XCTAssertEqual(nested.children.map(\.key), expected)
+            }
+            return nil
+        }
+        XCTAssertTrue(rt.applyListOps("nested", [.move(key: .string("a"), to: 2, from: 0)]))
+        rt.set("items", .list([.string("item")]))
+        _ = rt.flush()
+        XCTAssertTrue(rebound === parked)
+        XCTAssertEqual(nested.children.map(\.key), expected)
+    }
+
+    func testReboundRowDoesNotReplayPendingListMove() throws {
+        let rt = try runtime("""
+        state nested = []
+        List {
+            for i in range(24) {
+                VStack {
+                    for item in nested key item.id { Text(item.id) }
+                }
+            }
+        }
+        """, state: ["nested": .list(["a", "b", "c"].map { .record(["id": .string($0)]) })])
+        let rows = try list(rt)
+        let parked = try XCTUnwrap(rt.realize(rows, row: 0))
+        let nested = try XCTUnwrap(first(.forEach, parked))
+        _ = rt.flush()
+        XCTAssertTrue(rt.applyListOps("nested", [.move(key: .string("a"), to: 2, from: 0)]))
+        rt.unrealize(rows, row: 0)
+        let rebound = try XCTUnwrap(rt.realize(rows, row: 1))
+        XCTAssertTrue(rebound === parked)
+        let expected: [Value] = [.string("b"), .string("c"), .string("a")]
+        XCTAssertEqual(nested.children.map(\.key), expected)
+        _ = rt.flush()
+        XCTAssertEqual(nested.children.map(\.key), expected)
+    }
+
+    func testReboundRowReadsStateFlushedByResourceRetirement() throws {
+        let rt = try runtime("""
+        state draft = "old"
+        List {
+            for i in range(24) key i {
+                TextField("Message", text: $draft)
+            }
+        }
+        """)
+        let rows = try list(rt)
+        XCTAssertTrue(rt.bindLazyRowResources(to: rows, prepare: { _, _ in }, retire: { [weak rt] _ in
+            rt?.set("draft", .string("new"))
+            _ = rt?.flush()
+        }))
+        let parked = try XCTUnwrap(rt.realize(rows, row: 0))
+        let field = try XCTUnwrap(first(.textField, parked))
+        _ = rt.flush()
+        XCTAssertEqual(field.style.text, "old")
+
+        rt.unrealize(rows, row: 0)
+        let rebound = try XCTUnwrap(rt.realize(rows, row: 1))
+        XCTAssertTrue(rebound === parked)
+        XCTAssertEqual(field.style.text, "new")
+    }
+
     func testSelectorsUseReboundLocals() throws {
         let source = """
         state rows = []
