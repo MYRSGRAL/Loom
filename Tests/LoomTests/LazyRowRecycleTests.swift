@@ -357,6 +357,121 @@ final class LazyRowRecycleTests: XCTestCase {
         XCTAssertTrue(rebound === parked)
     }
 
+    func testReboundRowReadsStateFlushedWhileUpdatingChildren() throws {
+        let rt = try runtime("""
+        state items = []
+        state draft = "old"
+        List {
+            for i in range(24) {
+                VStack {
+                    TextField("Before", text: $draft)
+                    ScrollView {
+                        List {
+                            for item in items { Text(item) }
+                        }
+                    }
+                    TextField("After", text: $draft)
+                }
+            }
+        }
+        """)
+        let rows = try list(rt)
+        let parked = try XCTUnwrap(rt.realize(rows, row: 0))
+        let inner = try XCTUnwrap(first(.forEach, parked))
+        XCTAssertTrue(inner.isLazy)
+        _ = rt.flush()
+        rt.unrealize(rows, row: 0)
+        rt.set("items", .list([.string("item")]))
+        _ = rt.flush()
+
+        var hints = 0
+        rt.rowHeightHint = { [weak rt] list, _ in
+            if list === inner {
+                hints += 1
+                if hints == 1 {
+                    rt?.set("draft", .string("new"))
+                    _ = rt?.flush()
+                }
+            }
+            return nil
+        }
+        let rebound = try XCTUnwrap(rt.realize(rows, row: 1))
+        XCTAssertTrue(rebound === parked)
+        XCTAssertEqual(inner.rowCount, 1)
+        XCTAssertEqual(hints, 1)
+        let fields = try XCTUnwrap(rebound.children.first).children.filter { $0.kind == .textField }
+        XCTAssertEqual(fields.map { $0.style.text }, ["new", "new"])
+    }
+
+    func testReboundRowDoesNotReplayActiveListMove() throws {
+        let rt = try runtime("""
+        state items = []
+        state nested = []
+        VStack {
+            ScrollView {
+                List {
+                    for item in items { Text(item) }
+                }
+            }
+            ScrollView {
+                List {
+                    for i in range(24) {
+                        VStack {
+                            for item in nested key item.id { Text(item.id) }
+                        }
+                    }
+                }
+            }
+        }
+        """, state: ["nested": .list(["a", "b", "c"].map { .record(["id": .string($0)]) })])
+        let heights = try list(rt)
+        let rows = try XCTUnwrap(rt.lazyForEaches.dropFirst().first)
+        let parked = try XCTUnwrap(rt.realize(rows, row: 0))
+        let nested = try XCTUnwrap(first(.forEach, parked))
+        XCTAssertFalse(nested.isLazy)
+        _ = rt.flush()
+        rt.unrealize(rows, row: 0)
+        let expected: [Value] = [.string("b"), .string("c"), .string("a")]
+        var rebound: Element?
+        rt.rowHeightHint = { [weak rt] list, _ in
+            if list === heights, rebound == nil {
+                rebound = rt?.realize(rows, row: 1)
+                XCTAssertEqual(nested.children.map(\.key), expected)
+            }
+            return nil
+        }
+        XCTAssertTrue(rt.applyListOps("nested", [.move(key: .string("a"), to: 2, from: 0)]))
+        rt.set("items", .list([.string("item")]))
+        _ = rt.flush()
+        XCTAssertTrue(rebound === parked)
+        XCTAssertEqual(nested.children.map(\.key), expected)
+    }
+
+    func testReboundRowDoesNotReplayPendingListMove() throws {
+        let rt = try runtime("""
+        state nested = []
+        List {
+            for i in range(24) {
+                VStack {
+                    for item in nested key item.id { Text(item.id) }
+                }
+            }
+        }
+        """, state: ["nested": .list(["a", "b", "c"].map { .record(["id": .string($0)]) })])
+        let rows = try list(rt)
+        let parked = try XCTUnwrap(rt.realize(rows, row: 0))
+        let nested = try XCTUnwrap(first(.forEach, parked))
+        _ = rt.flush()
+        XCTAssertTrue(rt.applyListOps("nested", [.move(key: .string("a"), to: 2, from: 0)]))
+        rt.unrealize(rows, row: 0)
+        let rebound = try XCTUnwrap(rt.realize(rows, row: 1))
+        XCTAssertTrue(rebound === parked)
+        let expected: [Value] = [.string("b"), .string("c"), .string("a")]
+        XCTAssertEqual(nested.children.map(\.key), expected)
+        _ = rt.flush()
+        XCTAssertEqual(nested.children.map(\.key), expected)
+    }
+
     func testReboundRowReadsStateFlushedByResourceRetirement() throws {
         let rt = try runtime("""
         state draft = "old"

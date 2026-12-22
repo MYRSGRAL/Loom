@@ -67,7 +67,7 @@ struct PendingListOpBatch {
     let oldCount: Int
     var ops: [ResolvedListOp]
     var structural: Bool
-    var rekeyedLists: Set<ObjectIdentifier>
+    var listsRequiringReconcile: Set<ObjectIdentifier> = []
 }
 
 enum ListKeyExtractor: Hashable {

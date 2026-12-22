@@ -11,7 +11,7 @@ final class ProjectionShiftTests: XCTestCase {
         let source: [Value] = [.int(2), .int(4)]
         var projection = try XCTUnwrap(ListProjection(operation: .filter, source: source, overhead: VM.stepLimit - 18, evaluate: evaluate))
         let inserts = [7, 2, 3].map { ResolvedListOp.insert(at: 1, item: .int($0)) }
-        let page = PendingListOpBatch(oldCount: 2, ops: inserts, structural: true, rekeyedLists: [])
+        let page = PendingListOpBatch(oldCount: 2, ops: inserts, structural: true)
         var evaluated = [Value]()
         let result = try XCTUnwrap(projection.apply(page, to: source, source: [2, 3, 2, 7, 4]) { item in
             evaluated.append(item)
@@ -19,10 +19,10 @@ final class ProjectionShiftTests: XCTestCase {
         })
         XCTAssertEqual(evaluated, [.int(7), .int(2), .int(3)])
         XCTAssertEqual(result, [.int(2), .int(2), .int(4)])
-        let removal = PendingListOpBatch(oldCount: 5, ops: [.remove(at: 1), .remove(at: 1)], structural: true, rekeyedLists: [])
+        let removal = PendingListOpBatch(oldCount: 5, ops: [.remove(at: 1), .remove(at: 1)], structural: true)
         XCTAssertEqual(projection.apply(removal, to: result, source: [2, 7, 4], evaluate: evaluate), source)
         let overBudget = PendingListOpBatch(oldCount: 3, ops: [.insert(at: 0, item: .int(2)), .insert(at: 1, item: .int(4))],
-                                            structural: true, rekeyedLists: [])
+                                            structural: true)
         XCTAssertNil(projection.apply(overBudget, to: source, source: [2, 4, 2, 7, 4], evaluate: evaluate))
     }
 
@@ -44,7 +44,7 @@ final class ProjectionShiftTests: XCTestCase {
                 let inserts = inputs.enumerated().map { index, value in
                     ResolvedListOp.insert(at: reverse ? start : start + index, item: value)
                 }
-                let batch = PendingListOpBatch(oldCount: source.count, ops: inserts, structural: true, rekeyedLists: [])
+                let batch = PendingListOpBatch(oldCount: source.count, ops: inserts, structural: true)
                 var seen: [Value] = []
                 var expanded = source
                 expanded.insert(contentsOf: page, at: start)
@@ -57,10 +57,10 @@ final class ProjectionShiftTests: XCTestCase {
                 let removals = page.indices.map { i in
                     ResolvedListOp.remove(at: reverse ? start + page.count - 1 - i : start)
                 }
-                let remove = PendingListOpBatch(oldCount: expanded.count, ops: removals, structural: true, rekeyedLists: [])
+                let remove = PendingListOpBatch(oldCount: expanded.count, ops: removals, structural: true)
                 XCTAssertEqual(projection.apply(remove, to: rows, source: source, evaluate: evaluate), ordered(source))
                 XCTAssertEqual(projection.apply(batch, to: ordered(source), source: expanded, evaluate: evaluate), rows)
-                let over = PendingListOpBatch(oldCount: expanded.count, ops: inserts, structural: true, rekeyedLists: [])
+                let over = PendingListOpBatch(oldCount: expanded.count, ops: inserts, structural: true)
                 XCTAssertNil(projection.apply(over, to: rows, source: expanded + page, evaluate: evaluate))
             }
         }
@@ -80,7 +80,7 @@ final class ProjectionShiftTests: XCTestCase {
                     let item = source.remove(at: from)
                     source.insert(item, at: to)
                     let move = ResolvedListOp.move(from: from, to: to, key: item)
-                    let batch = PendingListOpBatch(oldCount: source.count, ops: [move], structural: true, rekeyedLists: [])
+                    let batch = PendingListOpBatch(oldCount: source.count, ops: [move], structural: true)
                     rows = try XCTUnwrap(projection.apply(batch, to: rows, source: source) { _ in
                         XCTFail("Moving a row should reuse its key")
                         return nil
@@ -144,7 +144,7 @@ final class ProjectionShiftTests: XCTestCase {
             for index in 0..<72 { update(index, .int(100 + index)) }
             update(8, transient)
             update(8, .int(0))
-            let batch = PendingListOpBatch(oldCount: source.count, ops: writes, structural: false, rekeyedLists: [])
+            let batch = PendingListOpBatch(oldCount: source.count, ops: writes, structural: false)
             var evaluated = [Value]()
             let result = projection.apply(batch, to: source, source: next) {
                 evaluated.append($0)
@@ -154,7 +154,7 @@ final class ProjectionShiftTests: XCTestCase {
                 XCTAssertEqual(result, next.sorted { $0.asInt! < $1.asInt! })
                 XCTAssertEqual(evaluated, (100..<172).map(Value.int) + [transient, .int(0)])
                 update(8, .int(-1))
-                let over = PendingListOpBatch(oldCount: source.count, ops: writes, structural: false, rekeyedLists: [])
+                let over = PendingListOpBatch(oldCount: source.count, ops: writes, structural: false)
                 var overBudget = initial
                 XCTAssertNil(overBudget.apply(over, to: source, source: next, evaluate: evaluate))
             } else {
