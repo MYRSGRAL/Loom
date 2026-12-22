@@ -182,7 +182,7 @@ enum LoomLinkScanner {
 
     private static func isMailUnit(_ unit: UInt16) -> Bool {
         switch unit {
-        case 37, 38, 39, 43, 45, 46, 95: return true
+        case 35, 37, 38, 39, 43, 45, 46, 95: return true
         default: return unit < 0x2E80 && isHostUnit(unit)
         }
     }

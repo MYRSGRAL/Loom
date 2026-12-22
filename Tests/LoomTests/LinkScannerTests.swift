@@ -86,6 +86,16 @@ final class LinkScannerTests: XCTestCase {
         for (text, expected) in cases { XCTAssertEqual(scanned(text), expected, text) }
     }
 
+    func testHashInMailLocalPartKeepsAdjacentHashtagSeparate() {
+        let address = "john#tag@example.com"
+        let text = "\(address) #swift"
+        XCTAssertEqual(scanned(text), [address])
+        XCTAssertEqual(scanned("mailto:\(address)?subject=hi."), ["mailto:\(address)?subject=hi"])
+        #if !canImport(ObjectiveC)
+        XCTAssertEqual(detected(text, hashtags: true), [address, "#swift"])
+        #endif
+    }
+
     func testUnsupportedSchemesStayPlain() {
         for text in ["slack://open?x&example.com", "mongodb://a.com:27017,b.com:27017/db", "javascript://example.com"] {
             XCTAssertEqual(scanned(text), [], text)
