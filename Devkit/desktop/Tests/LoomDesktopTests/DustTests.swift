@@ -60,6 +60,40 @@ final class DustTests: XCTestCase {
         XCTAssertEqual(events, ["action reveal spoiler", "link https://example.com"])
     }
 
+    func testALinkConcealedDuringAPressNeedsANewClickToReveal() throws {
+        let source = """
+        state message = "[MMMM](https://example.com)"
+        VStack {
+            Text(message).markdown(.rich).font(size: 40).frame(width: 300, height: 100).textAlign(.center)
+                .onTextAction { emit("action", phase, id) }.onLink { emit("link", url) }
+        }
+        """
+        let screen = try Screen(document: LoomCompiler.compile(source), title: "", size: size, state: [:])
+        screen.type.rects = { _, _, _ in [CGRect(x: 100, y: -50, width: 100, height: 101)] }
+        var events: [String] = []
+        screen.emitted = { name, arguments in
+            events.append(([name] + arguments.map(\.text)).joined(separator: " "))
+            return true
+        }
+        screen.frame(size, scale: 1, time: 0)
+        click(screen, middle)
+        XCTAssertEqual(events, ["link https://example.com"])
+        events = []
+
+        screen.down(middle, button: 0, clicks: 1, modifiers: 0)
+        screen.change(0) { $0.set("message", .string("||[MMMM](https://example.com)||")) }
+        screen.frame(size, scale: 1, time: 1)
+        screen.up(middle, button: 0, clicks: 1, modifiers: 0)
+        XCTAssertEqual(events, [])
+        events = []
+
+        click(screen, middle)
+        XCTAssertEqual(events, ["action reveal spoiler"])
+        screen.frame(size, scale: 1, time: 2)
+        click(screen, middle)
+        XCTAssertEqual(events, ["action reveal spoiler", "link https://example.com"])
+    }
+
     func testReplacingTextConcealsTheReturningSpoiler() throws {
         let source = """
         state message = "||MMMM||"

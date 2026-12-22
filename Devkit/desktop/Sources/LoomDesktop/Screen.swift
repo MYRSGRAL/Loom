@@ -25,6 +25,7 @@ final class Screen: LoomRuntimeDelegate {
     private var pointer: CGPoint?
     private var hoverTarget: Element?
     private weak var pressedSpoiler: Element?
+    private var pressedLink: (Element, String)?
     var files: [String] = []
     private var dropTargets: [Element] = []
     private var pressStart = CGPoint.zero
@@ -339,7 +340,7 @@ final class Screen: LoomRuntimeDelegate {
 
     private func link(_ e: Element, at local: CGPoint) -> String? {
         guard e.kind == .text else { return nil }
-        return type.marks(e, at: local, slop: 1).lazy.compactMap(\.link).first
+        return type.marks(e, at: local, slop: 1).lazy.filter { $0.shown > 0 }.compactMap(\.link).first
     }
 
     private func link(at p: CGPoint) -> (Element, String)? {
@@ -475,6 +476,7 @@ final class Screen: LoomRuntimeDelegate {
             painter.selection = selection
             if !selection.range.isEmpty {
                 painter.pressed = nil
+                pressedLink = nil
                 release(at: p)
             }
         }
@@ -538,6 +540,7 @@ final class Screen: LoomRuntimeDelegate {
     }
 
     func down(_ p: CGPoint, button: UInt32, clicks: Int, modifiers: UInt32, keepingFocus: Bool? = nil) {
+        if button == 0 { pressedLink = nil }
         tooltips.dismiss()
         if let menu = painter.menu {
             pressStart = p
@@ -572,7 +575,8 @@ final class Screen: LoomRuntimeDelegate {
             return resign()
         }
         if select(p, clicks: clicks, extending: modifiers & 1 != 0) { return resign() }
-        if !selectingText, link(at: p) == nil { grab(at: p) }
+        pressedLink = link(at: p)
+        if !selectingText, pressedLink == nil { grab(at: p) }
         guard let (e, local) = hit(p, Self.interactive) else {
             resign()
             return
@@ -630,7 +634,7 @@ final class Screen: LoomRuntimeDelegate {
             pressing = e
             press(e, true, at: p)
         }
-        if let action = e.style.onLongPress, link(at: p) == nil {
+        if let action = e.style.onLongPress, pressedLink == nil {
             longPress = clock.schedule(e.style.longPressDelay ?? 0.35) { [weak self, weak e] in
                 guard let self, let e, self.painter.pressed === e else { return }
                 self.painter.pressed = nil
@@ -642,6 +646,8 @@ final class Screen: LoomRuntimeDelegate {
     }
 
     func up(_ p: CGPoint, button: UInt32, clicks: Int, modifiers: UInt32) {
+        let linkOnPress = pressedLink
+        if button == 0 { pressedLink = nil }
         if let menu = painter.menu {
             if menu.frame.contains(pressStart) || hypot(p.x - pressStart.x, p.y - pressStart.y) > 4, let command = menu.command(at: p) { choose(command) }
             return
@@ -674,9 +680,9 @@ final class Screen: LoomRuntimeDelegate {
             if let (e, local) = hit(p, Self.interactive), e === pressed, clears(e, at: local) { cancelSearch(e) }
             return
         }
-        if hypot(p.x - pressStart.x, p.y - pressStart.y) < 4,
-           let (e, target) = link(at: p) {
-            if clicks == 1 { open(e, target) }
+        if let (e, target) = linkOnPress {
+            if clicks == 1, hypot(p.x - pressStart.x, p.y - pressStart.y) < 4,
+               let (now, current) = link(at: p), now === e, target.utf8.elementsEqual(current.utf8) { open(e, target) }
             return
         }
         guard let e = pressed, !Field.takes(e), e.kind != .slider, e.kind != .stepSlider, e.kind != .chartPreview else { return }
