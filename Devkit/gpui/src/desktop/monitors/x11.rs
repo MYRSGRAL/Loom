@@ -269,6 +269,7 @@ mod tests {
         };
         let desktop = atom(b"_NET_CURRENT_DESKTOP");
         let first = atom(b"_GTK_WORKAREAS_D0");
+        writer.delete_property(root, desktop).unwrap().check().unwrap();
         set(first, &[0, 20, 800, 600]);
 
         let (sender, mut changes) = mpsc::unbounded();
@@ -314,5 +315,8 @@ mod tests {
         assert!(changed_within(notification_timeout), "no notification for deletion of the current desktop's GTK work area");
         let monitor = screen.monitors().unwrap()[0].1;
         assert_eq!(monitor.work, monitor.bounds);
+        for property in [desktop, first, unrelated] {
+            writer.delete_property(root, property).unwrap().check().unwrap();
+        }
     }
 }
