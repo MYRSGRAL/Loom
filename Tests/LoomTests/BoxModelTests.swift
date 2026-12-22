@@ -232,6 +232,25 @@ final class BoxModelTests: XCTestCase {
         XCTAssertEqual(find(root, "time").frame.minY, 4)
     }
 
+    func testNestedBaselineUsesTheWidthAllocatedToAGrowingRow() throws {
+        let root = try layout("""
+        HStack(spacing: 0, alignment: .firstBaseline) {
+            HStack(spacing: 0, alignment: .firstBaseline) {
+                HStack(spacing: 0, alignment: .firstBaseline) {
+                    Text("A").font(size: 12).id("inner")
+                    Rect().frame(width: "50%").aspect(1).id("marker")
+                }.frame(width: 40).grow(1).id("growing")
+            }.frame(width: 200).id("middle")
+            Text("B").font(size: 12).id("outer")
+        }
+        """, CGSize(width: 320, height: 160), measurer: BaselineMeasurer())
+        let row = find(root, "growing")
+        let top = find(root, "middle").frame.minY + row.frame.minY
+        XCTAssertEqual(row.frame.width, 200)
+        XCTAssertEqual(find(root, "marker").frame.height, 100)
+        XCTAssertEqual(top + find(root, "inner").frame.minY, find(root, "outer").frame.minY)
+    }
+
     func testNestedBaselineMeasuresBothLabelsEquallyOften() throws {
         for unitSize in [12, 26] {
             let measurer = BaselineMeasurer()
