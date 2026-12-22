@@ -92,6 +92,7 @@ final class CompilerSymbolScanTests: XCTestCase {
             let Style = 2
             let value: Row? = row
             let style: Style? = nil
+            Text(str(Row))
         }
         """
         let text = source as NSString
@@ -103,6 +104,11 @@ final class CompilerSymbolScanTests: XCTestCase {
             XCTAssertEqual(hover.doc.signature, signature)
             XCTAssertEqual(hover.doc.sourceLocation, .document(NSRange(location: declaration, length: name.utf16.count)))
         }
+        let valueReference = text.range(of: "Row))").location
+        let localDeclaration = text.range(of: "Row =").location
+        let valueHover = try XCTUnwrap(LoomCompletion.documentation(source, at: valueReference + 1, data: data))
+        XCTAssertEqual(valueHover.doc.signature, "let Row")
+        XCTAssertEqual(valueHover.doc.sourceLocation, .document(NSRange(location: localDeclaration, length: "Row".utf16.count)))
     }
 
     func testHoverFollowsActionVarAfterInitializer() throws {
@@ -110,7 +116,7 @@ final class CompilerSymbolScanTests: XCTestCase {
         state total: int = 1
         on increment() {
             var total = total + 1
-            emit changed(total)
+            emit("changed", total)
         }
         """
         let text = source as NSString
