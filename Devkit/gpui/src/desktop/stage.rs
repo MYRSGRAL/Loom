@@ -155,7 +155,13 @@ fn two(angle: f32, a: Stop, b: Stop) -> Background {
 
 fn layers(bounds: Option<Bounds<Pixels>>, angle: f32, stops: &[Stop]) -> Vec<(Option<Bounds<Pixels>>, Stop, Stop)> {
     let many = stops.len() > 2;
-    if many && let Some(bounds) = bounds.filter(|b| strip(*b, angle, 0., 1.).is_some()) {
+    let opaque = many && stops.iter().all(|stop| stop.1.a >= 1.);
+    let angle_from_x_axis = angle % 360. - 90.;
+    let axis_aligned = angle_from_x_axis % 90. == 0.;
+    if many
+        && (axis_aligned || !opaque)
+        && let Some(bounds) = bounds.filter(|b| strip(*b, angle, 0., 1.).is_some())
+    {
         let last = stops.len() - 2;
         let pairs = stops.windows(2).enumerate();
         return pairs
@@ -166,7 +172,7 @@ fn layers(bounds: Option<Bounds<Pixels>>, angle: f32, stops: &[Stop]) -> Vec<(Op
             })
             .collect();
     }
-    if many && stops.iter().all(|stop| stop.1.a >= 1.) {
+    if opaque {
         let pairs = stops.windows(2).enumerate();
         return pairs
             .map(|(i, pair)| {
@@ -578,10 +584,45 @@ mod tests {
             .zip([0., 0.5, 1.])
             .map(|(color, at)| (at, rgba(color).into()))
             .collect();
-        for bounds in [Some(rect(0., 0., 200., 200.)), None] {
-            let painted = layers(bounds, 135., &stops);
+        for (bounds, angle) in [
+            (Some(rect(0., 0., 200., 200.)), 135.),
+            (None, 135.),
+            (Some(rect(0., 0., 1000., 10.)), -0.49),
+            (Some(rect(0., 0., 10., 1000.)), 89.51),
+        ] {
+            let painted = layers(bounds, angle, &stops);
             let clear = Hsla { a: 0., ..stops[2].1 };
-            assert_eq!(painted, [(None, stops[0], stops[1]), (None, (0.5, clear), stops[2])]);
+            assert_eq!(
+                painted,
+                [(None, stops[0], stops[1]), (None, (0.5, clear), stops[2])],
+                "angle {angle}"
+            );
         }
+    }
+
+    #[test]
+    fn axis_aligned_and_nearly_vertical_translucent_gradients_keep_their_masks() {
+        let bounds = rect(0., 0., 1000., 10.);
+        let stops = [
+            (0., rgba(0xff0000ff).into()),
+            (0.5, rgba(0xffff00ff).into()),
+            (1., rgba(0x0000ffff).into()),
+        ];
+        let mut translucent = stops;
+        translucent[1].1 = rgba(0xffff0080).into();
+        for (angle, stops) in [(0., stops), (-4.2632564e-14, stops), (-0.49, translucent)] {
+            assert_eq!(
+                layers(Some(bounds), angle, &stops),
+                [
+                    (Some(rect(0., 5., 1000., 5.)), stops[0], stops[1]),
+                    (Some(rect(0., 0., 1000., 5.)), stops[1], stops[2]),
+                ],
+                "angle {angle}"
+            );
+        }
+        assert_eq!(
+            layers(Some(bounds), -0.49, &stops[..2]),
+            [(None, stops[0], stops[1])]
+        );
     }
 }
