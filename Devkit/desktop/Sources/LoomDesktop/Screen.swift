@@ -72,6 +72,8 @@ final class Screen: LoomRuntimeDelegate, LoomFrameDriver {
     private var swipePress = false
     private var shown = false
     private var drawing = false
+    private weak var frameRoot: Screen?
+    private var frameNumber: UInt64 = 0
     private(set) var scale = 1.0
     let themeListeners = ThemeListeners()
     struct Described: Hashable { let id: UInt64, part: UInt32 }
@@ -221,6 +223,13 @@ final class Screen: LoomRuntimeDelegate, LoomFrameDriver {
     func loomRuntimeWillScheduleActions(_ runtime: LoomRuntime) {}
 
     func frame(_ size: CGSize, scale: Double, time: Double, on canvas: Canvas = Canvas()) {
+        frame(size, scale: scale, time: time, on: canvas, rootScreen: self, number: frameNumber &+ 1)
+    }
+
+    private func frame(_ size: CGSize, scale: Double, time: Double, on canvas: Canvas, rootScreen: Screen, number: UInt64) {
+        let resumingFrames = frameRoot !== rootScreen || number &- frameNumber > 1
+        frameRoot = rootScreen
+        frameNumber = number
         if size != self.size || !shown { resized?(size) }
         self.size = size
         shown = true
@@ -231,8 +240,8 @@ final class Screen: LoomRuntimeDelegate, LoomFrameDriver {
             themeListeners.notify()
         }
         nested = [:]
-        painter.embed = embedded.map { find in { [weak self] name, element, canvas, rect, radii in
-            guard let self, let child = find(name) else { return false }
+        painter.embed = embedded.map { find in { [weak self, weak rootScreen] name, element, canvas, rect, radii in
+            guard let self, let rootScreen, let child = find(name) else { return false }
             self.nested[name] = child
             child.parent = self
             child.hostElement = element
@@ -241,11 +250,11 @@ final class Screen: LoomRuntimeDelegate, LoomFrameDriver {
             canvas.clipping(rect, radii) { inner in
                 var inner = inner
                 inner.t = child.placement
-                child.frame(rect.size, scale: scale, time: time, on: inner)
+                child.frame(rect.size, scale: scale, time: time, on: inner, rootScreen: rootScreen, number: number)
             }
             return true
         } }
-        clock.advance(to: time)
+        clock.advance(to: time, resumingFrames: resumingFrames)
         type.spoilers.time = time
         type.sweep()
         session.engine.scale = CGFloat(scale)
