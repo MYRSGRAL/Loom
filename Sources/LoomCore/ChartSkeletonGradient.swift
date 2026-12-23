@@ -2,10 +2,9 @@ import Foundation
 
 public struct ChartSkeletonGradient {
     private let phase: Double
-    private static let duration = 1.35
 
-    public init(animated: Bool, time: Double) {
-        phase = animated ? time.truncatingRemainder(dividingBy: Self.duration) / Self.duration * 2 - 0.5 : 0.5
+    public init(phase: Double) {
+        self.phase = phase
     }
 
     public func stops(in rect: CGRect, width: CGFloat) -> [(position: Double, intensity: Double)] {

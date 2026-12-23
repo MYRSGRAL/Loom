@@ -226,11 +226,10 @@ extension Painter {
     }
 
     private func skeleton(_ options: ChartOptions, _ c: Canvas, _ bounds: CGRect) {
-        let base = tint(\.skeletonBase), shine = tint(\.skeletonShine)
-        let animated = options.animated && !reducesMotion
-        let gradient = ChartSkeletonGradient(animated: animated, time: time)
+        let base = tint(\.skeletonBase), shine = tint(\.skeletonShine), animated = options.animated && !reducesMotion
+        let phase = animated ? time.truncatingRemainder(dividingBy: 1.35) / 1.35 * 2 - 0.5 : 0.5
         func bone(_ rect: CGRect, _ radius: Double) {
-            let stops = gradient.stops(in: rect, width: bounds.width).map { (at: $0.position, ink: base.mixed(shine, $0.intensity)) }
+            let stops = ChartSkeletonGradient(phase: phase).stops(in: rect, width: bounds.width).map { (at: $0.position, ink: base.mixed(shine, $0.intensity)) }
             c.fill(rect, Radii(radius).clamped(rect.size), nil, gradient: Gradient(stops: stops, angle: 90))
         }
         let layout = ChartSkeletonLayout(size: bounds.size, seriesCount: options.skeletonSeries, isDark: palette.isDark, animated: animated)
