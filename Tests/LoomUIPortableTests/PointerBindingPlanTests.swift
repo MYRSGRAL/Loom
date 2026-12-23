@@ -118,6 +118,43 @@ final class PointerBindingPlanTests: XCTestCase {
         XCTAssertNil(Plan.backgroundRestore(for: field, hasShader: true))
     }
 
+    func testPaletteReplacementTracksOnlyInheritedShaderColorAndClearsItOnce() throws {
+        let element = Element(node: 0, kind: .rect, scope: .empty)
+        let layer = Layer()
+        let applied = LoomColor.fallbackInk
+        #if canImport(CoreGraphics)
+        let independent = LoomColor(srgbRed: 1, green: 0, blue: 0, alpha: 1)
+        #else
+        let independent = LoomColor(red: 1, green: 0, blue: 0)
+        #endif
+        let previous = Binding(layer: layer, reference: element, specification: .record([:]), colors: [applied])
+        previous.lastAppliedBackgroundColor = applied
+        element.updateStyle {
+            $0.pointerTransform = .record(["colors": .list([.string("current")])])
+        }
+        guard case let .replace(binding, _, false) = Plan.make(for: element, layer: layer, previous: previous, paletteGeneration: 0, resolveColor: { _ in independent }) else {
+            return XCTFail()
+        }
+        XCTAssertNil(previous.lastAppliedBackgroundColor)
+        XCTAssertEqual(binding.color, independent)
+        XCTAssertEqual(binding.lastAppliedBackgroundColor, applied)
+
+        guard case let .update(updated, _, true) = Plan.make(for: element, layer: layer, previous: binding, paletteGeneration: 1, resolveColor: { _ in nil }) else {
+            return XCTFail()
+        }
+        XCTAssertTrue(updated === binding)
+        XCTAssertNil(updated.color)
+        let inherited = try XCTUnwrap(Plan.backgroundRestore(for: element, hasShader: true, shaderBackground: applied, binding: binding))
+        XCTAssertNil(inherited.reference)
+        XCTAssertNil(inherited.defaultToken)
+        XCTAssertNil(binding.lastAppliedBackgroundColor)
+        XCTAssertNil(Plan.backgroundRestore(for: element, hasShader: true, shaderBackground: applied, binding: binding))
+
+        binding.lastAppliedBackgroundColor = applied
+        XCTAssertNil(Plan.backgroundRestore(for: element, hasShader: true, shaderBackground: independent, binding: binding))
+        XCTAssertNil(binding.lastAppliedBackgroundColor)
+    }
+
     func testMissingReferenceRemovesBindingAndRestoresOnlyColoredBackground() {
         let element = Element(node: 0, kind: .rect, scope: .empty)
         let layer = Layer()

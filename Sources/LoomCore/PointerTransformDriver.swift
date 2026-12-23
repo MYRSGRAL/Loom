@@ -11,6 +11,7 @@ public final class LoomPointerTransformBinding<Layer: AnyObject> {
     public private(set) var shiftVisible = false
     private var colors: [LoomColor]
     package private(set) var paletteGeneration: Int?
+    package var lastAppliedBackgroundColor: LoomColor?
     fileprivate var rollPending = false
 
     public init(layer: Layer, reference: Element, specification: Value, colors: [LoomColor] = []) {

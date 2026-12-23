@@ -7,8 +7,11 @@ enum LoomPointerBindingPlan<Layer: AnyObject> {
     case update(Binding, LoomPointerTransformControls, restoreBackground: Bool)
     case replace(Binding, LoomPointerTransformControls, restoreBackground: Bool)
 
-    static func backgroundRestore(for element: Element, hasShader: Bool) -> (reference: ColorRef?, defaultToken: String?)? {
-        guard !hasShader else { return nil }
+    static func backgroundRestore(for element: Element, hasShader: Bool, shaderBackground: LoomColor? = nil,
+                                  binding: Binding? = nil) -> (reference: ColorRef?, defaultToken: String?)? {
+        let lastAppliedBackground = binding?.lastAppliedBackgroundColor
+        binding?.lastAppliedBackgroundColor = nil
+        guard !hasShader || (lastAppliedBackground != nil && shaderBackground == lastAppliedBackground) else { return nil }
         let style = element.style
         switch element.kind {
         case .rect, .circle: return (style.background ?? style.foreground, nil)
@@ -32,6 +35,10 @@ enum LoomPointerBindingPlan<Layer: AnyObject> {
         }
         let binding = Binding(layer: layer, reference: reference, specification: specification)
         binding.replacePalette(resolveColors(in: specification, resolveColor: resolveColor), generation: paletteGeneration)
+        if binding.hasColors, let previous {
+            binding.lastAppliedBackgroundColor = previous.lastAppliedBackgroundColor
+            previous.lastAppliedBackgroundColor = nil
+        }
         let restoreBackground = LoomPointerHostPlan.shouldClearBackground(hadColors: previous?.hasColors == true, hasColors: binding.hasColors)
         return .replace(binding, controls, restoreBackground: restoreBackground)
     }
