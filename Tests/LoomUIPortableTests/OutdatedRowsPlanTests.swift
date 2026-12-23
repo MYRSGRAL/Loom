@@ -9,7 +9,7 @@ final class OutdatedRowsPlanTests: XCTestCase {
         func imageSize(_ element: Element) -> CGSize { .zero }
     }
 
-    func testKeepsARowWithOnlyItsSecondChildInTheViewport() throws {
+    private func makeList() throws -> (LoomRuntime, Element) {
         let document = try LoomCompiler.compile("""
         state query = "before"
         ScrollView {
@@ -41,8 +41,31 @@ final class OutdatedRowsPlanTests: XCTestCase {
         runtime.set("query", .string("after"))
         _ = runtime.flush()
         XCTAssertTrue(OutdatedRows.mayRelease(list))
+        return (runtime, list)
+    }
+
+    func testKeepsARowWithOnlyItsSecondChildInTheViewport() throws {
+        let (runtime, list) = try makeList()
+        defer { withExtendedLifetime(runtime) {} }
         let plan = OutdatedRows(viewport: 100, top: 300, margin: 1,
                                 needsShaping: { $0.style.text == "after" }, isHeld: { _ in false })
         XCTAssertEqual(plan.indices(in: list), [0, 1, 2, 3, 4, 5, 6, 8, 9])
+    }
+
+    func testShiftedAnchorProtectsRowsBeforeCheckingTheReleaseThreshold() throws {
+        let (runtime, list) = try makeList()
+        defer { withExtendedLifetime(runtime) {} }
+        var visited = 0
+        let plan = OutdatedRows(viewport: 100, top: 300, margin: 0,
+                                needsShaping: { _ in visited += 1; return true }, isHeld: { _ in false })
+        list.rowOffsets = [0, 20, 40, 60, 80, 100, 120, 240, 450, 550]
+        list.offsetsValid = true
+        XCTAssertEqual(plan.indices(in: list), [0, 1, 2, 3, 4, 5, 6, 9])
+        XCTAssertEqual(visited, 8)
+        visited = 0
+        list.rowOffsets[9] = 470
+        list.offsetsValid = true
+        XCTAssertTrue(plan.indices(in: list).isEmpty)
+        XCTAssertEqual(visited, 0)
     }
 }
