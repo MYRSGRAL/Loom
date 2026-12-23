@@ -92,10 +92,11 @@ final class FlatJSONEncodingTests: XCTestCase {
 
     func testFractionsKeepTheirShortestDecimalText() throws {
         let numbers = [19.99, 0.1, -2.675, 1e-7, 0.30000000000000004]
-        let text = try XCTUnwrap(try export([.record(["price": .double(19.99)])] + numbers.map(Value.double))?.asString)
+        let items: [Value] = [.record(["price": .double(19.99)])] + numbers.map(Value.double)
+        let text = try XCTUnwrap(try export(items)?.asString)
         XCTAssertTrue(text.hasPrefix(#"[{"price":19.99},19.99,0.1,-2.675,"#), text)
-        let decoded = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.utf8)) as? [Any])
-        XCTAssertEqual(decoded.dropFirst().compactMap { ($0 as? NSNumber)?.doubleValue }, numbers)
+        XCTAssertTrue(text.hasSuffix(",0.30000000000000004]"), text)
+        XCTAssertEqual(LoomJSON.decodeUTF8(Data(text.utf8), maxBytes: 65_536, maxNodes: 8_192), .list(items))
         let tiny = try XCTUnwrap(try export([.double(1.5e-300)])?.asString)
         XCTAssertEqual(Double(tiny.dropFirst().dropLast()), 1.5e-300)
     }
