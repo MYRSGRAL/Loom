@@ -103,6 +103,8 @@ final class ParagraphCacheTests: XCTestCase {
         prepareDesktopText()
         let shaper = HostTextShaper()
         let style = shaper.style(Face(family: Palette.system, size: 14, weight: 400))
+        _ = shaper.clusters(of: "a\r\nb", style: style)
+        XCTAssertEqual(shaper.paragraphs.known.keys.map(\.text), ["a\r\nb"])
         let space = shaper.clusters(of: " ", style: style).first?.advance ?? 0
         for text in ["", "\n", "\n\n", "a\n", "\nb", "a\r\nb", "א\r\n\n🙂\n", "e\u{301}\n👩🏽‍💻\n\n漢字", "\r\n\r\n"] {
             var expected: [LoomGlyphCluster] = []
