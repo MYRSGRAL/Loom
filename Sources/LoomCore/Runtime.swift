@@ -5920,31 +5920,30 @@ public final class LoomRuntime {
             }
             return
         }
+        let binding = hasFlushListOps && e.kind == .forEach ? forEachBinding(e.node) : nil
+        let batch = binding.flatMap { flushListOps[$0.target] }
+        let reconciliation = batch?.reconciliation(of: e)
+        let applied = reconciliation?.applied ?? 0
         var reflectedItems: [Value]?
-        if hasFlushListOps && e.kind == .forEach, let binding = forEachBinding(e.node), let batch = flushListOps[binding.target] {
-            let reconciliation = batch.reconciliation(of: e)
-            let applied = reconciliation?.applied ?? 0
-            if applied < batch.ops.count {
-                updateForEachExtraProps(e, changed: changed, localsChanged: localsChanged)
-                let node = nodes[Int(e.node)]
-                if batch.structural && e.isLazyGrid { e.captureGridAnchor(editing: true) }
-                let handled = applied == 0 && (e.isLazy
-                    ? applyLazyOps(e, node: node, target: binding.target, batch: batch, changed: changed, localsChanged: localsChanged)
-                    : applyEagerOps(e, node: node, target: binding.target, batch: batch, changed: changed, localsChanged: localsChanged))
-                if handled { return }
-                e.displayOrder = nil
-                let savedLocal = localPatchLocal
-                localPatchLocal = -1
-                let updatedItems = applied > 0 ? batch.activeItems : nil
-                reconcile(e, node: node, changed: changed, localsChanged: localsChanged, updatedItems: updatedItems)
-                localPatchLocal = savedLocal
-                recomputeUp(e)
-                return
-            }
-            if let items = reconciliation?.items ?? batch.activeItems {
-                reflectedItems = itemsInDisplayOrder(e, items)
-                if own { updateForEachExtraProps(e, changed: changed, localsChanged: localsChanged) }
-            }
+        if let binding, let batch, applied < batch.ops.count {
+            updateForEachExtraProps(e, changed: changed, localsChanged: localsChanged)
+            let node = nodes[Int(e.node)]
+            if e.isLazyGrid { e.captureGridAnchor(editing: true) }
+            let handled = e.isLazy
+                ? applied == 0 && applyLazyOps(e, node: node, target: binding.target, batch: batch, changed: changed, localsChanged: localsChanged)
+                : applied == 0 && applyEagerOps(e, node: node, target: binding.target, batch: batch, changed: changed, localsChanged: localsChanged)
+            if handled { return }
+            e.displayOrder = nil
+            let savedLocal = localPatchLocal
+            localPatchLocal = -1
+            let updatedItems = applied > 0 ? batch.activeItems : nil
+            reconcile(e, node: node, changed: changed, localsChanged: localsChanged, updatedItems: updatedItems)
+            localPatchLocal = savedLocal
+            recomputeUp(e)
+            return
+        } else if let batch, let items = reconciliation?.items ?? batch.activeItems {
+            reflectedItems = itemsInDisplayOrder(e, items)
+            if own { updateForEachExtraProps(e, changed: changed, localsChanged: localsChanged) }
         }
         var itemsChanged = false
         var previousItems: [Value]? = nil
