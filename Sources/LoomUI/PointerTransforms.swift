@@ -95,8 +95,8 @@ extension Renderer {
     }
 
     private func restorePointerBackground(_ layer: LoomLayer, _ element: Element) {
-        let reference = LoomPointerBindingPlan<LoomLayer>.backgroundColorReference(for: element)
-        layer.backgroundColor = theme.colorOrNil(reference)
+        guard let restore = LoomPointerBindingPlan<LoomLayer>.backgroundRestore(for: element, hasShader: layer.shader != nil) else { return }
+        layer.backgroundColor = restore.defaultToken.map { theme.color(restore.reference, default: $0) } ?? theme.colorOrNil(restore.reference)
     }
 
     func unbindPointer(_ layer: LoomLayer) {

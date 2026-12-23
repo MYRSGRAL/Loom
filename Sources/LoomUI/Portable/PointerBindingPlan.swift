@@ -7,11 +7,14 @@ enum LoomPointerBindingPlan<Layer: AnyObject> {
     case update(Binding, LoomPointerTransformControls, restoreBackground: Bool)
     case replace(Binding, LoomPointerTransformControls, restoreBackground: Bool)
 
-    static func backgroundColorReference(for element: Element) -> ColorRef? {
+    static func backgroundRestore(for element: Element, hasShader: Bool) -> (reference: ColorRef?, defaultToken: String?)? {
+        guard !hasShader else { return nil }
         let style = element.style
         switch element.kind {
-        case .rect, .circle: return style.background ?? style.foreground
-        default: return style.background
+        case .rect, .circle: return (style.background ?? style.foreground, nil)
+        case .divider: return (style.foreground ?? style.background, "separator")
+        case .textField: return (style.background, "surface")
+        default: return (style.background, nil)
         }
     }
 

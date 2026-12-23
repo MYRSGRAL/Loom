@@ -420,6 +420,62 @@ final class PointerTransformTests: XCTestCase {
         XCTAssertEqual(layer.backgroundColor, baseA)
     }
 
+    @MainActor func testRemovingAPointerPalettePreservesThemedDefaultsAndShaderBackground() throws {
+        let source = """
+        state name = ""
+        VStack {
+            Divider().pointerTransform(colors: ["pointerInk"]).id("separator")
+            Divider().foreground("separatorInk").pointerTransform(colors: ["pointerInk"]).id("styled-separator")
+            TextField("Name", text: $name).pointerTransform(colors: ["pointerInk"]).id("field")
+            Rect().frame(width: 80, height: 20).pointerTransform(colors: ["pointerInk"]).id("shaded")
+        }.frame(width: 120, height: 120)
+        """
+        let document = try Document(data: LoomCompiler.compile(source).encoded())
+        let paletteInk = LoomTheme.rgb(0xc01020)
+        let separator = LoomTheme.rgb(0x102030)
+        let styledSeparator = LoomTheme.rgb(0x204060)
+        let field = LoomTheme.rgb(0x305070)
+        let shaded = LoomTheme.rgb(0x2050a0)
+        var themeA = LoomTheme.light
+        themeA.colors["pointerInk"] = paletteInk
+        themeA.colors["separatorInk"] = styledSeparator
+        var themeB = themeA
+        themeB.colors["pointerInk"] = nil
+        themeB.colors["separator"] = separator
+        themeB.colors["surface"] = field
+        let view = LoomView(document: document, theme: themeA, frame: NSRect(x: 0, y: 0, width: 120, height: 120), trust: .app)
+        let window = NSWindow(contentRect: view.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = view
+        defer { window.close() }
+        view.updateNow()
+
+        func layer(_ id: String) throws -> LoomLayer {
+            try XCTUnwrap(view.element(id: id)?.renderObject as? LoomLayer)
+        }
+        let dividerLayer = try layer("separator")
+        let styledDividerLayer = try layer("styled-separator")
+        let fieldLayer = try layer("field")
+        let shadedLayer = try layer("shaded")
+        for layer in [dividerLayer, styledDividerLayer, fieldLayer, shadedLayer] {
+            XCTAssertTrue(layer.surface?.pointer?.hasColors == true)
+        }
+        let shader = shadedLayer.beginShading()
+        shader.background = shaded
+        defer { shadedLayer.endShading() }
+
+        let previousRecolors = view.themeStats.recolored
+        view.theme = themeB
+        XCTAssertEqual(view.themeStats.recolored, previousRecolors + 1)
+        for layer in [dividerLayer, styledDividerLayer, fieldLayer, shadedLayer] {
+            XCTAssertTrue(layer.surface?.pointer?.hasColors == false)
+        }
+        XCTAssertEqual(dividerLayer.backgroundColor, separator)
+        XCTAssertEqual(styledDividerLayer.backgroundColor, styledSeparator)
+        XCTAssertEqual(fieldLayer.backgroundColor, field)
+        XCTAssertEqual(shader.background, shaded)
+    }
+
     @MainActor func testShaderFpsCapsArgumentWritesAndWritesTheSettledPose() throws {
         guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { throw XCTSkip("Tests animated pointer motion") }
         let source = """
