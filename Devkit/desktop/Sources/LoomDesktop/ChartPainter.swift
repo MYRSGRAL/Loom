@@ -227,14 +227,15 @@ extension Painter {
 
     private func skeleton(_ options: ChartOptions, _ c: Canvas, _ bounds: CGRect) {
         let base = tint(\.skeletonBase), shine = tint(\.skeletonShine)
-        let gradient = ChartSkeletonGradient(animated: options.animated, time: time)
+        let animated = options.animated && !reducesMotion
+        let gradient = ChartSkeletonGradient(animated: animated, time: time)
         func bone(_ rect: CGRect, _ radius: Double) {
             let stops = gradient.stops(in: rect, width: bounds.width).map { (at: $0.position, ink: base.mixed(shine, $0.intensity)) }
             c.fill(rect, Radii(radius).clamped(rect.size), nil, gradient: Gradient(stops: stops, angle: 90))
         }
-        let layout = ChartSkeletonLayout(size: bounds.size, seriesCount: options.skeletonSeries, isDark: palette.isDark, animated: options.animated)
+        let layout = ChartSkeletonLayout(size: bounds.size, seriesCount: options.skeletonSeries, isDark: palette.isDark, animated: animated)
         layout.roundedRects(width: bounds.width, measureTextWidth: { type.line($0, Typesetter.chip, Ink(0, 0, 0)).size.width }) { bone($0, Double($1)) }
-        if options.animated { again(1.0 / 60) }
+        if animated { again(1.0 / 60) }
     }
 
     func chartPreview(_ e: Element, _ c: Canvas, _ bounds: CGRect) {
