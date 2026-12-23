@@ -80,18 +80,23 @@ extension Renderer {
         switch plan {
         case let .remove(restoreBackground):
             unbindPointer(layer)
-            if restoreBackground { layer.backgroundColor = theme.colorOrNil(element.style.background) }
+            if restoreBackground { restorePointerBackground(layer, element) }
             applyTransform(element, layer, element.style)
         case let .update(binding, controls, restoreBackground):
-            if restoreBackground { layer.backgroundColor = theme.colorOrNil(element.style.background) }
+            if restoreBackground { restorePointerBackground(layer, element) }
             pointerTransforms?.update(binding, controls)
         case let .replace(binding, controls, restoreBackground):
             let driver = pointerTransforms ?? LoomPointerTransforms(view: view)
             pointerTransforms = driver
-            if restoreBackground { layer.backgroundColor = theme.colorOrNil(element.style.background) }
+            if restoreBackground { restorePointerBackground(layer, element) }
             layer.surfaceIfNeeded().pointer = binding
             driver.bind(binding, controls, to: layer)
         }
+    }
+
+    private func restorePointerBackground(_ layer: LoomLayer, _ element: Element) {
+        let reference = LoomPointerBindingPlan<LoomLayer>.backgroundColorReference(for: element)
+        layer.backgroundColor = theme.colorOrNil(reference)
     }
 
     func unbindPointer(_ layer: LoomLayer) {

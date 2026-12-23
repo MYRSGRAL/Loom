@@ -7,6 +7,14 @@ enum LoomPointerBindingPlan<Layer: AnyObject> {
     case update(Binding, LoomPointerTransformControls, restoreBackground: Bool)
     case replace(Binding, LoomPointerTransformControls, restoreBackground: Bool)
 
+    static func backgroundColorReference(for element: Element) -> ColorRef? {
+        let style = element.style
+        switch element.kind {
+        case .rect, .circle: return style.background ?? style.foreground
+        default: return style.background
+        }
+    }
+
     static func make(for element: Element, layer: Layer, previous: Binding?, paletteGeneration: Int, resolveColor: (ColorRef) -> LoomColor?) -> Self {
         let (specification, controls) = LoomPointerTransformControls.split(element.style.pointerTransform)
         guard let reference = LoomPointerTransformSpec.reference(in: specification, from: element) else {
