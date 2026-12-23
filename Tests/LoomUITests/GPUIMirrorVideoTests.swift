@@ -1,5 +1,6 @@
 #if DEBUG && os(macOS)
 import AppKit
+import LoomCoreAnimationCA
 import XCTest
 @testable import LoomUI
 
@@ -31,12 +32,55 @@ final class GPUIMirrorVideoTests: XCTestCase {
         GPUIVideoFrames.plays = savedPlays
     }
 
+    func testDefaultProviderChecksCaptureEligibilityBeforeReadingVideo() throws {
+        guard #available(macOS 14.4, *) else { throw XCTSkip("Чтение текущего видеобуфера требует macOS 14.4") }
+        let layer = LoomVideoLayer()
+        XCTAssertTrue(savedPlays(layer))
+        layer.preventsCapture = true
+        XCTAssertFalse(savedPlays(layer))
+        XCTAssertNil(savedDisplayed(layer))
+    }
+
     private func picture(_ width: Int, _ height: Int, _ red: CGFloat) throws -> CGImage {
         let context = try XCTUnwrap(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
                                               space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
         context.setFillColor(CGColor(srgbRed: red, green: 0, blue: 1 - red, alpha: 1))
         context.fill(CGRect(x: 0, y: 0, width: width, height: height))
         return try XCTUnwrap(context.makeImage())
+    }
+
+    func testPictureReplacementAlsoRefreshesPlayingVideo() throws {
+        let root = CALayer()
+        root.isGeometryFlipped = true
+        root.frame = CGRect(x: 0, y: 0, width: 200, height: 100)
+        let sticker = CALayer()
+        sticker.delegate = LoomActionlessDelegate.shared
+        sticker.frame = CGRect(x: 10, y: 10, width: 40, height: 40)
+        sticker.contents = try picture(8, 8, 0)
+        root.addSublayer(sticker)
+        let video = FakeVideoLayer()
+        video.frame = CGRect(x: 80, y: 10, width: 80, height: 40)
+        video.shown = (NSObject(), try picture(16, 8, 0))
+        root.addSublayer(video)
+        let mirror = GPUIMirror()
+        func render(_ time: Double) -> [GPUIResource] {
+            CATransaction.flush()
+            let frame = mirror.frame(root: root, size: root.bounds.size, scale: 2, time: time)
+            XCTAssertTrue(frame.animates)
+            XCTAssertEqual(mirror.statistics.replacedPictures, 0)
+            return mirror.items.compactMap {
+                guard case let .image(image) = $0 else { return nil }
+                return image.resource
+            }
+        }
+
+        let first = render(1)
+        sticker.contents = try picture(8, 8, 1)
+        video.shown = (NSObject(), try picture(16, 8, 1))
+        let second = render(2)
+        XCTAssertEqual(first.count, 2)
+        XCTAssertEqual(second.count, 2)
+        XCTAssertTrue(Set(first).isDisjoint(with: second))
     }
 
     func testAPlayingVideoIsDrawnInTheSceneAndMovesWithItsRow() throws {

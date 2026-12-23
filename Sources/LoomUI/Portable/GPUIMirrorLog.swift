@@ -5,6 +5,7 @@ struct GPUILayerParts: OptionSet {
     static let contents = GPUILayerParts(rawValue: 4)
     static let tree = GPUILayerParts(rawValue: 8)
     static let motion = GPUILayerParts(rawValue: 16)
+    static let picture = GPUILayerParts(rawValue: 32)
     static let whole = GPUILayerParts(rawValue: 63)
 }
 

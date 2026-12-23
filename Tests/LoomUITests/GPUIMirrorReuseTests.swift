@@ -92,7 +92,8 @@ final class GPUIMirrorReuseTests: XCTestCase {
         return result
     }
 
-    private func check(_ mirror: GPUIMirror, _ root: CALayer, _ step: String, line: UInt = #line) {
+    private func check(_ mirror: GPUIMirror, _ root: CALayer, _ step: String, line: UInt = #line,
+                       observe: ([[UInt8]], GPUIRecordingSink) -> Void = { _, _ in }) {
         CATransaction.flush()
         if shown?.mirror !== mirror {
             shown = nil
@@ -110,9 +111,11 @@ final class GPUIMirrorReuseTests: XCTestCase {
         for item in mirror.items { encoder.draw(item) }
         encoder.end()
         let full = Array(records(encoder.take().reduce(into: Data()) { $0.append($1 as Data) }).dropFirst().dropLast())
+        let sent = records(frame.data)
+        observe(sent, expected)
         guard !frame.isUnchanged else { return XCTAssertEqual(shown?.records, full, step, line: line) }
         let resources: Set<UInt8> = [13, 14, 15, 16, 17, 18, 19, 20, 22]
-        let sent = records(frame.data), known = shown?.records ?? []
+        let known = shown?.records ?? []
         var result: [[UInt8]] = []
         for record in sent.dropFirst().dropLast() where !resources.contains(record[0]) {
             guard record[0] == 32 else {
@@ -128,12 +131,134 @@ final class GPUIMirrorReuseTests: XCTestCase {
         shown = (mirror, word(sent[0], 16), result)
     }
 
-    private func picture(_ level: CGFloat) throws -> CGImage {
-        let context = try XCTUnwrap(CGContext(data: nil, width: 8, height: 8, bitsPerComponent: 8, bytesPerRow: 0,
-                                              space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+    private func picture(_ level: CGFloat, width: Int = 8, alpha: CGImageAlphaInfo = .premultipliedLast) throws -> CGImage {
+        let context = try XCTUnwrap(CGContext(data: nil, width: width, height: 8, bitsPerComponent: 8, bytesPerRow: 0,
+                                              space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: alpha.rawValue))
         context.setFillColor(color(level, 0, 1 - level))
-        context.fill(CGRect(x: 0, y: 0, width: 8, height: 8))
+        context.fill(CGRect(x: 0, y: 0, width: width, height: 8))
         return try XCTUnwrap(context.makeImage())
+    }
+
+    func testAStablePictureChangesWithoutWalkingItsAncestors() throws {
+        let root = makeRoot()
+        let group = box(CGRect(x: 10, y: 10, width: 60, height: 40), nil, in: root)
+        let left = box(CGRect(x: 0, y: 0, width: 20, height: 20), nil, in: group)
+        let right = box(CGRect(x: 25, y: 0, width: 20, height: 20), nil, in: group)
+        let first = try picture(0), second = try picture(1), independent = try picture(0.5)
+        left.contentsGravity = .resizeAspect
+        left.contents = first
+        right.contents = independent
+        let mirror = GPUIMirror()
+
+        var registered: [GPUIResource: Data] = [:]
+        func slots() -> [GPUIResource] {
+            mirror.items.compactMap { item in
+                guard case let .image(image) = item else { return nil }
+                return image.resource
+            }
+        }
+
+        func render(_ step: String) -> [GPUIResource] {
+            check(mirror, root, step) { sent, expected in
+                func wide(_ record: [UInt8], _ offset: Int) -> UInt64 {
+                    UInt64(word(record, offset)) | UInt64(word(record, offset + 4)) << 32
+                }
+                for record in sent where record[0] == 13 || record[0] == 14 {
+                    let resource = GPUIResource(handle: wide(record, 8), generation: wide(record, 16))
+                    registered[resource] = record[0] == 13 ? Data(record.dropFirst(36)) : nil
+                }
+                let expectedPixels = Dictionary(uniqueKeysWithValues: expected.uploads.map { ($0.resource, $0.pixels) })
+                let actual = slots()
+                XCTAssertEqual(actual.count, expected.images.count, step)
+                for (resource, image) in zip(actual, expected.images) {
+                    XCTAssertNotNil(registered[resource], step)
+                    XCTAssertNotNil(expectedPixels[image.resource], step)
+                    XCTAssertEqual(registered[resource], expectedPixels[image.resource], step)
+                }
+            }
+            return slots()
+        }
+
+        let original = render("initial pictures")
+        let firstResource = try XCTUnwrap(original.first)
+        let independentResource = try XCTUnwrap(original.last)
+        XCTAssertNotEqual(firstResource, independentResource)
+        left.contents = second
+        let replaced = render("first replacement")
+        let secondResource = try XCTUnwrap(replaced.first)
+        XCTAssertEqual(replaced, [secondResource, independentResource])
+        XCTAssertNotEqual(secondResource, firstResource)
+        XCTAssertNotEqual(secondResource, independentResource)
+        XCTAssertEqual(mirror.statistics.visited, 0)
+        XCTAssertEqual(mirror.statistics.replacedPictures, 1)
+        for index in 0 ..< 4 {
+            left.contents = index % 2 == 0 ? first : second
+            let replacement = index % 2 == 0 ? firstResource : secondResource
+            XCTAssertEqual(render("picture \(index)"), [replacement, independentResource])
+            XCTAssertEqual(mirror.statistics.visited, 0)
+            XCTAssertEqual(mirror.statistics.replacedPictures, 1)
+            XCTAssertEqual(mirror.resources.uploads, 3)
+        }
+        left.contents = independent
+        right.contents = second
+        XCTAssertEqual(render("two replacements"), [independentResource, secondResource])
+        XCTAssertEqual(mirror.statistics.replacedPictures, 2)
+        group.bounds.origin.x += 2
+        left.contents = second
+        XCTAssertEqual(render("parent scrolled"), [secondResource, secondResource])
+        XCTAssertEqual(mirror.statistics.replacedPictures, 0)
+        left.contents = independent
+        XCTAssertEqual(render("stable after scrolling"), [independentResource, secondResource])
+        XCTAssertEqual(mirror.statistics.replacedPictures, 1)
+    }
+
+    func testPictureGeometryFormatAndTreeChangesFallBackToWalking() throws {
+        let root = makeRoot()
+        let group = box(CGRect(x: 10, y: 10, width: 60, height: 40), nil, in: root)
+        let image = box(CGRect(x: 0, y: 0, width: 20, height: 20), nil, in: group)
+        let first = try picture(0), second = try picture(1)
+        image.contentsGravity = .resizeAspect
+        image.contents = first
+        let mirror = GPUIMirror()
+        check(mirror, root, "initial picture")
+        image.contents = try picture(1, width: 12)
+        check(mirror, root, "different dimensions")
+        XCTAssertEqual(mirror.statistics.replacedPictures, 0)
+        image.contents = try picture(0, width: 12, alpha: .noneSkipLast)
+        check(mirror, root, "opaque format")
+        XCTAssertEqual(mirror.statistics.replacedPictures, 0)
+        image.contents = first
+        check(mirror, root, "original format")
+        let mask = CALayer()
+        mask.frame = group.bounds
+        mask.backgroundColor = color(0, 0, 0, 0.5)
+        group.mask = mask
+        image.contents = second
+        check(mirror, root, "new mask")
+        XCTAssertEqual(mirror.statistics.replacedPictures, 0)
+        image.contents = first
+        check(mirror, root, "existing mask")
+        XCTAssertEqual(mirror.statistics.replacedPictures, 0)
+        group.mask = nil
+        image.removeFromSuperlayer()
+        image.contents = second
+        check(mirror, root, "removed picture")
+        XCTAssertEqual(mirror.statistics.replacedPictures, 0)
+    }
+
+    func testAnUnconvertedPictureKeepsThePreviousResource() throws {
+        let root = makeRoot()
+        let image = box(CGRect(x: 0, y: 0, width: 20, height: 20), nil, in: root)
+        image.contents = try picture(0)
+        let mirror = GPUIMirror()
+        check(mirror, root, "initial picture")
+        let previous = mirror.items
+        mirror.resources.asynchronousPixels = 0
+        image.contents = try picture(1)
+        let frame = mirror.frame(root: root, size: size, scale: 2, time: 2)
+        XCTAssertTrue(frame.animates)
+        XCTAssertEqual(mirror.statistics.replacedPictures, 0)
+        XCTAssertEqual(mirror.items, previous)
     }
 
     func testRandomChangesMatchAFreshWalk() throws {

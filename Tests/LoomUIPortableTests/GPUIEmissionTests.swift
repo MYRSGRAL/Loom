@@ -43,6 +43,18 @@ final class GPUIEmissionTests: XCTestCase {
         XCTAssertNil(layer().move(to: space(), in: 3, scale: 1))
     }
 
+    func testOnlyASingleItemFromTheCurrentWalkCanBeReplaced() {
+        var image = layer(items: 4 ..< 5)
+        XCTAssertEqual(image.singleItem(in: 1), 4)
+        XCTAssertNil(image.singleItem(in: 2))
+        XCTAssertNil(layer(items: 4 ..< 4).singleItem(in: 1))
+        XCTAssertNil(layer(items: 4 ..< 6).singleItem(in: 1))
+        XCTAssertNil(layer(items: 4 ..< 5, natives: 0 ..< 1).singleItem(in: 1))
+        image.reuse(in: 2, depth: 0, items: 7, natives: 0, space: space(), extent: box)
+        XCTAssertEqual(image.singleItem(in: 2), 7)
+        XCTAssertNil(image.singleItem(in: 1))
+    }
+
     func testALayerIsMovedWhileAllOfItShows() {
         XCTAssertEqual(move(layer(), to: space(x: 5, y: -7.5)), .init(shift: CGPoint(x: 5, y: -7.5), extent: CGRect(x: 15, y: 2.5, width: 20, height: 20)))
         XCTAssertNil(move(layer(), to: space(x: 75)))

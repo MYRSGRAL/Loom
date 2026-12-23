@@ -79,6 +79,7 @@ final class GPUIMirror {
         var skipped = 0
         var unsupported = 0
         var reused = 0
+        var replacedPictures = 0
         var overflowHits = 0
         var overflowMisses = 0
         var walkSeconds = 0.0
@@ -127,6 +128,7 @@ final class GPUIMirror {
     private var lastScale: CGFloat = 0
     private var animates = false
     private var sequence: UInt64 = 0
+    private var walkSequence: UInt64 = 0
     private var delay = 0.0
     private var onlyChild: [ObjectIdentifier: CALayer?] = [:]
     private var kinds: [ObjectIdentifier: GPUIMirrorKind] = [:]
@@ -165,11 +167,12 @@ final class GPUIMirror {
     }
 
     func frame(root: CALayer, size: CGSize, scale: CGFloat, time: Double) -> GPUIMirrorFrame {
-        guard needsWalk(root, size: size, scale: scale) else {
+        let pictures = applyChanges()
+        guard !pictures.isEmpty || needsWalk(root, size: size, scale: scale) else {
             statistics = Statistics()
             return GPUIMirrorFrame(parts: [], natives: shownNatives, animates: false, isUnchanged: true)
         }
-        let result = frame(root: root, size: size, scale: scale, time: time, sink: encoder)
+        let result = frame(root: root, size: size, scale: scale, time: time, sink: encoder, pictures: pictures)
         let taking = CACurrentMediaTime()
         let taken = encoder.take()
         statistics.uploadSeconds += CACurrentMediaTime() - taking
@@ -177,20 +180,37 @@ final class GPUIMirror {
     }
 
     private func needsWalk(_ root: CALayer, size: CGSize, scale: CGFloat) -> Bool {
-        applyChanges()
         guard isStill, encodesInPlace, let rootState, rootState.layer === root, !rootState.isDirty,
               size == lastSize, max(1, scale) == lastScale else { return true }
         return checkRoster()
     }
 
-    private func applyChanges() {
-        guard let changes = GPUIMirrorChanges.shared.take(self) else { return forgetTree() }
-        for change in changes { roster[change.id]?.expire(change.parts) }
+    private func applyChanges() -> [ObjectIdentifier: GPUILayerState] {
+        guard let changes = GPUIMirrorChanges.shared.take(self) else {
+            forgetTree()
+            return [:]
+        }
+        var pictures: [ObjectIdentifier: GPUILayerState] = [:]
+        for change in changes {
+            guard let state = roster[change.id] else { continue }
+            if change.parts == .picture {
+                pictures[change.id] = state
+            } else {
+                state.expire(change.parts.contains(.picture) ? change.parts.union(.contents) : change.parts)
+            }
+        }
+        return pictures
     }
 
     func frame(root: CALayer, size: CGSize, scale: CGFloat, time: Double, sink: GPUIDisplaySink) -> (natives: [CGRect], animates: Bool) {
+        frame(root: root, size: size, scale: scale, time: time, sink: sink, pictures: applyChanges())
+    }
+
+    private func frame(root: CALayer, size: CGSize, scale: CGFloat, time: Double, sink: GPUIDisplaySink,
+                       pictures: [ObjectIdentifier: GPUILayerState]) -> (natives: [CGRect], animates: Bool) {
         let started = CACurrentMediaTime()
-        applyChanges()
+        let replacesPictures = !pictures.isEmpty && sink === encoder && encodesInPlace && !animates && volatile == 0
+            && rootState?.layer === root && rootState?.isDirty == false && size == lastSize && max(1, scale) == lastScale
         self.time = time
         now = CACurrentMediaTime()
         timing = GPUIMirrorChanges.shared.timing + adoptions
@@ -199,12 +219,6 @@ final class GPUIMirror {
         lastScale = self.scale
         sequence += 1
         statistics = Statistics()
-        swap(&items, &lastItems)
-        swap(&natives, &lastNatives)
-        items.removeAll(keepingCapacity: true)
-        natives.removeAll(keepingCapacity: true)
-        reuses.removeAll(keepingCapacity: true)
-        emitted.removeAll(keepingCapacity: true)
         animates = false
         volatile = 0
         extent = .null
@@ -215,12 +229,33 @@ final class GPUIMirror {
         resources.beginFrame()
         videoFrames.beginFrame()
         emitters.beginFrame()
-        walkRoot(root, size: size)
+        let replaced = replacesPictures ? replacePictures(pictures.values) : nil
+        if replaced == nil {
+            for state in pictures.values { state.expire(.contents) }
+            walkSequence += 1
+            swap(&items, &lastItems)
+            swap(&natives, &lastNatives)
+            items.removeAll(keepingCapacity: true)
+            natives.removeAll(keepingCapacity: true)
+            reuses.removeAll(keepingCapacity: true)
+            emitted.removeAll(keepingCapacity: true)
+            walkRoot(root, size: size)
+        }
         checkRoster()
         let walked = CACurrentMediaTime()
         sink.begin(sequence: sequence, time: time)
         resources.register(in: sink)
-        draw(in: sink)
+        if let replaced {
+            var first = 0
+            for index in replaced {
+                encoder.keep(first ..< index)
+                encoder.draw(items[index])
+                first = index + 1
+            }
+            encoder.keep(first ..< items.count)
+        } else {
+            draw(in: sink)
+        }
         resources.release(in: sink)
         sink.end()
         statistics.walkSeconds = walked - started
@@ -229,6 +264,48 @@ final class GPUIMirror {
         isStill = !continues && volatile == 0
         forgetDropped(all: !continues)
         return (shownNatives, continues)
+    }
+
+    private func replacePictures(_ states: Dictionary<ObjectIdentifier, GPUILayerState>.Values) -> [Int]? {
+        var replacements: [(index: Int, state: GPUILayerState, contents: GPUILayerContents, image: GPUIImage)] = []
+        replacements.reserveCapacity(states.count)
+        for state in states {
+            guard let index = state.emitted?.singleItem(in: walkSequence), items.indices.contains(index),
+                  case let .image(image) = items[index], let contents = state.replacementContents(),
+                  stablePicturePlacement(state), resources.canReplace(image.resource, of: state, with: contents) else { return nil }
+            replacements.append((index, state, contents, image))
+        }
+        replacements.sort { $0.index < $1.index }
+        var previous = -1
+        for offset in replacements.indices {
+            let replacement = replacements[offset]
+            guard replacement.index > previous else { return nil }
+            previous = replacement.index
+            guard let shown = resources.contents(replacement.contents, of: replacement.state) else { return nil }
+            replacements[offset].image.resource = shown.resource
+        }
+        var changed: [Int] = []
+        for replacement in replacements {
+            replacement.state.replaceContents(with: replacement.contents)
+            let next = GPUIItem.image(replacement.image)
+            if items[replacement.index] != next {
+                items[replacement.index] = next
+                changed.append(replacement.index)
+            }
+        }
+        for item in items { resources.keep(item) }
+        statistics.replacedPictures = replacements.count
+        return changed
+    }
+
+    private func stablePicturePlacement(_ state: GPUILayerState) -> Bool {
+        var child = state
+        while let parent = child.parent {
+            guard parent.kind == .plain, !parent.isDirty, !parent.isStale, parent.opacity == 1, parent.shadowOpacity == 0,
+                  parent.layer.mask == nil, child.layer.superlayer === parent.layer else { return false }
+            child = parent
+        }
+        return child === rootState
     }
 
     private func draw(in sink: GPUIDisplaySink) {
@@ -569,12 +646,12 @@ final class GPUIMirror {
     func include(_ rect: CGRect) { extent = extent.union(rect) }
 
     private func reuse(_ state: GPUILayerState, in space: GPUIMirrorSpace) -> Bool {
-        guard delay == 0, let known = state.emitted, let move = known.move(to: space, in: sequence, scale: scale) else { return false }
+        guard delay == 0, let known = state.emitted, let move = known.move(to: space, in: walkSequence, scale: scale) else { return false }
         let start = items.count, native = natives.count
         if move.leaves {
             statistics.reused += 1
             var next = known
-            next.leave(in: sequence, depth: pushes, items: start, natives: native, space: space, extent: move.extent)
+            next.leave(in: walkSequence, depth: pushes, items: start, natives: native, space: space, extent: move.extent)
             keep(state, as: next)
             return true
         }
@@ -590,7 +667,7 @@ final class GPUIMirror {
 
     private func rewrap(_ state: GPUILayerState, in space: GPUIMirrorSpace) -> Bool {
         guard state.isAnimated, delay == 0, let known = state.emitted,
-              let next = known.rewrap(lastItems, in: space, frame: sequence, scale: scale, pushesTransform: state.pushesTransform,
+              let next = known.rewrap(lastItems, in: space, frame: walkSequence, scale: scale, pushesTransform: state.pushesTransform,
                                       opacity: (state.emittedOpacity, state.opacity)) else { return false }
         let start = items.count
         if let transform = next.transform { items.append(.pushTransform(transform)) }
@@ -619,7 +696,7 @@ final class GPUIMirror {
         statistics.unsupported += known.unsupported
         statistics.drawn += known.drawn
         var next = known
-        next.reuse(in: sequence, depth: pushes, items: start, natives: native, space: space, extent: moved)
+        next.reuse(in: walkSequence, depth: pushes, items: start, natives: native, space: space, extent: moved)
         keep(state, as: next)
     }
 
@@ -704,7 +781,7 @@ final class GPUIMirror {
             extent = outer.union(extent)
             isSnapped = isSnapped || wasSnapped
         }
-        if let known = state.emitted, known.hasMoved(before: sequence) {
+        if let known = state.emitted, known.hasMoved(before: walkSequence) {
             for child in state.children { child.emitted?.follow(known) }
             state.mask?.emitted?.follow(known)
         }
@@ -712,7 +789,7 @@ final class GPUIMirror {
         emit(state, space: placed.space)
         guard volatile == before + (state.isAnimated ? 1 : 0), delay == 0, placed.space.projection == nil else { return }
         state.emittedOpacity = state.opacity
-        state.emitted = GPUIEmission(in: sequence, depth: pushes, items: start ..< items.count, natives: native ..< natives.count, extent: extent, isSnapped: isSnapped,
+        state.emitted = GPUIEmission(in: walkSequence, depth: pushes, items: start ..< items.count, natives: native ..< natives.count, extent: extent, isSnapped: isSnapped,
                                      space: placed.space, unsupported: statistics.unsupported - unsupported, drawn: statistics.drawn - drawn)
         emitted.append(state)
     }

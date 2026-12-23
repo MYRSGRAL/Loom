@@ -211,7 +211,7 @@ extension CALayer {
     }
 
     @objc dynamic func loomMirrorSetContents(_ value: Any?) {
-        GPUIMirrorChanges.shared.touch(self, .contents)
+        GPUIMirrorChanges.shared.touch(self, .picture)
         loomMirrorSetContents(value)
     }
 

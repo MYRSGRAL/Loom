@@ -354,6 +354,25 @@ final class GPUILayerState {
         return isRedrawn
     }
 
+    func replacementContents() -> GPUILayerContents? {
+        guard kind == .plain, type(of: layer) == CALayer.self, !isDirty, !isStale, !isAnimated, shown === layer,
+              drawing == nil, children.isEmpty, !needsChildren, mask == nil, !needsMask,
+              layer.sublayers?.isEmpty ?? true, layer.mask == nil, layer.animationKeys()?.isEmpty ?? true,
+              let contents, let before = contents.image,
+              let next = GPUILayerContents(layer, model: layer), let after = next.image,
+              contents.rect == next.rect, contents.center == next.center,
+              contents.gravity == next.gravity, contents.scale == next.scale,
+              before.width == after.width, before.height == after.height,
+              before.bitmapInfo == after.bitmapInfo, before.bitsPerComponent == after.bitsPerComponent,
+              before.bitsPerPixel == after.bitsPerPixel, before.isMask == after.isMask,
+              before.colorSpace == after.colorSpace else { return nil }
+        return next
+    }
+
+    func replaceContents(with replacement: GPUILayerContents) {
+        contents = replacement
+    }
+
     func detach() {
         parent = nil
         children = []

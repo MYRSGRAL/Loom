@@ -110,3 +110,32 @@ public final class LoomCaptureMask: AVSampleBufferDisplayLayer {
         return sample
     }()
 }
+
+#if os(macOS)
+package enum LoomVideoReadback {
+    package enum Gravity { case aspect, fill, resize }
+
+    package static func allowsCapture(of layer: CALayer) -> Bool {
+        guard #available(macOS 14.4, *) else { return false }
+        return capturableLayer(layer) != nil
+    }
+
+    package static func displayedBuffer(of layer: CALayer) -> (buffer: CVPixelBuffer, gravity: Gravity)? {
+        guard #available(macOS 14.4, *), let video = capturableLayer(layer),
+              let buffer = video.sampleBufferRenderer.displayedPixelBuffer() else { return nil }
+        let gravity: Gravity
+        switch video.videoGravity {
+        case .resizeAspectFill: gravity = .fill
+        case .resize: gravity = .resize
+        default: gravity = .aspect
+        }
+        return (buffer, gravity)
+    }
+
+    @available(macOS 14.4, *)
+    private static func capturableLayer(_ layer: CALayer) -> AVSampleBufferDisplayLayer? {
+        guard let video = layer as? AVSampleBufferDisplayLayer, !video.preventsCapture else { return nil }
+        return video
+    }
+}
+#endif

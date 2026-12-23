@@ -31,6 +31,15 @@ final class GPUIMirrorLogTests: XCTestCase {
         XCTAssertEqual(take(first), ["0:3", "1:8", "0:1"])
     }
 
+    func testReplacingPixelsRemainsDistinctFromChangingPlacement() {
+        log.add(ObjectIdentifier(first))
+        touch(0, .picture)
+        touch(1, .picture)
+        touch(1, .contents)
+        let changes = log.take(ObjectIdentifier(first))
+        XCTAssertEqual(changes?.map(\.parts), [.picture, [.picture, .contents]])
+    }
+
     func testAChangeAfterAReadIsNotAddedToWhatWasRead() {
         log.add(ObjectIdentifier(first))
         log.add(ObjectIdentifier(second))
@@ -100,6 +109,6 @@ final class GPUIMirrorLogTests: XCTestCase {
     }
 
     func testWholeCoversEveryPart() {
-        XCTAssertTrue(GPUILayerParts.whole.isSuperset(of: [.place, .look, .contents, .tree, .motion]))
+        XCTAssertTrue(GPUILayerParts.whole.isSuperset(of: [.place, .look, .contents, .tree, .motion, .picture]))
     }
 }

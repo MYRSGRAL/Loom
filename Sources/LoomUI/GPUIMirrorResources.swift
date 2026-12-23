@@ -283,6 +283,17 @@ final class GPUIMirrorResources {
 
     func beginFrame() { frame += 1 }
 
+    func canReplace(_ resource: GPUIResource, of state: GPUILayerState, with contents: GPUILayerContents) -> Bool {
+        guard state.pendingImage == nil, state.shownImage == resource, let old = installed(resource),
+              old.resource == resource, old.registered, !old.named, old.image === state.contents?.image,
+              let image = contents.image, image.width > 0, image.height > 0,
+              image.width <= asynchronousPixels / image.height else { return false }
+        let key = Key.of(image)
+        guard case .object = key else { return false }
+        let next = images[key] ?? loops[key] ?? prepared[key]?.entry
+        return next?.converting != true
+    }
+
     func contents(_ contents: GPUILayerContents, of state: GPUILayerState) -> Shown? {
         guard let image = contents.image else { return raster(contents, of: state) }
         var shown = state.shownImage.flatMap(installed), pending = state.pendingImage.flatMap(installed)

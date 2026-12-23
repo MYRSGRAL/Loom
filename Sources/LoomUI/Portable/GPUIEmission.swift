@@ -48,6 +48,10 @@ struct GPUIEmission {
 
     var isEmpty: Bool { items.isEmpty && natives.isEmpty }
 
+    func singleItem(in frame: UInt64) -> Int? {
+        self.frame == frame && natives.isEmpty && items.count == 1 ? items.lowerBound : nil
+    }
+
     init(in frame: UInt64, depth: Int, items: Range<Int>, natives: Range<Int>, extent: CGRect, isSnapped: Bool, space: GPUIMirrorSpace,
          unsupported: Int = 0, drawn: Int = 0) {
         self.frame = frame
