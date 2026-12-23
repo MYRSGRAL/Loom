@@ -188,12 +188,12 @@ final class PointerTransformTests: XCTestCase {
 
     @MainActor func testASpecificationWithoutControlsIsUsedAsWritten() throws {
         let value: Value = ["reference": "tile", "pitch": 6, "yaw": 6]
-        let split = LoomPointerControls.split(value)
+        let split = LoomPointerTransformControls.split(value)
         XCTAssertEqual(split.specification, value)
-        XCTAssertEqual(split.controls, LoomPointerControls())
-        let controlled = LoomPointerControls.split(["reference": "tile", "roll": 9, "suspended": true, "frozen": false])
+        XCTAssertEqual(split.controls, LoomPointerTransformControls())
+        let controlled = LoomPointerTransformControls.split(["reference": "tile", "roll": 9, "suspended": true, "frozen": false])
         XCTAssertEqual(controlled.specification, ["reference": "tile"])
-        XCTAssertEqual(controlled.controls, LoomPointerControls(roll: .pi, suspended: true, frozen: false))
+        XCTAssertEqual(controlled.controls, LoomPointerTransformControls(roll: .pi, suspended: true, frozen: false))
     }
 
     private func project(_ point: CGPoint, _ m: CATransform3D) -> CGPoint {
