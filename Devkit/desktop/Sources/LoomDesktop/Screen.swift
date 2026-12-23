@@ -1581,15 +1581,19 @@ final class Screen: LoomRuntimeDelegate, LoomFrameDriver {
         if painter.swipes.tracks, swipe(p, dx: dx, dy: dy, precise: precise) { return true }
         var topHit: (element: Element, local: CGPoint)?
         var actionHit: (element: Element, local: CGPoint)?
-        var containerHit: (element: Element, local: CGPoint)?
-        var fieldHit: (element: Element, local: CGPoint)?
+        var container: Element?
+        var input: Element?
+        func collectTargets(_ e: Element, _: CGPoint) -> Bool {
+            if container == nil, e.kind == .scroll || e.kind == .hscroll { container = e }
+            if input == nil, Field.takes(e) { input = e }
+            return container != nil && input != nil
+        }
         let needsTop = runtime.hasSwallowsScroll
         _ = hit(runtime.root, p) { e, local in
             if needsTop, topHit == nil { topHit = (e, local) }
             if actionHit == nil, e.style.onScroll != nil && !e.style.disabled { actionHit = (e, local) }
-            if containerHit == nil, e.kind == .scroll || e.kind == .hscroll { containerHit = (e, local) }
-            if fieldHit == nil, Field.takes(e) { fieldHit = (e, local) }
-            return (!needsTop || topHit != nil) && actionHit != nil && containerHit != nil && fieldHit != nil
+            let found = collectTargets(e, local)
+            return (!needsTop || topHit != nil) && actionHit != nil && found
         }
         let handler = actionHit.flatMap { isBusy($0.element) ? nil : $0 }
         let top = topHit.flatMap { isBusy($0.element) ? nil : $0.element }
@@ -1613,10 +1617,17 @@ final class Screen: LoomRuntimeDelegate, LoomFrameDriver {
             hoverAfterScroll(p)
             return true
         }
+        let row = painter.swipes.open?.element
+        let offset = row.map(painter.swipes.offset)
         if swipe(p, dx: dx, dy: dy, precise: precise) { return true }
+        if let row, offset != painter.swipes.offset(row) {
+            container = nil
+            input = nil
+            _ = hit(runtime.root, p, collectTargets)
+        }
         var targets: [ScrollTarget] = []
         var elements: [String: Element] = [:]
-        var node = containerHit?.element
+        var node = container
         while let e = node {
             if e.kind == .scroll {
                 let id = String(describing: ObjectIdentifier(e))
@@ -1631,7 +1642,7 @@ final class Screen: LoomRuntimeDelegate, LoomFrameDriver {
             }
             node = e.parent
         }
-        let firstField = fieldHit.flatMap { !isBusy($0.element) ? $0.element : nil }
+        let firstField = input.flatMap { !isBusy($0) ? $0 : nil }
         let editor = painter.field.flatMap { field in
             field.element.flatMap { e -> (field: Field, id: String, overflow: Double)? in
                 guard Field.multiline(e), firstField === e else { return nil }
