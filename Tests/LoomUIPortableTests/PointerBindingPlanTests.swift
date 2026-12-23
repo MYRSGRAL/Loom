@@ -11,16 +11,18 @@ final class PointerBindingPlanTests: XCTestCase {
         let element = Element(node: 0, kind: .rect, scope: .empty)
         let layer = Layer()
         let colors = Value.list([.string("accent")])
-        let previous = Binding(layer: layer, reference: element, specification: .record(["colors": colors]), colors: [.fallbackInk])
+        let previous = Binding(layer: layer, reference: element, specification: .record(["colors": colors]))
+        previous.replacePalette([.fallbackInk], generation: 0)
         element.updateStyle {
             $0.pointerTransform = .record(["colors": colors, "roll": .double(1.5), "frozen": .bool(true)])
         }
 
-        guard case let .update(binding, controls) = Plan.make(for: element, layer: layer, previous: previous, resolveColor: unexpectedColor) else {
+        guard case let .update(binding, controls, restoreBackground) = Plan.make(for: element, layer: layer, previous: previous, paletteGeneration: 0, resolveColor: unexpectedColor) else {
             return XCTFail()
         }
         XCTAssertTrue(binding === previous)
         XCTAssertEqual(controls, LoomPointerTransformControls(roll: 1.5, frozen: true))
+        XCTAssertFalse(restoreBackground)
     }
 
     func testSameSpecificationReplacesBindingWhenReferenceChanges() {
@@ -34,12 +36,46 @@ final class PointerBindingPlanTests: XCTestCase {
         let previous = Binding(layer: layer, reference: parent, specification: specification)
         element.updateStyle { $0.id = "anchor" }
 
-        guard case let .replace(binding, _, restoreBackground) = Plan.make(for: element, layer: layer, previous: previous, resolveColor: unexpectedColor) else {
+        guard case let .replace(binding, _, restoreBackground) = Plan.make(for: element, layer: layer, previous: previous, paletteGeneration: 0, resolveColor: unexpectedColor) else {
             return XCTFail()
         }
         XCTAssertTrue(binding.reference === element)
         XCTAssertFalse(binding === previous)
         XCTAssertFalse(restoreBackground)
+    }
+
+    func testThemeChangeRefreshesPaletteOnExistingBinding() {
+        let element = Element(node: 0, kind: .rect, scope: .empty)
+        let layer = Layer()
+        element.updateStyle {
+            $0.pointerTransform = .record(["colors": .list([.string("themeOnly")])])
+        }
+        guard case let .replace(initial, _, _) = Plan.make(for: element, layer: layer, previous: nil, paletteGeneration: 0, resolveColor: { _ in .fallbackInk }) else {
+            return XCTFail()
+        }
+        XCTAssertNotNil(initial.color)
+        var lookups = 0
+        let recolor = Plan.make(for: element, layer: layer, previous: initial, paletteGeneration: 1) { _ in
+            lookups += 1
+            return nil
+        }
+        guard case let .update(binding, _, restoreBackground) = recolor else { return XCTFail() }
+        XCTAssertTrue(binding === initial)
+        XCTAssertNil(binding.color)
+        XCTAssertTrue(restoreBackground)
+        XCTAssertEqual(lookups, 1)
+
+        guard case let .update(unchanged, _, restoreUnchanged) = Plan.make(for: element, layer: layer, previous: binding, paletteGeneration: 1, resolveColor: unexpectedColor) else {
+            return XCTFail()
+        }
+        XCTAssertTrue(unchanged === initial)
+        XCTAssertFalse(restoreUnchanged)
+
+        let recovered = Plan.make(for: element, layer: layer, previous: binding, paletteGeneration: 2) { _ in .fallbackInk }
+        guard case let .update(recolored, _, restoreRecolored) = recovered else { return XCTFail() }
+        XCTAssertTrue(recolored === initial)
+        XCTAssertNotNil(recolored.color)
+        XCTAssertFalse(restoreRecolored)
     }
 
     func testMissingReferenceRemovesBindingAndRestoresOnlyColoredBackground() {
@@ -50,8 +86,8 @@ final class PointerBindingPlanTests: XCTestCase {
         }
         let previous = Binding(layer: layer, reference: element, specification: .record([:]), colors: [.fallbackInk])
 
-        guard case let .remove(restoreColored) = Plan.make(for: element, layer: layer, previous: previous, resolveColor: unexpectedColor),
-              case let .remove(restoreUncolored) = Plan.make(for: element, layer: layer, previous: nil, resolveColor: unexpectedColor) else {
+        guard case let .remove(restoreColored) = Plan.make(for: element, layer: layer, previous: previous, paletteGeneration: 0, resolveColor: unexpectedColor),
+              case let .remove(restoreUncolored) = Plan.make(for: element, layer: layer, previous: nil, paletteGeneration: 0, resolveColor: unexpectedColor) else {
             return XCTFail()
         }
         XCTAssertTrue(restoreColored)
@@ -71,7 +107,7 @@ final class PointerBindingPlanTests: XCTestCase {
             return .fallbackInk
         }
 
-        guard case let .replace(binding, _, restoreBackground) = Plan.make(for: element, layer: layer, previous: previous, resolveColor: resolveColor) else {
+        guard case let .replace(binding, _, restoreBackground) = Plan.make(for: element, layer: layer, previous: previous, paletteGeneration: 0, resolveColor: resolveColor) else {
             return XCTFail()
         }
         XCTAssertTrue(binding.hasColors)
@@ -97,7 +133,7 @@ final class PointerBindingPlanTests: XCTestCase {
                 return ref == .token("missing") ? nil : .fallbackInk
             }
 
-            guard case let .replace(binding, _, restoreBackground) = Plan.make(for: element, layer: layer, previous: previous, resolveColor: resolveColor) else {
+            guard case let .replace(binding, _, restoreBackground) = Plan.make(for: element, layer: layer, previous: previous, paletteGeneration: 0, resolveColor: resolveColor) else {
                 return XCTFail()
             }
             XCTAssertFalse(binding.hasColors)
@@ -118,7 +154,7 @@ final class PointerBindingPlanTests: XCTestCase {
         ]
         for specification in rejected {
             element.updateStyle { $0.pointerTransform = specification }
-            guard case let .replace(binding, _, restoreBackground) = Plan.make(for: element, layer: layer, previous: nil, resolveColor: unexpectedColor) else {
+            guard case let .replace(binding, _, restoreBackground) = Plan.make(for: element, layer: layer, previous: nil, paletteGeneration: 0, resolveColor: unexpectedColor) else {
                 return XCTFail()
             }
             XCTAssertFalse(binding.hasColors)
@@ -129,7 +165,7 @@ final class PointerBindingPlanTests: XCTestCase {
             $0.pointerTransform = .record(["colors": .list(Array(repeating: .string("accent"), count: maxColors))])
         }
         var count = 0
-        let plan = Plan.make(for: element, layer: layer, previous: nil) { _ in
+        let plan = Plan.make(for: element, layer: layer, previous: nil, paletteGeneration: 0) { _ in
             count += 1
             return .fallbackInk
         }

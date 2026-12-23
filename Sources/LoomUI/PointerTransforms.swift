@@ -76,13 +76,14 @@ extension LoomPointerTransformDriver where Host == LoomViewPointerHost {
 extension Renderer {
     func bindPointer(_ layer: LoomLayer, _ element: Element) {
         guard let view = hostView as? LoomView else { return }
-        let plan = LoomPointerBindingPlan.make(for: element, layer: layer, previous: layer.surface?.pointer) { theme.colorOrNil($0) }
+        let plan = LoomPointerBindingPlan.make(for: element, layer: layer, previous: layer.surface?.pointer, paletteGeneration: themeGeneration) { theme.colorOrNil($0) }
         switch plan {
         case let .remove(restoreBackground):
             unbindPointer(layer)
             if restoreBackground { layer.backgroundColor = theme.colorOrNil(element.style.background) }
             applyTransform(element, layer, element.style)
-        case let .update(binding, controls):
+        case let .update(binding, controls, restoreBackground):
+            if restoreBackground { layer.backgroundColor = theme.colorOrNil(element.style.background) }
             pointerTransforms?.update(binding, controls)
         case let .replace(binding, controls, restoreBackground):
             let driver = pointerTransforms ?? LoomPointerTransforms(view: view)
