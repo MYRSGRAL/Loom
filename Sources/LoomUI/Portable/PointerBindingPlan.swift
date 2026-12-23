@@ -4,10 +4,10 @@ enum LoomPointerBindingPlan<Layer: AnyObject> {
     typealias Binding = LoomPointerTransformBinding<Layer>
 
     case remove(restoreBackground: Bool)
-    case update(Binding, LoomPointerTransformControls)
+    case update(Binding, LoomPointerTransformControls, restoreBackground: Bool)
     case replace(Binding, LoomPointerTransformControls, restoreBackground: Bool)
 
-    static func make(for element: Element, layer: Layer, previous: Binding?, resolveColor: (ColorRef) -> LoomColor?) -> Self {
+    static func make(for element: Element, layer: Layer, previous: Binding?, paletteGeneration: Int, resolveColor: (ColorRef) -> LoomColor?) -> Self {
         let (specification, controls) = LoomPointerTransformControls.split(element.style.pointerTransform)
         guard let reference = LoomPointerTransformSpec.reference(in: specification, from: element) else {
             return .remove(restoreBackground: LoomPointerTransformsPlan.shouldRestoreBackground(hadColors: previous?.hasColors == true))
@@ -16,12 +16,20 @@ enum LoomPointerBindingPlan<Layer: AnyObject> {
             sameSpecification: previous.specification == specification,
             sameReference: previous.reference === reference
         ) {
-            return .update(previous, controls)
+            let restoreBackground = refreshPalette(previous, generation: paletteGeneration, resolveColor: resolveColor)
+            return .update(previous, controls, restoreBackground: restoreBackground)
         }
-        let colors = resolveColors(in: specification, resolveColor: resolveColor)
-        let binding = Binding(layer: layer, reference: reference, specification: specification, colors: colors)
+        let binding = Binding(layer: layer, reference: reference, specification: specification)
+        binding.replacePalette(resolveColors(in: specification, resolveColor: resolveColor), generation: paletteGeneration)
         let restoreBackground = LoomPointerHostPlan.shouldClearBackground(hadColors: previous?.hasColors == true, hasColors: binding.hasColors)
         return .replace(binding, controls, restoreBackground: restoreBackground)
+    }
+
+    private static func refreshPalette(_ binding: Binding, generation: Int, resolveColor: (ColorRef) -> LoomColor?) -> Bool {
+        guard binding.paletteGeneration != generation else { return false }
+        let hadColors = binding.hasColors
+        binding.replacePalette(resolveColors(in: binding.specification, resolveColor: resolveColor), generation: generation)
+        return LoomPointerHostPlan.shouldClearBackground(hadColors: hadColors, hasColors: binding.hasColors)
     }
 
     private static func resolveColors(in specification: Value, resolveColor: (ColorRef) -> LoomColor?) -> [LoomColor] {
