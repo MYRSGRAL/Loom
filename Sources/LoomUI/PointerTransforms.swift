@@ -56,6 +56,7 @@ final class LoomViewPointerHost: LoomPointerTransformHost {
         }
         if let color = binding.color, LoomPointerTransformsPlan.shouldReplaceBackgroundColor(hasColor: true, hasShader: layer.shader != nil, colorsEqual: layer.backgroundColor == color) {
             layer.backgroundColor = color
+            binding.lastAppliedBackgroundColor = color
         }
     }
 }
@@ -76,26 +77,30 @@ extension LoomPointerTransformDriver where Host == LoomViewPointerHost {
 extension Renderer {
     func bindPointer(_ layer: LoomLayer, _ element: Element) {
         guard let view = hostView as? LoomView else { return }
-        let plan = LoomPointerBindingPlan.make(for: element, layer: layer, previous: layer.surface?.pointer, paletteGeneration: themeGeneration) { theme.colorOrNil($0) }
+        let previous = layer.surface?.pointer
+        let plan = LoomPointerBindingPlan.make(for: element, layer: layer, previous: previous, paletteGeneration: themeGeneration) { theme.colorOrNil($0) }
         switch plan {
         case let .remove(restoreBackground):
             unbindPointer(layer)
-            if restoreBackground { restorePointerBackground(layer, element) }
+            if restoreBackground { restorePointerBackground(layer, element, binding: previous) }
             applyTransform(element, layer, element.style)
         case let .update(binding, controls, restoreBackground):
-            if restoreBackground { restorePointerBackground(layer, element) }
+            if restoreBackground { restorePointerBackground(layer, element, binding: binding) }
             pointerTransforms?.update(binding, controls)
         case let .replace(binding, controls, restoreBackground):
             let driver = pointerTransforms ?? LoomPointerTransforms(view: view)
             pointerTransforms = driver
-            if restoreBackground { restorePointerBackground(layer, element) }
+            if restoreBackground { restorePointerBackground(layer, element, binding: previous) }
             layer.surfaceIfNeeded().pointer = binding
             driver.bind(binding, controls, to: layer)
         }
     }
 
-    private func restorePointerBackground(_ layer: LoomLayer, _ element: Element) {
-        guard let restore = LoomPointerBindingPlan<LoomLayer>.backgroundRestore(for: element, hasShader: layer.shader != nil) else { return }
+    private func restorePointerBackground(_ layer: LoomLayer, _ element: Element, binding: LoomPointerBinding?) {
+        let shader = layer.shader
+        guard let restore = LoomPointerBindingPlan<LoomLayer>.backgroundRestore(
+            for: element, hasShader: shader != nil, shaderBackground: shader?.background, binding: binding
+        ) else { return }
         layer.backgroundColor = restore.defaultToken.map { theme.color(restore.reference, default: $0) } ?? theme.colorOrNil(restore.reference)
     }
 

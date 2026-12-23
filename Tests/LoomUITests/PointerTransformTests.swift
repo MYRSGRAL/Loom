@@ -428,6 +428,7 @@ final class PointerTransformTests: XCTestCase {
             Divider().foreground("separatorInk").pointerTransform(colors: ["pointerInk"]).id("styled-separator")
             TextField("Name", text: $name).pointerTransform(colors: ["pointerInk"]).id("field")
             Rect().frame(width: 80, height: 20).pointerTransform(colors: ["pointerInk"]).id("shaded")
+            Rect().frame(width: 80, height: 20).pointerTransform(colors: ["pointerInk"]).id("inherited")
         }.frame(width: 120, height: 120)
         """
         let document = try Document(data: LoomCompiler.compile(source).encoded())
@@ -457,23 +458,28 @@ final class PointerTransformTests: XCTestCase {
         let styledDividerLayer = try layer("styled-separator")
         let fieldLayer = try layer("field")
         let shadedLayer = try layer("shaded")
-        for layer in [dividerLayer, styledDividerLayer, fieldLayer, shadedLayer] {
+        let inheritedLayer = try layer("inherited")
+        for layer in [dividerLayer, styledDividerLayer, fieldLayer, shadedLayer, inheritedLayer] {
             XCTAssertTrue(layer.surface?.pointer?.hasColors == true)
         }
         let shader = shadedLayer.beginShading()
         shader.background = shaded
         defer { shadedLayer.endShading() }
+        let inheritedShader = inheritedLayer.beginShading()
+        XCTAssertEqual(inheritedShader.background, paletteInk)
+        defer { inheritedLayer.endShading() }
 
         let previousRecolors = view.themeStats.recolored
         view.theme = themeB
         XCTAssertEqual(view.themeStats.recolored, previousRecolors + 1)
-        for layer in [dividerLayer, styledDividerLayer, fieldLayer, shadedLayer] {
+        for layer in [dividerLayer, styledDividerLayer, fieldLayer, shadedLayer, inheritedLayer] {
             XCTAssertTrue(layer.surface?.pointer?.hasColors == false)
         }
         XCTAssertEqual(dividerLayer.backgroundColor, separator)
         XCTAssertEqual(styledDividerLayer.backgroundColor, styledSeparator)
         XCTAssertEqual(fieldLayer.backgroundColor, field)
         XCTAssertEqual(shader.background, shaded)
+        XCTAssertNil(inheritedShader.background)
     }
 
     @MainActor func testShaderFpsCapsArgumentWritesAndWritesTheSettledPose() throws {
