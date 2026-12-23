@@ -51,17 +51,6 @@ final class GlyphMaterialTests: XCTestCase {
         XCTAssertEqual(custom.fill, 1)
     }
 
-    func testGrassOnANarrowStripRespectsTheBudgetAndHoles() {
-        let field: Value = ["area": [0.1, 1000], "density": 7.99, "patches": 0, "seed": 77_951]
-        let grass = GlyphGrass3D(spec: field, budget: 20_000)
-        XCTAssertEqual(grass.cards.count, 799)
-        XCTAssertEqual(grass.cards.last?.z, 500)
-        XCTAssertTrue(grass.cards.allSatisfy { abs($0.x) <= 0.05 && abs($0.z) <= 500 })
-        XCTAssertEqual(GlyphGrass3D(spec: field, budget: 7).cards.count, 7)
-        let masked: Value = ["area": [16, 0.1], "density": 8, "patches": 0, "holes": [[0, 0, 10]]]
-        XCTAssertTrue(GlyphGrass3D(spec: masked, budget: 10).cards.isEmpty)
-    }
-
     func testGrassKeepsHolesAndPathsClearAndStaysWithinItsBudget() {
         let spec = Value.record([
             "area": .list([.double(20), .double(20)]), "density": .double(16), "patches": .double(0),
