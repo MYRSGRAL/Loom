@@ -1369,13 +1369,14 @@ final class Screen: LoomRuntimeDelegate, LoomFrameDriver {
         }
         let s = e.style, f = fraction(e, at: local), value = s.minValue + f * (s.maxValue - s.minValue)
         if SeekBar.takes(e) {
-            if let hovered = scrubHover, hovered.element === e, hovered.value != value {
-                scrubHover = (e, value)
-                scrub(e, "hover", value)
+            let preview = scrubValue(e, at: local, trackFraction: f)
+            if let hovered = scrubHover, hovered.element === e, hovered.value != preview {
+                scrubHover = (e, preview)
+                scrub(e, "hover", preview)
             }
             if SeekBar.isLive(e) { return change(e, .double(value)) }
             painter.scrub = (e, f)
-            scrub(e, "move", value)
+            scrub(e, "move", preview)
             loom_host_redraw()
         } else if Painter.KnobSlider(e) != nil {
             change(e, .double(value))
@@ -1397,6 +1398,18 @@ final class Screen: LoomRuntimeDelegate, LoomFrameDriver {
             fraction = (local.x - s.padding.leading - 8) / max(1, e.frame.width - s.padding.horizontal - 16)
         }
         return max(0, min(1, Double(fraction)))
+    }
+
+    private func scrubValue(_ e: Element, at local: CGPoint, trackFraction: Double) -> Double {
+        let fraction: Double
+        if SeekBar.usesControlWidth(e) {
+            let width = e.frame.width
+            fraction = width > 0 ? Double(max(0, min(1, local.x / width))) : 0
+        } else {
+            fraction = trackFraction
+        }
+        let s = e.style
+        return s.minValue + fraction * (s.maxValue - s.minValue)
     }
 
     private func scrub(_ e: Element, _ phase: String, _ value: Double?) {
@@ -1439,7 +1452,7 @@ final class Screen: LoomRuntimeDelegate, LoomFrameDriver {
             scrub(old.element, "hover", nil)
         }
         guard let (e, local) = found else { return }
-        let value = e.style.minValue + fraction(e, at: local) * (e.style.maxValue - e.style.minValue)
+        let value = scrubValue(e, at: local, trackFraction: fraction(e, at: local))
         guard scrubHover?.value != value else { return }
         scrubHover = (e, value)
         scrub(e, "hover", value)
