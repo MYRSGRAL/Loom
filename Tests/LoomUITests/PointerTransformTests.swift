@@ -366,6 +366,60 @@ final class PointerTransformTests: XCTestCase {
         XCTAssertNil(shine.backgroundColor)
     }
 
+    @MainActor func testRemovingAPointerPaletteRestoresThemedShapeForeground() throws {
+        let source = """
+        state active = true
+        state colored = true
+        Rect().frame(width: 80, height: 40).foreground("baseInk")
+            .pointerTransform(active ? ["colors": colored ? ["pointerInk"] : []] : ["reference": "missing"])
+            .id("shape")
+        """
+        let document = try Document(data: LoomCompiler.compile(source).encoded())
+        let pointerInk = LoomTheme.rgb(0xc01020)
+        let baseA = LoomTheme.rgb(0x102030)
+        let baseB = LoomTheme.rgb(0x305070)
+        var themeA = LoomTheme.light
+        themeA.colors["baseInk"] = baseA
+        themeA.colors["pointerInk"] = pointerInk
+        var themeB = themeA
+        themeB.colors["baseInk"] = baseB
+        themeB.colors["pointerInk"] = nil
+        let view = LoomView(document: document, theme: themeA, frame: NSRect(x: 0, y: 0, width: 80, height: 40), trust: .app)
+        let window = NSWindow(contentRect: view.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = view
+        defer { window.close() }
+        view.updateNow()
+
+        let element = try XCTUnwrap(view.element(id: "shape"))
+        let layer = try XCTUnwrap(element.renderObject as? LoomLayer)
+        XCTAssertNil(element.style.background)
+        XCTAssertEqual(element.style.foreground, .token("baseInk"))
+        XCTAssertEqual(layer.backgroundColor, pointerInk)
+
+        let binding = try XCTUnwrap(layer.surface?.pointer)
+        let previousRecolors = view.themeStats.recolored
+        view.theme = themeB
+        XCTAssertEqual(view.themeStats.recolored, previousRecolors + 1)
+        XCTAssertTrue(layer.surface?.pointer === binding)
+        XCTAssertEqual(layer.backgroundColor, baseB)
+
+        view.theme = themeA
+        XCTAssertEqual(layer.backgroundColor, pointerInk)
+        view.runtime.set("colored", .bool(false))
+        view.updateNow()
+        XCTAssertNotNil(layer.surface?.pointer)
+        XCTAssertEqual(layer.backgroundColor, baseA)
+
+        view.runtime.set("colored", .bool(true))
+        view.updateNow()
+        XCTAssertEqual(layer.backgroundColor, pointerInk)
+        view.runtime.set("active", .bool(false))
+        view.updateNow()
+        XCTAssertNil(layer.surface?.pointer)
+        XCTAssertEqual(layer.backgroundColor, baseA)
+    }
+
     @MainActor func testShaderFpsCapsArgumentWritesAndWritesTheSettledPose() throws {
         guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { throw XCTSkip("Tests animated pointer motion") }
         let source = """

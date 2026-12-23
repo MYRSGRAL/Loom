@@ -48,6 +48,7 @@ final class PointerBindingPlanTests: XCTestCase {
         let element = Element(node: 0, kind: .rect, scope: .empty)
         let layer = Layer()
         element.updateStyle {
+            $0.foreground = .token("baseInk")
             $0.pointerTransform = .record(["colors": .list([.string("themeOnly")])])
         }
         guard case let .replace(initial, _, _) = Plan.make(for: element, layer: layer, previous: nil, paletteGeneration: 0, resolveColor: { _ in .fallbackInk }) else {
@@ -63,6 +64,7 @@ final class PointerBindingPlanTests: XCTestCase {
         XCTAssertTrue(binding === initial)
         XCTAssertNil(binding.color)
         XCTAssertTrue(restoreBackground)
+        XCTAssertEqual(Plan.backgroundColorReference(for: element), .token("baseInk"))
         XCTAssertEqual(lookups, 1)
 
         guard case let .update(unchanged, _, restoreUnchanged) = Plan.make(for: element, layer: layer, previous: binding, paletteGeneration: 1, resolveColor: unexpectedColor) else {
@@ -76,6 +78,17 @@ final class PointerBindingPlanTests: XCTestCase {
         XCTAssertTrue(recolored === initial)
         XCTAssertNotNil(recolored.color)
         XCTAssertFalse(restoreRecolored)
+    }
+
+    func testRestoredShapeBackgroundUsesForegroundOnlyWhenBackgroundIsAbsent() {
+        let kinds: [NodeKind] = [.rect, .circle, .text]
+        for kind in kinds {
+            let element = Element(node: 0, kind: kind, scope: .empty)
+            element.updateStyle { $0.foreground = .token("ink") }
+            XCTAssertEqual(Plan.backgroundColorReference(for: element), kind == .text ? nil : .token("ink"))
+            element.updateStyle { $0.background = .token("paper") }
+            XCTAssertEqual(Plan.backgroundColorReference(for: element), .token("paper"))
+        }
     }
 
     func testMissingReferenceRemovesBindingAndRestoresOnlyColoredBackground() {
