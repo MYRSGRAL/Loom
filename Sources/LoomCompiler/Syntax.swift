@@ -27,7 +27,7 @@ struct Token {
     var end: Int = 0
     var contentLine: Int = 0
     var interpolations: [Location] = []
-    var integer: Int? = nil
+    var integerMagnitude: UInt? = nil
 }
 
 struct Lexer {
@@ -328,9 +328,9 @@ struct Lexer {
         return false
     }
 
-    private mutating func shortInteger() -> Int? {
+    private mutating func shortInteger() -> UInt? {
         var end = i
-        var value = 0
+        var value: UInt = 0
         while end < chars.codes.count {
             let byte = chars.codes[end]
             guard Self.isDigit(byte) else {
@@ -338,7 +338,7 @@ struct Lexer {
                 break
             }
             let (times, multiplyOverflow) = value.multipliedReportingOverflow(by: 10)
-            let (sum, addOverflow) = times.addingReportingOverflow(Int(byte - UInt8(ascii: "0")))
+            let (sum, addOverflow) = times.addingReportingOverflow(UInt(byte - UInt8(ascii: "0")))
             guard !multiplyOverflow, !addOverflow else { return nil }
             value = sum
             end += 1
@@ -399,7 +399,7 @@ struct Lexer {
                 produced.append(Token(kind: .ident(s), loc: loc, end: u16))
             } else if byte.map(Lexer.isDigit) ?? chars[i].isNumber {
                 if let value = shortInteger() {
-                    produced.append(Token(kind: .number(Double(value), isInt: true), loc: loc, end: u16, integer: value))
+                    produced.append(Token(kind: .number(Double(value), isInt: true), loc: loc, end: u16, integerMagnitude: value))
                     continue
                 }
                 var s = ""
@@ -418,7 +418,7 @@ struct Lexer {
                     produced.append(Token(kind: .string(s + "%"), loc: loc, end: u16))
                     continue
                 }
-                produced.append(Token(kind: .number(v, isInt: isInt), loc: loc, end: u16, integer: isInt ? Int(s) : nil))
+                produced.append(Token(kind: .number(v, isInt: isInt), loc: loc, end: u16, integerMagnitude: isInt ? UInt(s) : nil))
             } else if byte == UInt8(ascii: "\""), atRawQuote {
                 advance(); advance(); advance()
                 if i < chars.count, chars[i] == "\n" || chars[i] == "\r\n" { advance() }
