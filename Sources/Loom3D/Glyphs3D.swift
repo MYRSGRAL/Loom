@@ -366,14 +366,9 @@ final class GlyphGrass3D {
             return (SIMD2(Scene3DModel.float(l[0], 0), Scene3DModel.float(l[1], 0)), SIMD2(Scene3DModel.float(l[2], 0), Scene3DModel.float(l[3], 0)), max(0, Scene3DModel.float(l[4], 0)))
         }
         let cap = max(0, budget)
-        var step = density > 0 ? 1 / density.squareRoot() : 0
-        if step > 0, Double(width / step) * Double(depth / step) > Double(cap) * 4 {
-            step = (width * depth / Float(cap * 4)).squareRoot()
-        }
         var out: [GrassCard] = []
-        if step > 0, cap > 0 {
-            let nx = Int(width / step), nz = Int(depth / step)
-            out.reserveCapacity(min(cap, nx * nz))
+        if let grid = GlyphGrassGrid3D(width: width, depth: depth, density: density, budget: cap) {
+            out.reserveCapacity(min(cap, grid.x.count * grid.z.count))
             func hash(_ x: Int, _ z: Int, _ salt: UInt32) -> UInt32 {
                 var h = UInt32(truncatingIfNeeded: x) &* 0x8DA6_B343 &+ UInt32(truncatingIfNeeded: z) &* 0xD816_3841 &+ (seed ^ salt) &* 0xCB1A_B31F
                 h ^= h >> 15; h = h &* 0x2C1B_3C6D; h ^= h >> 12; h = h &* 0x297A_2D39; h ^= h >> 15
@@ -387,11 +382,11 @@ final class GlyphGrass3D {
                 let a = unit(hash(ix, iz, 77)), b = unit(hash(ix + 1, iz, 77)), c = unit(hash(ix, iz + 1, 77)), d = unit(hash(ix + 1, iz + 1, 77))
                 return (a + (b - a) * sx) + ((c + (d - c) * sx) - (a + (b - a) * sx)) * sz
             }
-            outer: for iz in 0..<nz {
-                for ix in 0..<nx {
+            outer: for iz in 0..<grid.z.count {
+                for ix in 0..<grid.x.count {
                     let h = hash(ix, iz, 1)
-                    let x = -width / 2 + (Float(ix) + unit(h)) * step
-                    let z = -depth / 2 + (Float(iz) + unit(h >> 16)) * step
+                    let x = grid.x.position(ix, jitter: unit(h))
+                    let z = grid.z.position(iz, jitter: unit(h >> 16))
                     let edge = 0.85 + 0.3 * unit(hash(ix, iz, 5))
                     if patches > 0, noise(x / 3, z / 3) * 0.7 + noise(x / 1.1 + 31, z / 1.1 + 17) * 0.3 < patches { continue }
                     if holes.contains(where: { simd_length(SIMD2(x - $0.x, z - $0.y)) < $0.z * edge }) { continue }
