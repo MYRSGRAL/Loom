@@ -64,7 +64,7 @@ final class PointerBindingPlanTests: XCTestCase {
         XCTAssertTrue(binding === initial)
         XCTAssertNil(binding.color)
         XCTAssertTrue(restoreBackground)
-        XCTAssertEqual(Plan.backgroundColorReference(for: element), .token("baseInk"))
+        XCTAssertEqual(Plan.backgroundRestore(for: element, hasShader: false)?.reference, .token("baseInk"))
         XCTAssertEqual(lookups, 1)
 
         guard case let .update(unchanged, _, restoreUnchanged) = Plan.make(for: element, layer: layer, previous: binding, paletteGeneration: 1, resolveColor: unexpectedColor) else {
@@ -85,10 +85,37 @@ final class PointerBindingPlanTests: XCTestCase {
         for kind in kinds {
             let element = Element(node: 0, kind: kind, scope: .empty)
             element.updateStyle { $0.foreground = .token("ink") }
-            XCTAssertEqual(Plan.backgroundColorReference(for: element), kind == .text ? nil : .token("ink"))
+            XCTAssertEqual(Plan.backgroundRestore(for: element, hasShader: false)?.reference, kind == .text ? nil : .token("ink"))
             element.updateStyle { $0.background = .token("paper") }
-            XCTAssertEqual(Plan.backgroundColorReference(for: element), .token("paper"))
+            XCTAssertEqual(Plan.backgroundRestore(for: element, hasShader: false)?.reference, .token("paper"))
         }
+    }
+
+    func testDividerAndTextFieldRestoreTheirThemeDefaults() throws {
+        let divider = Element(node: 0, kind: .divider, scope: .empty)
+        let field = Element(node: 1, kind: .textField, scope: .empty)
+
+        let defaultDivider = try XCTUnwrap(Plan.backgroundRestore(for: divider, hasShader: false))
+        let defaultField = try XCTUnwrap(Plan.backgroundRestore(for: field, hasShader: false))
+        XCTAssertNil(defaultDivider.reference)
+        XCTAssertNil(defaultField.reference)
+        XCTAssertEqual(defaultDivider.defaultToken, "separator")
+        XCTAssertEqual(defaultField.defaultToken, "surface")
+
+        for element in [divider, field] {
+            element.updateStyle {
+                $0.foreground = .token("ink")
+                $0.background = .token("paper")
+            }
+        }
+        let styledDivider = try XCTUnwrap(Plan.backgroundRestore(for: divider, hasShader: false))
+        let styledField = try XCTUnwrap(Plan.backgroundRestore(for: field, hasShader: false))
+        XCTAssertEqual(styledDivider.reference, .token("ink"))
+        XCTAssertEqual(styledField.reference, .token("paper"))
+        XCTAssertEqual(styledDivider.defaultToken, "separator")
+        XCTAssertEqual(styledField.defaultToken, "surface")
+        XCTAssertNil(Plan.backgroundRestore(for: divider, hasShader: true))
+        XCTAssertNil(Plan.backgroundRestore(for: field, hasShader: true))
     }
 
     func testMissingReferenceRemovesBindingAndRestoresOnlyColoredBackground() {
