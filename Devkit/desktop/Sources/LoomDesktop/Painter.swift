@@ -135,13 +135,14 @@ final class Painter {
         }
         if look.draws { content(e, look, c, bounds, radii, visible) }
         guard !leaf else { return }
-        guard look.clips else { return drawChildren(e, c, visible) }
         let scrolls = e.kind.isScroll
-        c.clipping(bounds, radii) { clipped in
-            var inner = clipped
-            if scrolls { inner.t = clipped.t.moved(-e.scrollOffset.x.native, -e.scrollOffset.y.native) }
-            drawChildren(e, inner, visible.shared(area))
+        func descend(_ canvas: Canvas, _ visible: Area) {
+            var inner = canvas
+            if scrolls { inner.t = canvas.t.moved(-e.scrollOffset.x.native, -e.scrollOffset.y.native) }
+            drawChildren(e, inner, visible)
         }
+        guard look.clips else { return descend(c, visible) }
+        c.clipping(bounds, radii) { descend($0, visible.shared(area)) }
         if scrolls { scroller(e, c) }
     }
 
