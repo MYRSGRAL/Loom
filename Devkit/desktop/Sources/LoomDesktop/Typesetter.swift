@@ -319,6 +319,7 @@ final class Typesetter: TextMeasurer, LoomSpanTextLayout {
     let images: Images
     let shaper = HostTextShaper()
     let spoilers = Spoilers()
+    private var spanHistory = LoomSpans.StreamHistory()
     var rects: (TextBlock, Mark, (Int) -> CGPoint) -> [CGRect] = { $0.rects($1.start, $1.end, origin: $2) }
     var edges: (TextBlock, [Int]) -> [Double]? = { block, bytes in
         guard block.lines == 1, !block.truncated, !block.runsRightToLeft else { return nil }
@@ -459,7 +460,7 @@ final class Typesetter: TextMeasurer, LoomSpanTextLayout {
         if s.strikethrough { flags |= 4 }
         let face = palette.face(spec)
         let lineHeight = spec.lineHeight(pointSize: CGFloat(face.size)).map { Double($0) }
-        let parsed = s.markdown.isEmpty && s.spans.isNull ? nil : e.textRuns
+        let parsed = s.markdown.isEmpty && s.spans.isNull ? nil : spanHistory.textRuns(for: e)
         let shown = drawing || parsed?.hasSpoiler == true ? spoilers.shown(e, parsed, drawing: drawing) : 0
         if let parsed, !parsed.isPlain, !parsed.string.isEmpty {
             var rich = content(parsed.rich, spec, base, flags, kern: Double(s.kerning), link: s.markdownLinkInk, shown: shown, for: e)

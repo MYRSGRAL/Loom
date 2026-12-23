@@ -605,7 +605,10 @@ public enum LoomSpans {
     }
 
     public static func parse(_ spans: Value, markdown: String, boldInk: ColorRef?, linkWeight: String = "") -> LoomRichText {
-        let parsed = LoomSpans.parse(spans)
+        applyingMarkdown(to: parse(spans), markdown: markdown, boldInk: boldInk, linkWeight: linkWeight)
+    }
+
+    package static func applyingMarkdown(to parsed: LoomRichText, markdown: String, boldInk: ColorRef?, linkWeight: String) -> LoomRichText {
         guard !markdown.isEmpty else { return parsed }
         let rich = markdown == LoomRichMarkdown.mode
         let bold = markdown != LoomMarkdown.linksOnly
@@ -676,14 +679,128 @@ public enum LoomSpans {
     public static func parse(_ v: Value) -> LoomRichText {
         if case let .spans(s) = v { return s.rich }
         guard case let .list(items) = v else { return LoomRichText(string: "", runs: []) }
-        let limit = Swift.min(items.count, maxSpans)
-        guard limit > 0 else { return LoomRichText(string: "", runs: []) }
-        var string = ""
-        var runs: [LoomRun] = []
-        runs.reserveCapacity(limit)
-        var location = 0
-        for idx in 0..<limit {
-            let item = items[idx]
+        return parse(items.prefix(maxSpans), after: LoomRichText(string: "", runs: []))
+    }
+
+    public struct StreamHistory {
+        private var start: String?
+        private var previous: Stream?
+
+        public init() {}
+
+        public mutating func textRuns(for element: Element) -> LoomParsedSpans {
+            let style = element.style
+            guard style.secretText.isEmpty, case let .list(items) = style.spans,
+                  Stream.spanCount.contains(items.count), let rich = update(items) else { return element.textRuns }
+            return LoomParsedSpans(LoomSpans.applyingMarkdown(to: rich, markdown: style.markdown,
+                                                               boldInk: style.markdownInk, linkWeight: style.markdownLink))
+        }
+
+        package mutating func update(_ items: [Value]) -> LoomRichText? {
+            guard Stream.spanCount.contains(items.count), case let .record(record) = items[0],
+                  case let .string(text)? = record["text"], !text.isEmpty, text.utf8.count <= 1024 else {
+                self = Self()
+                return nil
+            }
+            guard let start, LoomText.identical(start, text) else {
+                self.start = text
+                previous = nil
+                return nil
+            }
+            previous = Stream(items, previous: previous)
+            return previous?.rich
+        }
+    }
+
+    package struct Stream {
+        private struct End {
+            var text = 0
+            var retained = 0
+        }
+
+        private let items: [Value]
+        private let ends: [End]
+        package let rich: LoomRichText
+
+        package static let spanCount = 64...256
+
+        package init?(_ items: [Value], previous: Stream?) {
+            guard Self.spanCount.contains(items.count) else { return nil }
+            var matched = 0
+            if let previous {
+                let limit = Swift.min(items.count, previous.items.count)
+                while matched < limit, Self.identical(items[matched], previous.items[matched]) {
+                    matched += 1
+                }
+            }
+            var ends = previous.map { Array($0.ends.prefix(matched)) } ?? []
+            ends.reserveCapacity(items.count)
+            var end = ends.last ?? End()
+            for item in items[matched...] {
+                guard case let .record(record) = item, record.shape.keys.count <= 8 else { return nil }
+                var textBytes = 0
+                for index in record.values.indices {
+                    let key = record.shape.keys[index]
+                    guard key.utf8.count <= 32 else { return nil }
+                    let value = record.values[index]
+                    if key == "text" {
+                        guard textBytes == 0, case let .string(text) = value, !text.isEmpty else { return nil }
+                        textBytes = text.utf8.count
+                    }
+                    switch value {
+                    case let .string(string):
+                        guard string.utf8.count <= 32_768 - end.retained else { return nil }
+                        end.retained += string.utf8.count
+                    case .bool, .null, .int, .double: break
+                    default: return nil
+                    }
+                }
+                guard textBytes > 0 else { return nil }
+                end.text += textBytes
+                ends.append(end)
+            }
+            self.items = items
+            self.ends = ends
+            if let previous, matched >= 32 {
+                if matched == items.count, matched == previous.items.count {
+                    rich = previous.rich
+                } else {
+                    let source = previous.rich.string
+                    let end = source.utf8.index(source.utf8.startIndex, offsetBy: ends[matched - 1].text)
+                    let prefix = LoomRichText(string: String(source[..<end]), runs: Array(previous.rich.runs.prefix(matched)))
+                    rich = LoomSpans.parse(items[matched...], after: prefix)
+                }
+            } else {
+                rich = LoomSpans.parse(items[...], after: LoomRichText(string: "", runs: []))
+            }
+        }
+
+        private static func identical(_ a: Value, _ b: Value) -> Bool {
+            guard case let .record(x) = a, case let .record(y) = b, x.shape === y.shape else { return false }
+            for index in x.values.indices {
+                switch (x.values[index], y.values[index]) {
+                case let (.string(a), .string(b)):
+                    if !LoomText.identical(a, b) { return false }
+                case let (.double(a), .double(b)):
+                    if a.bitPattern != b.bitPattern { return false }
+                case let (.int(a), .int(b)):
+                    if a != b { return false }
+                case let (.bool(a), .bool(b)):
+                    if a != b { return false }
+                case (.null, .null): break
+                default: return false
+                }
+            }
+            return true
+        }
+    }
+
+    private static func parse(_ items: ArraySlice<Value>, after prefix: LoomRichText) -> LoomRichText {
+        var string = prefix.string
+        var runs = prefix.runs
+        runs.reserveCapacity(runs.count + items.count)
+        var location = runs.last.map { NSMaxRange($0.range) } ?? 0
+        for item in items {
             if case let .record(r) = item {
                 let keys = r.shape.keys
                 let values = r.values
