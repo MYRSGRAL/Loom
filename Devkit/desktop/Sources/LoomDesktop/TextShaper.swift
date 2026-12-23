@@ -93,15 +93,16 @@ final class HostTextShaper: LoomTextShaper {
     }
 
     func clusters(of text: String, style: LoomClusterStyle) -> [LoomGlyphCluster] {
+        guard !text.isEmpty else { return [] }
         let kern = Double(style.kern)
-        if !text.utf8.contains(0x0A) {
-            return paragraph(Paragraph(text: text, face: style.face, kern: kern))
-        }
-        let length = text.utf16.count
+        let key = Paragraph(text: text, face: style.face, kern: kern)
+        if let made = paragraphs.known[key] { return made }
+        let bytes = text.utf8
+        var start = bytes.startIndex
         var result: [LoomGlyphCluster] = []
         var location = 0
-        for part in text.split(separator: "\n", omittingEmptySubsequences: false) {
-            let string = String(part)
+        func appendLine(through end: String.Index) {
+            let string = String(text[start..<end])
             let shaped = paragraph(Paragraph(text: string, face: style.face, kern: kern))
             if location == 0 {
                 result = shaped
@@ -112,12 +113,19 @@ final class HostTextShaper: LoomTextShaper {
                 }
             }
             location += string.utf16.count
-            if location < length {
-                let space = paragraph(Paragraph(text: " ", face: style.face, kern: kern)).first?.advance ?? 0
-                result.append(LoomGlyphCluster(range: NSRange(location: location, length: 1), advance: space))
-            }
-            location += 1
         }
+        var cursor = start
+        while let newline = bytes[cursor...].firstIndex(of: 0x0A) {
+            cursor = bytes.index(after: newline)
+            if newline != start && bytes[bytes.index(before: newline)] == 0x0D { continue }
+            appendLine(through: newline)
+            let space = paragraph(Paragraph(text: " ", face: style.face, kern: kern)).first?.advance ?? 0
+            result.append(LoomGlyphCluster(range: NSRange(location: location, length: 1), advance: space))
+            location += 1
+            start = cursor
+        }
+        if start == bytes.startIndex { return paragraph(key) }
+        appendLine(through: text.endIndex)
         return result
     }
 
