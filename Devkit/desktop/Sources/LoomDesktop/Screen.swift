@@ -562,9 +562,9 @@ final class Screen: LoomRuntimeDelegate {
             painter.selection = nil
             return resign()
         }
-        if select(p, clicks: clicks, extending: modifiers & 1 != 0) { return resign() }
         pressedLink = link(at: p)
-        if !selectingText, pressedLink == nil { grab(at: p) }
+        if select(p, clicks: clicks, extending: modifiers & 1 != 0) { return resign() }
+        if !selectingText, link(at: p) == nil { grab(at: p) }
         guard let (e, local) = hit(p, Self.interactive) else {
             resign()
             return
@@ -689,7 +689,7 @@ final class Screen: LoomRuntimeDelegate {
             return
         }
         if let (e, target) = linkOnPress {
-            if clicks == 1, hypot(p.x - pressStart.x, p.y - pressStart.y) < 4,
+            if clicks == 1, hypot(p.x - pressStart.x, p.y - pressStart.y) < 4, spoiler(at: p) == nil,
                let (now, current) = link(at: p), now === e, target.utf8.elementsEqual(current.utf8) { open(e, target) }
             return
         }
@@ -710,6 +710,7 @@ final class Screen: LoomRuntimeDelegate {
         }
         let placed = type.placed(e)
         if extending, painter.selection?.element === e {
+            pressedLink = nil
             painter.selection?.grow(to: placed.offset(local))
             return true
         }
@@ -718,6 +719,7 @@ final class Screen: LoomRuntimeDelegate {
         let unit: TextSelection.Unit = clicks < 2 ? .character : clicks == 2 ? e.style.selectWhole ? .whole : .word : .paragraph
         painter.selection = TextSelection(e, placed.text, at: placed.offset(local, under: clicks > 1), by: unit)
         selectingText = true
+        if clicks > 1 { pressedLink = nil }
         return clicks > 1
     }
 

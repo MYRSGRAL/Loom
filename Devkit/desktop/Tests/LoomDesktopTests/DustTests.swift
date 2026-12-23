@@ -60,6 +60,21 @@ final class DustTests: XCTestCase {
         XCTAssertEqual(events, ["action reveal spoiler", "link https://example.com"])
     }
 
+    func testReleasingOverASpoilerDoesNotOpenTheLinkAboveIt() throws {
+        var events: [String] = []
+        let screen = try open("Span(\"Terms\").link(\"terms\"); Span(\"Hidden\").spoiler()") { events.append($0) }
+        screen.type.rects = { block, mark, _ in
+            let boundary = 50 - max(0, ((100 - block.size.height) / 2).rounded())
+            return [CGRect(x: 100, y: mark.spoiler ? boundary : boundary - 10, width: 100, height: 10)]
+        }
+        let above = CGPoint(x: 150, y: 49.5), below = CGPoint(x: 150, y: 50.5)
+        click(screen, above, to: below)
+        XCTAssertEqual(events, [])
+        click(screen, above)
+        click(screen, below)
+        XCTAssertEqual(events, ["link terms", "action reveal spoiler"])
+    }
+
     func testAHoldOnAHiddenLinkDoesNotReachTheParent() throws {
         var events: [String] = []
         let screen = try open("Span(\"MMMM\").link(\"terms\").spoiler()", parent: ".onLongPress { emit(\"hold\") }") { events.append($0) }
