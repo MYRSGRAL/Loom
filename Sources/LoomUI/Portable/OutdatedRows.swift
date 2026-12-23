@@ -46,8 +46,15 @@ struct OutdatedRows {
     }
 
     private static func placed(_ row: Element) -> ClosedRange<CGFloat>? {
-        guard let frame = row.layoutChildren.first?.frame, frame.height > 0 else { return nil }
-        return frame.minY...frame.maxY
+        var top = CGFloat.infinity
+        var bottom = -CGFloat.infinity
+        for child in row.layoutChildren {
+            let frame = child.frame
+            guard frame.height > 0 else { continue }
+            top = min(top, frame.minY)
+            bottom = max(bottom, frame.maxY)
+        }
+        return top < bottom ? top...bottom : nil
     }
 
     private static func offset(of index: Int, in list: Element) -> CGFloat {
