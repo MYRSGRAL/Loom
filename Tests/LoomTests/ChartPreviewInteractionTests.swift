@@ -37,6 +37,28 @@ final class ChartPreviewInteractionTests: XCTestCase {
         XCTAssertNil(ChartPreviewInteraction.continueDrag(upper, to: 62, in: area, range: range, minRange: 0.02, pageCount: nil))
     }
 
+    func testUpperHandleRespectsMinimumBelowOnePercent() throws {
+        let area = CGRect(x: 0, y: 1, width: 1024, height: 38)
+        let range = 0.25...0.2578125
+        let minRange = 0.005
+        let drag = try XCTUnwrap(ChartPreviewInteraction.begin(at: 264, in: area, range: range, clicks: 1, paged: false, pageCount: nil)?.drag)
+        XCTAssertEqual(drag, .upperHandle(offset: 0))
+        XCTAssertNil(ChartPreviewInteraction.continueDrag(drag, to: 264, in: area, range: range, minRange: minRange, pageCount: nil))
+        assertRange(ChartPreviewInteraction.continueDrag(drag, to: 263, in: area, range: range, minRange: minRange, pageCount: nil), 0.25...0.2568359375)
+        assertRange(ChartPreviewInteraction.continueDrag(drag, to: 260, in: area, range: range, minRange: minRange, pageCount: nil), range.lowerBound...(range.lowerBound + minRange))
+    }
+
+    func testLowerHandleRespectsMinimumBelowOnePercent() throws {
+        let area = CGRect(x: 0, y: 1, width: 1024, height: 38)
+        let range = 0.25...0.2578125
+        let minRange = 0.005
+        let drag = try XCTUnwrap(ChartPreviewInteraction.begin(at: 256, in: area, range: range, clicks: 1, paged: false, pageCount: nil)?.drag)
+        XCTAssertEqual(drag, .lowerHandle(offset: 0))
+        XCTAssertNil(ChartPreviewInteraction.continueDrag(drag, to: 256, in: area, range: range, minRange: minRange, pageCount: nil))
+        assertRange(ChartPreviewInteraction.continueDrag(drag, to: 257, in: area, range: range, minRange: minRange, pageCount: nil), 0.2509765625...0.2578125)
+        assertRange(ChartPreviewInteraction.continueDrag(drag, to: 260, in: area, range: range, minRange: minRange, pageCount: nil), (range.upperBound - minRange)...range.upperBound)
+    }
+
     func testRecenterAndDoubleClickKeepExistingSemantics() throws {
         let range = 0.4...0.6
         let start = try XCTUnwrap(ChartPreviewInteraction.begin(at: 17, in: area, range: range, clicks: 1, paged: false, pageCount: nil))

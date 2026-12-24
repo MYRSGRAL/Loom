@@ -59,7 +59,7 @@ public enum ChartPreviewInteraction {
     public static func continueDrag(_ drag: Drag, to x: CGFloat, in area: CGRect, range: ClosedRange<Double>, minRange: Double, pageCount: Int?) -> ClosedRange<Double>? {
         guard area.width > 1, x.isFinite else { return nil }
         let fraction = Double((x - area.minX) / area.width)
-        let minimum = min(1, max(0.01, minRange))
+        let minimum = ChartOptions.clampedMinRange(minRange)
         let next: ClosedRange<Double>
         switch drag {
         case let .lowerHandle(offset):

@@ -120,6 +120,10 @@ public struct ChartOptions: Hashable {
 
     public init() {}
 
+    static func clampedMinRange(_ value: Double) -> Double {
+        min(1, max(0.005, value))
+    }
+
     public static func parse(_ v: Value) -> ChartOptions {
         guard case let .record(r) = v else { return ChartOptions() }
         var out = r["_base"].map(ChartOptions.parse) ?? ChartOptions()
@@ -137,7 +141,7 @@ public struct ChartOptions: Hashable {
         if let x = r["loading"] { out.loading = x.isTruthy }
         if let x = r["skeletonSeries"]?.asInt { out.skeletonSeries = max(0, min(ChartData.seriesLimit, x)) }
         if let x = r["error"]?.asString { out.error = x }
-        if let x = r["minRange"]?.asDouble, x.isFinite { out.minRange = max(0.005, min(1, x)) }
+        if let x = r["minRange"]?.asDouble, x.isFinite { out.minRange = clampedMinRange(x) }
         if let x = r["paged"] { out.paged = x.isTruthy }
         if let x = r["strings"], case .record = x { out.strings = LoomChartStrings.parse(x) }
         return out
