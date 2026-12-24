@@ -221,8 +221,8 @@ final class ChartTests: XCTestCase {
         }
     }
 
-    func testClickingAnyPartOfABarZoomsIntoThatBar() throws {
-        for type in ["bars", "stackedBars"] {
+    func testClickingAnyPartOfABarOrStepZoomsIntoThatInterval() throws {
+        for type in ["bars", "stackedBars", "step"] {
             let screen = try open(type: type, count: 7, chart: ["zoomable: true"])
             for index in 0..<7 {
                 for part in [0.1, 0.4, 0.6, 0.9] { tap(screen, CGPoint(x: 16 + 368 * (Double(index) + part) / 7, y: 100)) }
