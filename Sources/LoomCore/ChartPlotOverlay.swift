@@ -63,7 +63,10 @@ public struct ChartPlotOverlay: Equatable {
         var xValue = end
         if type == .step {
             let start = index == 0 ? plotXMin : data.x[index - 1]
-            guard start <= visHi, end >= visLo else { return nil }
+            guard start <= visHi else { return nil }
+            if end < visLo {
+                guard !dualAxis, index + 1 < data.count, visLo - end <= data.x[index + 1] - visLo else { return nil }
+            }
             let anchor = dualAxis ? start + (end - start) * 0.5 : end
             xValue = min(visHi, max(visLo, anchor))
         }

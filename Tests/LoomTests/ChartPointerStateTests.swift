@@ -35,6 +35,17 @@ final class ChartPointerStateTests: XCTestCase {
         }
     }
 
+    func testDualAxisStepUsesTrailingBucketAtTheSamePoint() {
+        let point = CGPoint(x: plot.minX + 26, y: plot.midY)
+        for dualAxis in [false, true] {
+            var pointer = ChartPointerState(), options = ChartOptions()
+            options.dualAxis = dualAxis
+            XCTAssertEqual(pointer.move(at: point, plotRect: plot, type: .step, data: data, options: options, pieSlices: [],
+                                        presentedRange: nil, effectiveRange: 0...1), .cartesian(redrawsBars: false))
+            XCTAssertEqual(pointer.index, dualAxis ? 1 : 0)
+        }
+    }
+
     func testDualAxisStepKeepsTheMarkerAtTheBucketMidpoint() throws {
         let point = CGPoint(x: plot.minX + 26, y: plot.midY)
         var pointer = ChartPointerState(), options = ChartOptions()
@@ -48,10 +59,10 @@ final class ChartPointerStateTests: XCTestCase {
         XCTAssertEqual(overlay.crosshairFrame?.minX, 30)
     }
 
-    func testSingleAxisStepHoverAndZoomFollowTheDrawnBucket() throws {
+    func testSingleAxisStepHoverAndZoomUseTheNearestSample() throws {
         let cases: [(x: [Double], pointX: CGFloat, index: Int, start: CGFloat, end: CGFloat)] = [
-            ([0, 10, 20, 30, 40], 26, 1, 20, 40),
-            ([0, 10, 30, 35, 40], 44, 2, 40, 80)
+            ([0, 10, 20, 30, 40], 26, 0, 0, 20),
+            ([0, 10, 30, 35, 40], 44, 1, 20, 40)
         ]
         for sample in cases {
             let data = ChartData(x: sample.x, series: self.data.series)
@@ -63,8 +74,7 @@ final class ChartPointerStateTests: XCTestCase {
             XCTAssertEqual(start.x, sample.start)
             XCTAssertEqual(end.x, sample.end)
             XCTAssertEqual(start.y, end.y)
-            XCTAssertGreaterThan(sample.pointX, start.x)
-            XCTAssertLessThan(sample.pointX, end.x)
+            XCTAssertGreaterThan(sample.pointX, end.x)
             let point = CGPoint(x: plot.minX + sample.pointX, y: plot.minY + start.y)
             var pointer = ChartPointerState(), options = ChartOptions()
             options.zoomable = true
@@ -88,7 +98,7 @@ final class ChartPointerStateTests: XCTestCase {
     }
 
     func testClippedStepKeepsItsMarkerOnThePlotAndZoomAtTheSample() throws {
-        let visible = ChartPlotViewport(range: 0.2...0.48, left: viewport.left, right: nil, leftTicks: [], rightTicks: [])
+        let visible = ChartPlotViewport(range: 0.2...0.56, left: viewport.left, right: nil, leftTicks: [], rightTicks: [])
         func overlay(_ index: Int?) -> ChartPlotOverlay? {
             ChartPlotOverlay(data: data, type: .step, dualAxis: false, visibleMask: [true], hoveredIndex: index,
                              plotRect: plot, viewport: visible)
@@ -96,7 +106,7 @@ final class ChartPointerStateTests: XCTestCase {
 
         var pointer = ChartPointerState(), options = ChartOptions()
         options.zoomable = true
-        let point = CGPoint(x: plot.minX + plot.width * 12 / 14, y: plot.midY)
+        let point = CGPoint(x: plot.minX + plot.width * 0.95, y: plot.midY)
         pointer.move(at: point, plotRect: plot, type: .step, data: data, options: options, pieSlices: [],
                      presentedRange: visible.range, effectiveRange: viewport.range)
         let marker = try XCTUnwrap(overlay(pointer.index))
@@ -107,6 +117,27 @@ final class ChartPointerStateTests: XCTestCase {
         XCTAssertEqual(ChartClick.onPlot(index: pointer.index, data: data, type: .step, options: options), .zoom(x: 20, index: 2))
         XCTAssertEqual(overlay(0)?.x, 0)
         XCTAssertNil(overlay(3))
+    }
+
+    func testSingleAxisStepKeepsTheNearestSampleAtTheClippedLeftEdge() throws {
+        let visible = ChartPlotViewport(range: 0.42...0.70, left: viewport.left, right: nil, leftTicks: [], rightTicks: [])
+        var pointer = ChartPointerState(), options = ChartOptions()
+        options.zoomable = true
+        let point = CGPoint(x: plot.minX + plot.width * 0.1, y: plot.midY)
+        pointer.move(at: point, plotRect: plot, type: .step, data: data, options: options, pieSlices: [],
+                     presentedRange: visible.range, effectiveRange: viewport.range)
+        XCTAssertEqual(pointer.index, 1)
+        XCTAssertEqual(ChartClick.onPlot(index: pointer.index, data: data, type: .step, options: options), .zoom(x: 10, index: 1))
+        func overlay(_ index: Int?, dualAxis: Bool = false) -> ChartPlotOverlay? {
+            ChartPlotOverlay(data: data, type: .step, dualAxis: dualAxis, visibleMask: [true], hoveredIndex: index,
+                             plotRect: plot, viewport: visible)
+        }
+        let marker = try XCTUnwrap(overlay(pointer.index))
+        XCTAssertEqual(marker.x, 0)
+        XCTAssertEqual(marker.crosshairFrame?.minX, 0)
+        XCTAssertEqual(marker.bullets.first?.frame.midX, 0)
+        XCTAssertNil(overlay(0))
+        XCTAssertNil(overlay(1, dualAxis: true))
     }
 
     func testDualAxisStepUsesTheActualIntervalOnAnUnevenGrid() throws {
