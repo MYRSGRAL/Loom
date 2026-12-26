@@ -60,7 +60,7 @@ fn encode(
             let bits = if d == 0.0 { 0 } else { d.to_bits() };
             put(out, &bits.to_le_bytes(), left)?;
         }
-        Value::String(id) => sized(out, values.string(id)?.as_bytes(), left)?,
+        Value::String(id) => sized(out, values.key(id)?.as_bytes(), left)?,
         Value::List(range) => {
             put(out, &range.count.to_le_bytes(), left)?;
             for &v in values.list(range)? {
@@ -71,11 +71,21 @@ fn encode(
             let (keys, items) = values.record(id)?;
             put(out, &(keys.len() as u32).to_le_bytes(), left)?;
             for (&key, &v) in keys.iter().zip(items) {
-                sized(out, values.string(key)?.as_bytes(), left)?;
+                sized(out, values.key(key)?.as_bytes(), left)?;
                 encode(values, v, out, left, depth + 1)?;
             }
         }
-        Value::Spans(_) => return Err(Error::Unsupported("span row identity")),
+        Value::Spans(id) => {
+            let spans = values.spans(id)?;
+            sized(out, values.key(spans.text)?.as_bytes(), left)?;
+            put(out, &[u8::from(spans.plain)], left)?;
+            put(out, &(spans.runs.len() as u32).to_le_bytes(), left)?;
+            for run in spans.runs {
+                put(out, &run.location.to_le_bytes(), left)?;
+                put(out, &run.length.to_le_bytes(), left)?;
+                encode(values, run.attributes, out, left, depth + 1)?;
+            }
+        }
         _ => (),
     }
     Ok(())
@@ -104,8 +114,27 @@ fn address(
     })
 }
 
+#[derive(Default)]
+struct Occurrences {
+    first: Option<InstanceId>,
+    duplicates: VecDeque<InstanceId>,
+}
+
+impl Occurrences {
+    fn push(&mut self, id: InstanceId) {
+        if self.first.is_none() {
+            self.first = Some(id);
+        } else {
+            self.duplicates.push_back(id);
+        }
+    }
+    fn pop(&mut self) -> Option<InstanceId> {
+        self.first.take().or_else(|| self.duplicates.pop_front())
+    }
+}
+
 pub(crate) struct Identities {
-    old: HashMap<Address, VecDeque<InstanceId>>,
+    old: HashMap<Address, Occurrences>,
     next: u64,
     left: usize,
 }
@@ -120,13 +149,24 @@ impl Identities {
     }
 
     pub(crate) fn resume(next: u64, prior: &[Instance], values: Values<'_>) -> Result<Self> {
+        Self::resume_indices(next, prior, values, 0..prior.len())
+    }
+
+    pub(crate) fn resume_indices(
+        next: u64,
+        prior: &[Instance],
+        values: Values<'_>,
+        indices: impl Iterator<Item = usize>,
+    ) -> Result<Self> {
         let mut ids = Self::new(next);
+        ids.old.reserve(indices.size_hint().0);
         let mut left = STATE_BYTES;
-        for (index, i) in prior.iter().enumerate() {
+        for index in indices {
+            let i = &prior[index];
             ids.old
                 .entry(address(prior, index, values, &mut left)?)
                 .or_default()
-                .push_back(i.identity);
+                .push(i.identity);
         }
         Ok(ids)
     }
@@ -143,7 +183,7 @@ impl Identities {
     ) -> Result<InstanceId> {
         if !self.old.is_empty() {
             let address = address(instances, index, values, &mut self.left)?;
-            if let Some(id) = self.old.get_mut(&address).and_then(VecDeque::pop_front) {
+            if let Some(id) = self.old.get_mut(&address).and_then(Occurrences::pop) {
                 return Ok(id);
             }
         }

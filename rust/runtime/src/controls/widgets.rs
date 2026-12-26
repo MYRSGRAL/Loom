@@ -25,7 +25,7 @@ pub struct Control {
     pub tap: bool,
     pub change: bool,
     pub binding: bool,
-    pub long_press: Option<i32>,
+    pub long_press: Option<crate::model::ActionId>,
     pub delay: Option<f64>,
     pub mirrored: bool,
     pub vertical: bool,
@@ -237,11 +237,24 @@ pub struct SegmentSelection {
 }
 
 impl SegmentSelection {
+    pub fn allows_none(value: f64, overlapping: bool) -> bool {
+        overlapping || value == -1.
+    }
+
     pub fn index(value: f64, count: usize, overlapping: bool) -> Option<usize> {
-        if overlapping || value == -1. {
-            let v = value.trunc();
-            return (v >= 0. && v < count as f64).then_some(v as usize);
+        if Self::allows_none(value, overlapping) {
+            Self::exact_index(value, count)
+        } else {
+            Self::nearest_index(value, count)
         }
+    }
+
+    pub fn exact_index(value: f64, count: usize) -> Option<usize> {
+        let v = value.trunc();
+        (v >= 0. && v < count as f64).then_some(v as usize)
+    }
+
+    pub fn nearest_index(value: f64, count: usize) -> Option<usize> {
         if value.is_nan() || count == 0 {
             return None;
         }

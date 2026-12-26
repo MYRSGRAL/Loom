@@ -109,3 +109,60 @@ fn view_depth_matches_the_parser_limit() {
     check(&page(127), Trust::Untrusted).unwrap();
     assert_eq!(check(&page(128), Trust::Untrusted).unwrap_err(), "1:1153: nesting deeper than 128 levels");
 }
+
+#[test]
+fn custom_shader_source_requires_app_trust() {
+    let source = "shader draw \"\"\"\nLOOM_FILL(draw) { unknown(); }\n\"\"\"\nMetalView(\"draw\")\n";
+    let libraries = Libraries::standard();
+    let options = Options {
+        trust: Trust::App,
+        prelude: None,
+        libraries: &libraries,
+        resolver: None,
+        source_id: None,
+        lints: false,
+        pixels: false,
+    };
+    let bytes = compile(source, &options).unwrap().document.encoded().unwrap();
+    let actual: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(
+        actual,
+        "4c4f4f4d06000b0004617267730466696c6c0576616c75650464726177077368616465727306636f6c6f7273046b696e64046c696e6506736f757263651f4c4f4f4d5f46494c4c286472617729207b20756e6b6e6f776e28293b207d0a040301020301050104050106070809000000000001110001870008000600020504000000000801080208030300060005020304050a00"
+    );
+    for (trust, name) in [(Trust::Untrusted, "untrusted"), (Trust::User, "user")] {
+        assert_eq!(
+            check(source, trust).unwrap_err(),
+            format!(
+                "2:28: shader draw: expected an assignment; a shader statement assigns, declares, branches, loops or returns. A {name} document runs only Loom shaders, the portable subset described in the shaders docs; custom Metal needs app trust"
+            )
+        );
+    }
+}
+
+#[test]
+fn host_keyboard_actions_cannot_be_downgraded_by_an_extra_manifest() {
+    let mut libraries = Libraries::standard();
+    let host = r#"{"name":"ui","functions":[{"name":"ui.pass","kind":"action","access":"user"},{"name":"ui.focus","kind":"action","access":"user","parameters":["id","selectAll"],"optional":1}]}"#;
+    libraries.declare(Library::from_json(host).unwrap());
+    libraries.declare_if_absent(
+        Library::from_json(r#"{"name":"ui","functions":[{"name":"pass","access":"public"}]}"#).unwrap(),
+    );
+    for (name, call) in [("pass", "pass()"), ("focus", "focus(\"x\")")] {
+        let source = format!("import ui\nText(\"x\").onTap {{ ui.{call} }}");
+        let mut options = Options {
+            trust: Trust::Untrusted,
+            prelude: None,
+            libraries: &libraries,
+            resolver: None,
+            source_id: None,
+            lints: false,
+            pixels: false,
+        };
+        assert_eq!(
+            compile(&source, &options).err().unwrap().to_string(),
+            format!("2:19: ui.{name} needs user access; this document is untrusted")
+        );
+        options.trust = Trust::User;
+        assert!(compile(&source, &options).is_ok());
+    }
+}

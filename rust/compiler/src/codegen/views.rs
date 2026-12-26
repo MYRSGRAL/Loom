@@ -15,11 +15,24 @@ const SCALAR_ELEMENT_TYPES: [&str; 6] = ["string", "int", "double", "number", "b
 
 const OPAQUE_SCREENS: [&str; 2] = ["Screen", "FillScreen"];
 const MAX_SPANS: usize = 256;
-const SCENE_VIEWS: [&str; 8] = ["Mesh", "Light", "Voxels", "Terrain", "Model", "GlyphGrass", "NavGrid", "Particles3D"];
+const SCENE_VIEWS: [&str; 11] = [
+    "Panel3D",
+    "Sprites3D",
+    "Emitter3D",
+    "Mesh",
+    "Light",
+    "Voxels",
+    "Terrain",
+    "Model",
+    "GlyphGrass",
+    "NavGrid",
+    "Particles3D",
+];
 
 #[derive(Clone, PartialEq)]
 pub(super) enum LoopIdentity {
     Field(String),
+    IdOrKey,
     Position,
     Records,
     Dynamic,
@@ -29,8 +42,13 @@ pub(super) enum LoopIdentity {
 
 pub(super) fn dedupe(props: Vec<Prop>) -> Vec<Prop> {
     let mut seen = HashSet::new();
-    let mut out: Vec<Prop> =
-        props.into_iter().rev().filter(|p| p.key == PropKey::AppModifier || seen.insert(p.key)).collect();
+    let mut out: Vec<Prop> = props
+        .into_iter()
+        .rev()
+        .filter(|p| {
+            matches!(p.key, PropKey::ChangeOf | PropKey::OnChangeOf | PropKey::AppModifier) || seen.insert(p.key)
+        })
+        .collect();
     out.reverse();
     out
 }
@@ -522,14 +540,6 @@ impl Codegen<'_> {
         }
         let mut props = vec![Prop::new(PropKey::Items, self.prop_value(items, scope)?)];
         let identity = if key.is_none() { Some(self.loop_identity(items, scope, reorderable)) } else { None };
-        if reorderable && identity.as_ref().is_some_and(|i| !matches!(i, LoopIdentity::Field(_))) {
-            return Err(error(
-                format!(
-                    "a for loop with .onMove needs a key that follows its item: for {item} in … key {item}.id, or items with an id or key field"
-                ),
-                Some(loc),
-            ));
-        }
         let row_key = match key {
             Some(k) => Some(k.clone()),
             None => identity.as_ref().map(|i| default_loop_key(i, item, index.unwrap_or("@index"), loc)),
@@ -568,7 +578,6 @@ impl Codegen<'_> {
                 let (Some("hold"), ArgValue::Expr(e)) = (a.label.as_deref(), &a.value) else {
                     return Err(error(".onMove takes only hold: and exclusive:", Some(m.loc)));
                 };
-                refuse(Kind::Modifier, "hold", Some(m.loc))?;
                 props.push(Prop::new(PropKey::Hold, self.prop_value(e, scope)?));
             }
             let action_scope = self.action_scope(PropKey::OnMove, scope);
@@ -718,7 +727,7 @@ impl Codegen<'_> {
         let mut child_indices: Vec<i32> = Vec::new();
         let mut plain = args.clone();
         if name == "MetalView" {
-            props.push(self.shader_prop(&args, true, scope, loc)?);
+            props.push(self.shader_prop(&args, true, "shader", scope, loc)?);
             plain.clear();
         }
         if kind == NodeKind::GlassWave {
@@ -764,7 +773,10 @@ impl Codegen<'_> {
             }
         }
         let scene = kind == NodeKind::Scene3D && self.is_scene_3d(&args);
-        if scene {
+        if name == "Physics" {
+            self.physics_props(&args, scope, loc, &mut props)?;
+            plain.clear();
+        } else if scene {
             props.push(self.scene_3d_props(&args, scope, loc)?);
             plain.clear();
         } else if matches!(kind, NodeKind::Scene3D | NodeKind::Particles) {
@@ -801,7 +813,7 @@ impl Codegen<'_> {
             plain.remove(idx);
         }
         for a in &plain {
-            self.positional(kind, a, &mut props, &mut child_indices, scope, loc, button_exclusive)?;
+            self.positional(kind, a, &mut props, &mut child_indices, scope, a.loc.unwrap_or(loc), button_exclusive)?;
         }
         if let Some(t) = trailing {
             let action = self.action(t, scope, button_exclusive)?;
@@ -887,7 +899,7 @@ impl Codegen<'_> {
                 let needs = |what: &str| error(format!(".{} needs {what}", m.name), Some(m.loc));
                 let mut push = |k: &str, v: Ast| fields.push((k.to_owned(), v));
                 match m.name.as_str() {
-                    "bold" => push("weight", Ast::Literal(Value::string("bold"))),
+                    "bold" => push("weight", super::modifiers::bold_weight(value)),
                     "italic" => push("italic", value.unwrap_or_else(truthy)),
                     "monospaced" | "mono" => push("mono", value.unwrap_or_else(truthy)),
                     "rounded" => push("rounded", value.unwrap_or_else(truthy)),
@@ -1208,7 +1220,10 @@ impl Codegen<'_> {
                     let value = self.binding_slot(e, loc, Some(scope), Some(binding_advice(Some(kind), label)))?;
                     props.push(Prop::new(PropKey::Binding, value));
                 }
-                (K::Vstack | K::Hstack | K::Zstack, "alignment") => put(self, PropKey::Align)?,
+                (K::Vstack | K::Hstack | K::Zstack, "alignment") => {
+                    put(self, PropKey::Align)?;
+                    self.lint_value(PropKey::Align, e, "alignment:", scope, loc);
+                }
                 (K::Hscroll, "reveal") => put(self, PropKey::Text)?,
                 (K::Scroll | K::Hscroll, "offset") => {
                     let value =
@@ -1255,6 +1270,9 @@ impl Codegen<'_> {
                     };
                     let value = self.prop_value(e, scope)?;
                     self.lint_theme(key, &value, e, scope, loc);
+                    if self.lints {
+                        self.lint_value(key, e, format_args!("{label}:"), scope, loc);
+                    }
                     props.push(Prop::new(key, value));
                 }
             }
@@ -1469,19 +1487,8 @@ impl Codegen<'_> {
         if !reorderable {
             return identity;
         }
-        let identity = match (identity, items) {
-            (LoopIdentity::Dynamic, Ast::Ident(name, _))
-                if scope.lookup_local(name).is_none() && scope.lookup_param(name).is_none() =>
-            {
-                match self.file.state.iter().find(|s| s.0 == *name).map(|s| &s.1) {
-                    Some(Ast::List(elements)) if !elements.is_empty() => literal_identity(elements),
-                    _ => LoopIdentity::Dynamic,
-                }
-            }
-            (identity, _) => identity,
-        };
         match identity {
-            LoopIdentity::Field(_) => identity,
+            LoopIdentity::Field(_) | LoopIdentity::IdOrKey => identity,
             LoopIdentity::Dynamic | LoopIdentity::Reorderable => LoopIdentity::Reorderable,
             LoopIdentity::Position | LoopIdentity::Records | LoopIdentity::Value => LoopIdentity::Value,
         }
@@ -1489,14 +1496,35 @@ impl Codegen<'_> {
 
     fn loop_identity_of(&self, items: &Ast, scope: &Scope) -> LoopIdentity {
         match items {
-            Ast::List(elements) if !elements.is_empty() => return literal_identity(elements),
+            Ast::List(elements) if !elements.is_empty() => {
+                let identity = literal_identity(elements);
+                if identity != LoopIdentity::Dynamic {
+                    return identity;
+                }
+            }
             Ast::Call(name, _, _) if name == "range" => return LoopIdentity::Position,
             _ => {}
         }
         let ty = self.type_of(items, scope, 0);
+        match ty.unwrapped() {
+            LoomType::Dictionary(_, _) => return LoopIdentity::Field("key".into()),
+            LoomType::Named(name)
+                if self
+                    .file
+                    .types
+                    .get(name)
+                    .map_or(name == "record", |decl| matches!(decl.shape, TypeShape::Record(_))) =>
+            {
+                return LoopIdentity::Field("key".into());
+            }
+            _ => {}
+        }
         let Some(LoomType::Named(name)) = ty.element().map(|e| e.unwrapped()) else { return LoopIdentity::Dynamic };
         if let Some(declaration) = self.file.types.get(name) {
             let TypeShape::Record(fields) = &declaration.shape else { return LoopIdentity::Position };
+            if matches!(fields.get("id"), Some(LoomType::Optional(_))) && fields.contains_key("key") {
+                return LoopIdentity::IdOrKey;
+            }
             return IDENTITY_FIELDS
                 .iter()
                 .find(|f| fields.contains_key(**f))
@@ -1514,7 +1542,11 @@ impl Codegen<'_> {
         loc: Location,
     ) -> Option<CompileError> {
         match identity {
-            LoopIdentity::Field(_) | LoopIdentity::Position | LoopIdentity::Reorderable | LoopIdentity::Value => {
+            LoopIdentity::Field(_)
+            | LoopIdentity::IdOrKey
+            | LoopIdentity::Position
+            | LoopIdentity::Reorderable
+            | LoopIdentity::Value => {
                 return None;
             }
             LoopIdentity::Records => {}
@@ -1644,6 +1676,7 @@ fn default_loop_key(identity: &LoopIdentity, item: &str, index: &str, loc: Locat
     let coalesce = |a: Ast, b: Ast| Ast::Binary(BinaryOp::Coalesce, Box::new(a), Box::new(b));
     match identity {
         LoopIdentity::Field(name) => field(name),
+        LoopIdentity::IdOrKey => coalesce(field("id"), field("key")),
         LoopIdentity::Position | LoopIdentity::Records => position(),
         LoopIdentity::Dynamic => coalesce(field("id"), coalesce(field("key"), position())),
         LoopIdentity::Reorderable => coalesce(field("id"), coalesce(field("key"), element())),

@@ -93,7 +93,9 @@ impl Turn<'_, '_> {
         } else {
             300.0
         };
-        let valid = seconds.is_some_and(|n| (0.0..=max_seconds).contains(&n))
+        let valid = (self.trust == Trust::App
+            || self.capture_fits(locals, crate::values::STATE_BYTES)?)
+            && seconds.is_some_and(|n| (0.0..=max_seconds).contains(&n))
             && (key.is_none() || name.is_some());
         let limit = match self.trust {
             Trust::App => 256,
@@ -153,11 +155,7 @@ impl Turn<'_, '_> {
             return Err(Error::Limit("timer limit"));
         }
         if let TimerTarget::State(s) = target {
-            *self
-                .state
-                .slots
-                .get_mut(s.0 as usize)
-                .ok_or(Error::InvalidReference)? = handle;
+            self.assign(s, handle)?;
         }
         target_local(target, handle, locals);
         if kind == 3 && handle != Value::Null {

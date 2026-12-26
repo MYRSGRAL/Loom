@@ -86,7 +86,7 @@ impl Affine {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Edges {
     pub left: f64,
     pub top: f64,
@@ -121,6 +121,125 @@ impl Edges {
             top,
             right,
             bottom,
+        }
+    }
+}
+
+impl Affine {
+    pub fn inverse(self) -> Option<Self> {
+        let k = self.a * self.d - self.b * self.c;
+        if !k.is_finite() || k.abs() <= 1e-12 {
+            return None;
+        }
+        Some(Self {
+            a: self.d / k,
+            b: -self.b / k,
+            c: -self.c / k,
+            d: self.a / k,
+            tx: (self.c * self.ty - self.d * self.tx) / k,
+            ty: (self.b * self.tx - self.a * self.ty) / k,
+        })
+    }
+
+    pub fn straight(self) -> bool {
+        self.b.abs() < 1e-9 && self.c.abs() < 1e-9 && self.a > 0. && self.d > 0.
+    }
+
+    pub fn magnitude(self) -> f64 {
+        (self.a * self.d - self.b * self.c).abs().sqrt()
+    }
+}
+
+pub struct GradientPlacement {
+    pub area: Frame,
+    pub center: [f32; 2],
+    pub radius: [f32; 2],
+    pub local: [f32; 6],
+    pub size: [f32; 2],
+    pub corners: [f32; 4],
+    pub clip: [f32; 4],
+    pub transformed: bool,
+    pub opacity: f32,
+}
+
+impl crate::list::GradientPicture {
+    pub fn placement(self, transform: Affine, opacity: f64) -> Option<GradientPlacement> {
+        let frame = self.shape.frame;
+        let area = transform.bounds(frame);
+        if frame.width <= 0. || frame.height <= 0. || area.width <= 0. || area.height <= 0. {
+            return None;
+        }
+        let local = Affine {
+            a: area.width,
+            d: area.height,
+            tx: area.x,
+            ty: area.y,
+            ..Affine::IDENTITY
+        }
+        .then(transform.inverse()?)
+        .then(Affine {
+            tx: -frame.x,
+            ty: -frame.y,
+            ..Affine::IDENTITY
+        })
+        .then(Affine {
+            a: 1. / frame.width,
+            d: 1. / frame.height,
+            ..Affine::IDENTITY
+        });
+        let steady = |v: f64| ((v * 1_048_576.).round() / 1_048_576. + 0.) as f32;
+        let transformed = !transform.straight();
+        let (corners, clip) = if transformed {
+            (self.shape.radii, [0.; 4])
+        } else {
+            let magnitude = transform.magnitude();
+            (
+                [0.; 4],
+                self.shape.radii.map(|v| (f64::from(v) * magnitude) as f32),
+            )
+        };
+        Some(GradientPlacement {
+            area,
+            center: self.center.map(steady),
+            radius: self
+                .radius
+                .map(|r| r.map(|v| steady(v).max(1. / 1_048_576.)))
+                .unwrap_or([0.; 2]),
+            local: [local.a, local.b, local.c, local.d, local.tx, local.ty].map(steady),
+            size: [frame.width as f32, frame.height as f32],
+            corners,
+            clip,
+            transformed,
+            opacity: if self.radius.is_some() {
+                opacity as f32
+            } else {
+                1.
+            },
+        })
+    }
+}
+
+impl crate::list::Picture {
+    pub fn transformed(mut self, transform: Affine) -> Self {
+        let scale = transform.magnitude();
+        self.shape.frame = transform.bounds(self.shape.frame);
+        self.image = transform.bounds(self.image);
+        self.shape.radii = self.shape.radii.map(|r| (f64::from(r) * scale) as f32);
+        self.grows = self.grows.max((1. / scale).max(1.) as f32);
+        self
+    }
+}
+
+impl Affine {
+    pub fn snapped(self, x: f64, y: f64, scale: f64) -> (f64, f64) {
+        if self.straight()
+            && scale > 0.
+            && let Some(back) = self.inverse()
+        {
+            let (x, y) = self.apply(x, y);
+            back.apply((x * scale).round() / scale, (y * scale).round() / scale)
+        } else {
+            (x, y)
         }
     }
 }

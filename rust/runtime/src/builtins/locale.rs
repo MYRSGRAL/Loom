@@ -8,16 +8,26 @@ pub(super) fn record(
     arena: &mut Arena,
     fields: &[(&str, Value)],
 ) -> Result<Value> {
+    let sorted = fields.windows(2).all(|w| w[0].0 < w[1].0);
+    let values: Vec<_> = fields.iter().map(|&(_, value)| value).collect();
+    if sorted
+        && let Some(shape) =
+            arena.shared_shape(constants, fields.iter().map(|&(name, _)| Ok(name)))?
+    {
+        return arena.shaped(shape, &values);
+    }
     let mut keys = Vec::with_capacity(fields.len());
-    let mut values = Vec::with_capacity(fields.len());
-    for &(name, value) in fields {
-        let String(id) = arena.string(name.into())? else {
+    for &(name, _) in fields {
+        let String(id) = arena.push_text(name)? else {
             return Err(Error::InvalidReference);
         };
         keys.push(id);
-        values.push(value)
     }
-    arena.record(constants, &keys, &values)
+    if sorted {
+        arena.record_ordered(constants, &keys, &values)
+    } else {
+        arena.record(constants, &keys, &values)
+    }
 }
 const EPOCH: f64 = 978_307_200.0;
 const FIRST: f64 = -62_135_596_800.0;
@@ -99,6 +109,97 @@ fn parse(s: &str) -> Result<Option<f64>> {
     Ok((FIRST..=LAST).contains(&value).then_some(value))
 }
 
+pub(crate) fn date_parts(
+    c: &Constants<'_>,
+    arena: &mut Arena,
+    seconds: f64,
+    offset: i32,
+    include_ordinal: bool,
+) -> Result<Value> {
+    let local = (seconds - EPOCH).floor() + EPOCH + f64::from(offset);
+    if !(-12_212_553_600.0..=LAST + 86_400.0).contains(&local) {
+        return Err(Error::Unsupported("Foundation historical calendar"));
+    }
+    let day = (local / 86400.0).floor() as i64;
+    let second = local as i64 - day * 86400;
+    let mut year = 1970 + (day as f64 / 365.2425).floor() as i64;
+    if day < days(year) {
+        year -= 1;
+    } else if day >= days(year + 1) {
+        year += 1;
+    }
+    let ordinal = day - days(year) + 1;
+    let month = (1..=12)
+        .rev()
+        .find(|&m| month_days(year, m) < ordinal)
+        .unwrap_or(1);
+    let fields = [
+        ("year", Int(year)),
+        ("month", Int(month as i64)),
+        ("day", Int(ordinal - month_days(year, month))),
+        ("weekday", Int((day + 4).rem_euclid(7) + 1)),
+        ("hour", Int(second / 3600)),
+        ("minute", Int(second / 60 % 60)),
+        ("second", Int(second % 60)),
+        ("tzOffset", Int(i64::from(offset))),
+        ("dayOfYear", Int(ordinal)),
+    ];
+    record(c, arena, &fields[..8 + usize::from(include_ordinal)])
+}
+
+fn template(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 48
+        && s.bytes()
+            .all(|b| b"GyYuUQqMLwWdDFgEecabBhHKkjJmsSAzZOvVXx ',-./:".contains(&b))
+}
+fn style(s: &str) -> bool {
+    matches!(
+        s,
+        "short"
+            | "medium"
+            | "long"
+            | "full"
+            | "time"
+            | "dateTime"
+            | "shortDateTime"
+            | "longDateTime"
+            | "mediumDateTime"
+            | "dateTimeSeconds"
+    )
+}
+fn date_option(v: Values<'_>, option: Value) -> Result<bool> {
+    Ok(match option {
+        Null => true,
+        String(id) => {
+            let name = v.string(id)?;
+            style(name) || template(name)
+        }
+        Record(id) => {
+            let (keys, fields) = v.record(id)?;
+            if keys.len() > 3 {
+                return Ok(false);
+            }
+            let mut specified = false;
+            for (&key, &field) in keys.iter().zip(fields) {
+                match (v.string(key)?, field) {
+                    ("pattern" | "style" | "calendar", Null) => (),
+                    ("calendar", String(id)) if v.string(id)? == "gregorian" => (),
+                    ("pattern", String(id))
+                        if !specified && (1..=64).contains(&v.string(id)?.len()) =>
+                    {
+                        specified = true
+                    }
+                    ("style", String(id)) if !specified && style(v.string(id)?) => specified = true,
+                    _ => return Ok(false),
+                }
+            }
+            true
+        }
+        _ => false,
+    })
+}
+
 pub(super) fn call(
     constants: &Constants<'_>,
     arena: &mut Arena,
@@ -154,7 +255,7 @@ pub(super) fn call(
     let system = match op {
         55 => num(0).is_some_and(f64::is_finite),
         56 => num(0).is_some_and(f64::is_finite) && currency(1, true)?,
-        57 => date(0) && locale(2)? && zone(3)?,
+        57 => date(0) && date_option(v, a(1))? && locale(2)? && zone(3)?,
         58 => date(0) && date(1),
         59 => num(0).is_some_and(|n| n.is_finite() && n >= 0.0),
         60 => num(0).is_some_and(|n| (0.0..=253_402_300_799.0).contains(&n)),
@@ -169,27 +270,41 @@ pub(super) fn call(
         }
         66 | 67 => {
             let Record(id) = a(0) else { return Ok(Null) };
-            v.record(id)?.0.len() == 1
+            let valid = v.record(id)?.0.len() == 1
                 && matches!(v.lookup(a(0), "seconds")?, Int(_) | Double(_))
                 && v.double(v.lookup(a(0), "seconds")?)
                     .is_some_and(|n| (FIRST..=LAST).contains(&n))
-                && zone(1)?
+                && zone(1)?;
+            let utc =
+                a(1) == Null || matches!(string(1)?, Some("UTC" | "GMT" | "Etc/UTC" | "Etc/GMT"));
+            if valid && utc && op == 67 {
+                let seconds = v.double(v.lookup(a(0), "seconds")?).unwrap();
+                let start = (((seconds - EPOCH).floor() + EPOCH) / 86400.0).floor() * 86400.0;
+                let end = start + 86400.0;
+                if start >= -12_212_553_600.0 {
+                    if end > LAST {
+                        return Ok(Null);
+                    }
+                    let lo = record(constants, arena, &[("seconds", Double(start))])?;
+                    let hi = record(constants, arena, &[("seconds", Double(end))])?;
+                    return arena.list(&[lo, hi]);
+                }
+            }
+            valid
         }
-        81 => date(0) && zone(1)?,
+        81 => {
+            if date(0) && matches!(string(1)?, Some("UTC" | "GMT" | "Etc/UTC" | "Etc/GMT")) {
+                return date_parts(constants, arena, num(0).unwrap(), 0, true);
+            }
+            date(0) && zone(1)?
+        }
         82 => {
             integer(0).is_some_and(|h| (0..24).contains(&h))
                 && integer(1).is_some_and(|m| (0..60).contains(&m))
                 && locale(2)?
         }
         83 => locale(0)?,
-        84 => {
-            string(0)?.is_some_and(|s| {
-                !s.is_empty()
-                    && s.len() <= 48
-                    && s.bytes()
-                        .all(|b| b"GyYuUQqMLwWdDFgEecabBhHKkjJmsSAzZOvVXx ',-./:".contains(&b))
-            }) && locale(1)?
-        }
+        84 => string(0)?.is_some_and(template) && locale(1)?,
         85 => {
             num(0).is_some_and(f64::is_finite)
                 && (a(1) == Null || integer(1).is_some())
@@ -302,5 +417,38 @@ pub(super) fn call(
         Err(Error::Unsupported("locale formatter"))
     } else {
         Ok(Null)
+    }
+}
+
+pub(super) fn day_start(v: Values<'_>, args: &[Value], facts: &[Value]) -> Result<Value> {
+    let [y, m, d] = args else {
+        return Ok(Null);
+    };
+    let (Some(year @ 1..=9999), Some(month @ 1..=12), Some(day @ 1..=31)) =
+        (v.integer(*y), v.integer(*m), v.integer(*d))
+    else {
+        return Ok(Null);
+    };
+    let month = month as usize;
+    let start = month_days(year, month);
+    if year > 1582 && day > month_days(year, month + 1) - start {
+        return Ok(Null);
+    }
+    match facts {
+        [Int(before), Int(after)]
+            if year > 1582 && before == after && before.unsigned_abs() <= 86400 =>
+        {
+            Ok(Int((days(year) + start + day - 1) * 86400 - before))
+        }
+        [Int(observed), Double(seconds)] if seconds.is_finite() && seconds.abs() < 1e12 => {
+            Ok(if day == *observed {
+                Int(*seconds as i64)
+            } else {
+                Null
+            })
+        }
+        [Null] => Ok(Null),
+        [] => Err(Error::Unsupported("local day boundaries")),
+        _ => Err(Error::InvalidReference),
     }
 }

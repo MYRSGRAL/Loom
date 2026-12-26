@@ -117,7 +117,11 @@ impl PointerPress {
         }
     }
 
-    pub fn hold(&mut self, control: super::widgets::Control, shown: bool) -> Option<i32> {
+    pub fn hold(
+        &mut self,
+        control: super::widgets::Control,
+        shown: bool,
+    ) -> Option<crate::model::ActionId> {
         if self.held || self.travel.is_drag || !shown || control.busy || control.disabled {
             return None;
         }
@@ -198,7 +202,7 @@ mod press_tests {
     }
     fn handler() -> Control {
         Control {
-            long_press: Some(2),
+            long_press: Some(crate::model::ActionId(2)),
             ..Control::default()
         }
     }

@@ -1,6 +1,6 @@
 use loom_tools::arguments::{Arguments, OPTIONS};
 use loom_tools::{check::Environment, docs::quote};
-use std::{fs, path::Path, process::ExitCode};
+use std::{path::Path, process::ExitCode};
 
 fn check(args: &[String], json: bool) -> Result<(bool, String), String> {
     let parsed = Arguments::parse("check", args, OPTIONS, &["--fix", "--dry-run"])?;
@@ -65,33 +65,7 @@ fn repository(
     dry: bool,
     json: bool,
 ) -> Result<(bool, String), String> {
-    let mut screens = std::collections::BTreeMap::new();
-    if let Ok(packages) = fs::read_dir(root.join("packages")) {
-        for package in packages.flatten() {
-            if let Ok(targets) = fs::read_dir(package.path().join("Sources")) {
-                for target in targets.flatten() {
-                    if let Ok(items) = fs::read_dir(target.path().join("Loom")) {
-                        for file in items.flatten() {
-                            let path = file.path();
-                            if path.extension().is_some_and(|e| e == "loom")
-                                && let Some(stem) = path.file_stem().and_then(|n| n.to_str())
-                                && !stem.ends_with(".test")
-                                && !stem.ends_with(".mock")
-                            {
-                                if !path.with_extension("loomb").exists()
-                                    && fs::read_to_string(&path)
-                                        .is_ok_and(|s| loom_tools::files::is_module(&s))
-                                {
-                                    continue;
-                                }
-                                screens.insert(stem.to_owned(), path);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let screens = loom_tools::files::screens(root, true);
     if let Some(id) = id {
         let path = screens
             .get(id)

@@ -51,6 +51,9 @@ impl ModuleGraph {
         if let Some(s) = self.visible.get(&module).and_then(|v| v.get(name)) {
             return s.clone();
         }
+        if let Some(key) = self.prelude_constant(name) {
+            return key;
+        }
         if module == 0 { name.to_owned() } else { format!("@{module}.{name}") }
     }
 
@@ -62,19 +65,14 @@ impl ModuleGraph {
         self.visible.get(&PRELUDE_MODULE)?.get(name).cloned()
     }
 
-    pub fn add_prelude_constants(&mut self, entries: &[(String, Ast, Location)]) {
+    pub fn add_prelude_constants(&mut self, entries: Vec<(String, Ast, Location)>) {
         let mut added = Vec::new();
         for (name, value, loc) in entries {
             let key = format!("@prelude.{name}");
-            self.constants.insert(key.clone(), (value.clone(), *loc));
+            self.constants.insert(key.clone(), (value, loc));
             self.origins.insert(key.clone(), PRELUDE_MODULE);
-            self.visible.entry(PRELUDE_MODULE).or_default().insert(name.clone(), key.clone());
-            added.push(key.clone());
-            let modules: Vec<i32> = std::iter::once(0).chain(self.sources.keys().copied()).collect();
-            for module in modules {
-                let visible = self.visible.entry(module).or_default();
-                visible.entry(name.clone()).or_insert_with(|| key.clone());
-            }
+            self.visible.entry(PRELUDE_MODULE).or_default().insert(name, key.clone());
+            added.push(key);
         }
         added.append(&mut self.ordered_constants);
         self.ordered_constants = added;
@@ -120,18 +118,56 @@ fn parse_module(source: &str, id: i32) -> std::result::Result<FileAst, Failure> 
     Ok(file)
 }
 
-pub(crate) fn link(
-    entry: FileAst,
+struct CachedModule {
+    id: i32,
+    text: String,
+    file: std::rc::Rc<FileAst>,
+}
+
+#[derive(Default)]
+pub(super) struct ModuleCache(std::cell::RefCell<std::collections::VecDeque<CachedModule>>);
+
+impl ModuleCache {
+    fn parse(&self, text: &str, id: i32) -> std::result::Result<std::rc::Rc<FileAst>, Failure> {
+        let mut cache = self.0.borrow_mut();
+        if let Some(index) = cache.iter().position(|entry| entry.id == id && entry.text == text)
+            && let Some(hit) = cache.remove(index)
+        {
+            let file = hit.file.clone();
+            cache.push_front(hit);
+            return Ok(file);
+        }
+        let file = std::rc::Rc::new(parse_module(text, id)?);
+        if text.len() <= 8192 {
+            let mut bytes = text.len();
+            let count = cache
+                .iter()
+                .take_while(|entry| {
+                    bytes += entry.text.len();
+                    bytes <= 32_768
+                })
+                .count();
+            cache.truncate(count.min(31));
+            cache.push_front(CachedModule { id, text: text.to_owned(), file: file.clone() });
+        }
+        Ok(file)
+    }
+}
+
+pub(super) fn link(
+    mut entry: FileAst,
     resolver: Option<Resolver>,
     root_id: Option<&str>,
+    cache: Option<&ModuleCache>,
 ) -> Result<(FileAst, ModuleGraph)> {
     let mut linker = Linker {
+        cache,
         resolver,
         graph: ModuleGraph::default(),
         ids: HashMap::new(),
         stack: Vec::new(),
         loaded: HashMap::new(),
-        entry: entry.clone(),
+        entry: FileAst { types: entry.types.clone(), ..FileAst::default() },
         total_bytes: 0,
         edges: 0,
     };
@@ -139,7 +175,14 @@ pub(crate) fn link(
         linker.stack.push(id.to_owned());
     }
     match linker.connect(&entry, 0, root_id) {
-        Ok(()) => Ok((linker.entry, linker.graph)),
+        Ok(()) => {
+            entry.types = linker.entry.types;
+            entry.components.append(&mut linker.entry.components);
+            entry.functions.append(&mut linker.entry.functions);
+            entry.function_types.append(&mut linker.entry.function_types);
+            entry.func_bindings.append(&mut linker.entry.func_bindings);
+            Ok((entry, linker.graph))
+        }
         Err(Failure::Compile(e)) => Err(e),
         Err(Failure::Message(m)) => Err(error(m, None)),
     }
@@ -148,6 +191,7 @@ pub(crate) fn link(
 type Exports = (BTreeMap<String, String>, BTreeMap<String, String>);
 
 struct Linker<'r> {
+    cache: Option<&'r ModuleCache>,
     resolver: Option<Resolver<'r>>,
     graph: ModuleGraph,
     ids: HashMap<String, i32>,
@@ -279,20 +323,24 @@ impl Linker<'_> {
                 loc: function.loc,
             });
             let types = file.function_types.get(&function.name);
-            let table: BTreeMap<String, String> = match types {
-                Some(t) if !t.generics.is_empty() => visible_types
-                    .iter()
-                    .filter(|(k, _)| !t.generics.contains(*k))
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect(),
-                _ => visible_types.clone(),
+            let filtered;
+            let table = match types {
+                Some(t) if !t.generics.is_empty() => {
+                    filtered = visible_types
+                        .iter()
+                        .filter(|(k, _)| !t.generics.contains(*k))
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    &filtered
+                }
+                _ => &visible_types,
             };
             if let Some(types) = types {
                 self.entry.function_types.insert(
                     key.clone(),
                     FunctionTypes {
-                        parameters: types.parameters.iter().map(|(k, v)| (k.clone(), remap(v, &table))).collect(),
-                        result: types.result.as_ref().map(|r| remap(r, &table)),
+                        parameters: types.parameters.iter().map(|(k, v)| (k.clone(), remap(v, table))).collect(),
+                        result: types.result.as_ref().map(|r| remap(r, table)),
                         generics: types.generics.clone(),
                     },
                 );
@@ -302,7 +350,7 @@ impl Linker<'_> {
                     .iter()
                     .map(|b| PureBinding {
                         name: b.name.clone(),
-                        declared: b.declared.as_ref().map(|t| remap(t, &table)),
+                        declared: b.declared.as_ref().map(|t| remap(t, table)),
                         value: b.value.clone(),
                         loc: b.loc,
                     })
@@ -429,7 +477,11 @@ impl Linker<'_> {
         self.graph.sources.insert(id, input.id.clone());
         self.stack.push(input.id.clone());
         let result = (|| {
-            let file = match parse_module(&input.text, id) {
+            let parsed = match self.cache {
+                Some(cache) if !path.starts_with('.') => cache.parse(&input.text, id),
+                _ => parse_module(&input.text, id).map(std::rc::Rc::new),
+            };
+            let file = match parsed {
                 Ok(file) => file,
                 Err(Failure::Compile(mut e)) => {
                     e.file = Some(input.id.clone());

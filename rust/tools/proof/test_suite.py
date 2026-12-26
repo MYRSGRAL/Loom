@@ -1,0 +1,124 @@
+import argparse
+import json
+import subprocess
+import tempfile
+from collections import defaultdict
+from pathlib import Path
+
+
+def run(program, args):
+    proc = subprocess.run([program, "test", *args], capture_output=True, timeout=600)
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def cases(folder):
+    main = folder / "counter.loom"
+    tests = folder / "counter.test.loom"
+    main.write_text('state count = 1\non add(n) { count = count + n }\nText(count).id("title").onTap { count = count + 1 }\n')
+    tests.write_text('''test "count" {
+    expect(count == 1)
+    handle("add", args: [2])
+    expect(count == 3)
+    expect(element("title").text == "3")
+}
+test "tap" { tap("title") expect(count == 2) }
+test "missing" { tap("absent") }
+test "comparison" { expect(count == 4) }
+test "setup" { scenario("large") expect(count == 10) }
+test "bad slot" { set(unknown: 5) }
+test "handler" { handle("missing") }
+test "state" { set(count: 5) expect(state("count") == 5) }
+test "expression" { expect(count([1, 2]) == 2 && true) }
+test "condition" { expect(true && count + 1 == 10) }
+test "range" { advance(-1) }
+test "absent value" { expect(element("absent").text == "ok") }
+test "event" { expectEvent("missing") }
+test "action" { expectCall("something", count: 0) }
+''')
+    (folder / "counter.mock.json").write_text(json.dumps({"scenarios": {"large": {"state": {"count": 10}}}}))
+    yield [folder]
+    yield [main]
+    yield [tests]
+    for name in ("TAP", "count", "setup", "unknown"):
+        yield [main, "--filter", name]
+    for name in ("large", "missing"):
+        yield [main, "--scenario", name]
+    main.write_text('''state counter = 5
+func tally(a,b) = a + b + counter
+func percent(amount) = str(amount) + "%"
+func stateNumber() = counter
+func clear() { counter = 0 }
+on changeAmount(amount) { counter = amount }
+Text(counter)
+''')
+    tests.write_text('''test "two arguments" { expect(tally(2,3)==10) }
+test "read state after action" {
+    handle("changeAmount", args:[11])
+    expect(call("tally",[3,1])==15)
+}
+test "zero arguments" { expect(stateNumber() == 5) }
+test "string" { expect(percent(50) == "50%") }
+test "no side effects" { expect(clear() == nil) }
+test "wrong arity" { expect(tally(1) == 6) }
+test "handler" { expect(changeAmount() == nil) }
+''')
+    yield [main]
+    yield [main, '--filter', 'arguments']
+    yield [main, '--filter', 'state after action']
+    tests.write_text('test "compile" { expect(true) }')
+    main.write_text('Text(unknown)\n')
+    yield [main]
+    tests.write_text('')
+    yield [tests]
+    tests.write_text('test "bad" { oops }')
+    yield [tests]
+    tests.unlink()
+    yield [main]
+    yield [folder]
+
+
+def compare(swift, rust, folder):
+    total = same = 0
+    for args in cases(folder):
+        for flags in ([], ["--json"]):
+            a, b = [run(binary, args + flags) for binary in (swift, rust)]
+            total += 1
+            same += a == b
+            if a != b:
+                n = next((i for i, (x, y) in enumerate(zip(a[1], b[1])) if x != y), 0)
+                print(total, str(a[1][n:n+90] or a[2][:90]), str(b[1][n:n+90] or b[2][:90]))
+    print(f"{same}/{total} equal test transcripts")
+    return same == total
+
+
+def differences(left, right):
+    def by_file(data):
+        files = defaultdict(list)
+        for test in json.loads(data)["tests"]:
+            key = Path(test["file"])
+            if test["name"].endswith(" did not run, the screen does not compile"):
+                key = key.with_name(test["name"].removesuffix(" did not run, the screen does not compile"))
+            files[key].append(test)
+        return files
+    a, b = by_file(left), by_file(right)
+    files = set(a) | set(b)
+    same = sum(a[p] == b[p] for p in files)
+    tests = sum(x == y for p in files for x, y in zip(a[p], b[p]))
+    print(f"{same}/{len(files)} equal file results, {tests}/{sum(len(v) for v in a.values())} equal test records at the same position within a file")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("swift")
+    parser.add_argument("rust")
+    parser.add_argument("--corpus", type=Path)
+    parser.add_argument("--profile", type=Path)
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as tmp:
+        ok = compare(args.swift, args.rust, Path(tmp).resolve())
+    if args.corpus:
+        flags = [args.corpus, "--json"] + (["--profile", args.profile] if args.profile else [])
+        a, b = [run(binary, flags) for binary in (args.swift, args.rust)]
+        differences(a[1], b[1])
+        ok &= a == b
+    raise SystemExit(not ok)

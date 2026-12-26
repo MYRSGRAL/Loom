@@ -9,7 +9,7 @@ let package = Package(
             name: "RenderOracle",
             dependencies: [.product(name: "LoomRenderer", package: "Loom"), .product(name: "CLoomHost", package: "Loom")],
             path: ".",
-            exclude: ["paint.tsv", "layers.tsv", "gradients.tsv", "resources.tsv", "edges.tsv", "paths.tsv"],
+            exclude: ["paint.tsv", "layers.tsv", "gradients.tsv", "resources.tsv", "edges.tsv", "paths.tsv", "turns.tsv", "clips.tsv", "rings.tsv", "masks.tsv", "tiles.tsv", "runtime.tsv", "tints.tsv", "scaled.tsv"],
             sources: ["main.swift"],
             linkerSettings: [.linkedLibrary("loom_gpui")]
         )

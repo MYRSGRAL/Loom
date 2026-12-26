@@ -2,6 +2,16 @@ use std::fmt;
 
 use crate::text::source_columns;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Edit {
+    pub offset: usize,
+    pub old: String,
+    pub new: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fix(pub Vec<Edit>);
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct CompileError {
     pub message: String,
@@ -10,12 +20,24 @@ pub struct CompileError {
     pub file: Option<String>,
     pub in_prelude: bool,
     pub strict: bool,
+    pub fix: Option<Box<Fix>>,
+    pub module_warnings: Option<Box<[CompileError]>>,
     pub(crate) origin: u64,
 }
 
 impl CompileError {
     pub fn new(message: impl Into<String>, line: u32, column: u32) -> Self {
-        CompileError { message: message.into(), line, column, file: None, in_prelude: false, strict: false, origin: 0 }
+        CompileError {
+            message: message.into(),
+            line,
+            column,
+            file: None,
+            in_prelude: false,
+            strict: false,
+            fix: None,
+            module_warnings: None,
+            origin: 0,
+        }
     }
 
     pub fn excerpt(&self, source: &str, width: usize) -> Option<String> {

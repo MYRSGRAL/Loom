@@ -14,6 +14,11 @@ fn exercise(data: &[u8], profile: DecodeProfile) -> bool {
     let Ok(mut page) = Session::open(document, Trust::App) else {
         return false;
     };
+    drive(&mut page);
+    true
+}
+
+fn drive(page: &mut Session<'_>) {
     let action = page
         .instances()
         .iter()
@@ -38,7 +43,6 @@ fn exercise(data: &[u8], profile: DecodeProfile) -> bool {
         SlotId(0),
         Input::List(&[Input::Text("é"), Input::Int(i64::MAX)]),
     )]);
-    true
 }
 
 #[test]
@@ -51,6 +55,7 @@ fn mutate_swift_programs_and_drive_surviving_actions_and_expressions() {
     ];
     let mut accepted = 0;
     let mut attempts = 0;
+    let mut restricted = 0;
     for seed in seeds {
         let mut data = (0..seed.len())
             .step_by(2)
@@ -61,6 +66,10 @@ fn mutate_swift_programs_and_drive_surviving_actions_and_expressions() {
             let original = data[i];
             for mask in [1, 2, 4, 8, 16, 32, 64, 128, 255] {
                 data[i] = original ^ mask;
+                if let Ok(mut page) = Session::open_restricted(&data, Trust::Untrusted, &[], &[]) {
+                    restricted += 1;
+                    drive(&mut page);
+                }
                 for profile in [DecodeProfile::Standard, DecodeProfile::Bundled] {
                     attempts += 1;
                     accepted += usize::from(exercise(&data, profile));
@@ -70,5 +79,7 @@ fn mutate_swift_programs_and_drive_surviving_actions_and_expressions() {
         }
     }
     assert!(accepted > 100);
+    assert!(restricted > 100);
+    eprintln!("{restricted} opened with restricted trust");
     eprintln!("{accepted} opened in {attempts} mutations");
 }

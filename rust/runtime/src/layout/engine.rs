@@ -75,6 +75,7 @@ pub struct Layout {
     pub visible_reflow_only: bool,
     pub resize_margin: f64,
     pub right_to_left: bool,
+    pub legends: crate::hashing::Map<u32, super::legend::Legend>,
     pub holds_hidden_pages: bool,
     pub measure_count: usize,
     pub place_count: usize,
@@ -119,6 +120,7 @@ impl Default for Layout {
             visible_reflow_only: false,
             resize_margin: 250.0,
             right_to_left: false,
+            legends: Default::default(),
             holds_hidden_pages: false,
             measure_count: 0,
             place_count: 0,
@@ -1387,7 +1389,8 @@ impl<M: Measurer> Pass<'_, M> {
             Kind::Chart | Kind::ChartLegend => {
                 let w = wide(320.0);
                 self.host.control(&self.l.tree, e, w).unwrap_or_else(|| {
-                    size(w, if s.leaf.height > 0.0 { s.leaf.height } else { 250.0 })
+                    let legend = self.l.legends.get(&e);
+                    size(w, legend.map_or(super::legend::PLOT_HEIGHT, |l| l.height(w)))
                 })
             }
             Kind::ChartPreview => size(wide(320.0), 48.0),

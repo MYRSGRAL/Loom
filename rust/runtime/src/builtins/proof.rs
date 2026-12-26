@@ -21,18 +21,19 @@ fn parts(body: &str) -> Vec<&str> {
     }
     parts
 }
+fn unhex(tail: &str) -> Text {
+    let bytes = (0..tail.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&tail[i..i + 2], 16).unwrap())
+        .collect();
+    Text::from_utf8(bytes).unwrap()
+}
 fn decode(input: &str, arena: &mut Arena) -> Value {
     let (tag, tail) = input.split_at(1);
     match tag {
         "i" => Int(tail.parse().unwrap()),
         "d" => Double(f64::from_bits(u64::from_str_radix(tail, 16).unwrap())),
-        "s" => {
-            let bytes = (0..tail.len())
-                .step_by(2)
-                .map(|i| u8::from_str_radix(&tail[i..i + 2], 16).unwrap())
-                .collect();
-            arena.string(Text::from_utf8(bytes).unwrap()).unwrap()
-        }
+        "s" => arena.string(unhex(tail)).unwrap(),
         "[" => {
             let text = tail.strip_suffix(']').unwrap();
             let values: Vec<_> = parts(text)
@@ -54,7 +55,16 @@ fn decode(input: &str, arena: &mut Arena) -> Value {
                 keys.push(id);
                 values.push(decode(pair[1], arena));
             }
-            arena.record(&Constants::default(), &keys, &values).unwrap()
+            let c = Constants::default();
+            let v = Values {
+                constants: &c,
+                arena,
+            };
+            if keys.iter().any(|&key| !v.string(key).unwrap().is_ascii()) {
+                arena.record_ordered(&c, &keys, &values).unwrap()
+            } else {
+                arena.record(&c, &keys, &values).unwrap()
+            }
         }
         "t" => Bool(true),
         "f" => Bool(false),
@@ -112,31 +122,468 @@ fn clusters(s: &str) -> Vec<super::graphemes::Cluster> {
         })
         .collect()
 }
-fn compare(corpus: &str) {
+fn recorded_runs(c: &Constants<'_>, a: &mut Arena, items: Value) -> Result<Value> {
+    let List(range) = items else {
+        return Err(Error::InvalidReference);
+    };
+    let mut text = Text::new();
+    let mut runs = Vec::new();
+    let mut location = 0;
+    for i in 0..range.count as usize {
+        let v = Values {
+            constants: c,
+            arena: a,
+        };
+        let Record(id) = v.list(range)?[i] else {
+            return Err(Error::InvalidReference);
+        };
+        let (keys, values) = v.record(id)?;
+        let mut names = Vec::new();
+        let mut fields = Vec::new();
+        let mut length = 0;
+        for (&key, &value) in keys.iter().zip(values) {
+            if v.string(key)? == "text" {
+                let String(id) = value else {
+                    return Err(Error::InvalidReference);
+                };
+                let piece = v.string(id)?;
+                text.push_str(piece);
+                length = piece.encode_utf16().count() as u32;
+            } else {
+                names.push(key);
+                fields.push(value);
+            }
+        }
+        let attributes = if fields.is_empty() {
+            Null
+        } else {
+            a.record_ordered(c, &names, &fields)?
+        };
+        let attribute_bytes = spans::rich::attribute_bytes(
+            Values {
+                constants: c,
+                arena: a,
+            },
+            attributes,
+        )?;
+        runs.push(crate::span_storage::SpanRun {
+            location,
+            length,
+            attributes,
+            attribute_bytes,
+        });
+        location += length;
+    }
+    let String(id) = a.string(text)? else {
+        return Err(Error::InvalidReference);
+    };
+    a.store_spans(c, id, &runs, runs.is_empty())
+}
+
+struct Replay(Option<batch::Reply>);
+impl batch::Host for Replay {
+    fn provides_localization(&self) -> bool {
+        true
+    }
+    fn observes_seeds(&self) -> bool {
+        false
+    }
+    fn resolve(
+        &mut self,
+        _: &Constants<'_>,
+        _: &mut Arena,
+        requests: &[batch::Request<'_>],
+        answers: &mut Vec<batch::Reply>,
+    ) -> Result<()> {
+        assert_eq!(requests.len(), 1);
+        answers.push(self.0.take().ok_or(Error::InvalidReference)?);
+        Ok(())
+    }
+}
+fn replay(
+    c: &Constants<'_>,
+    arena: &mut Arena,
+    opcode: u8,
+    args: &[Value],
+    reply: batch::Reply,
+) -> Result<Value> {
+    let mut output = Vec::new();
+    batch::evaluate(
+        c,
+        arena,
+        &[batch::Request {
+            opcode,
+            arguments: args,
+        }],
+        &mut Replay(Some(reply)),
+        &mut output,
+    )?;
+    Ok(output[0])
+}
+fn compare(corpus: &str, overrides: &str) {
+    let mut variants = overrides
+        .lines()
+        .map(|row| {
+            let (index, line) = row.split_once('\t').unwrap();
+            (index.parse::<usize>().unwrap(), line)
+        })
+        .peekable();
     assert!(!corpus.is_empty());
     let constants = Constants::default();
     let mut mismatch = 0;
     for (i, line) in corpus.lines().enumerate() {
         let mut arena = Arena::default();
-        let (input, expected) = line.rsplit_once('\t').unwrap();
+        let (input, mut expected) = line.rsplit_once('\t').unwrap();
+        if let Some((_, native)) = variants.next_if(|(n, _)| *n == i + 1) {
+            let (source, result) = native.rsplit_once('\t').unwrap();
+            assert_eq!(input, source);
+            expected = result;
+        }
         let mut fields = input.split('\t');
         let op = fields.next().unwrap().parse().unwrap();
-        let args: Vec<_> = fields.map(|arg| decode(arg, &mut arena)).collect();
+        let oversized = if matches!(op, 2 | 3 | 24) {
+            fields
+                .clone()
+                .next()
+                .and_then(|arg| arg.strip_prefix('s'))
+                .filter(|s| s.len() > 2 * STRING_BYTES)
+        } else {
+            None
+        };
+        let args: Vec<_> = if oversized.is_some() {
+            Vec::new()
+        } else {
+            fields.map(|arg| decode(arg, &mut arena)).collect()
+        };
         let mut facts = expected.split('|');
         let expected = facts.next().unwrap();
-        let result = if let Some(source) = facts.next() {
-            let part = facts.next().unwrap();
-            match call(&constants, &mut arena, op, &args) {
-                Err(Error::Unsupported(_)) => super::graphemes::resolve(
+        let result = if let Some(large) = oversized {
+            text::transform(op, &unhex(large)).and_then(|out| arena.string(out.into_owned()))
+        } else if op == 212 {
+            let String(id) = args[0] else { panic!() };
+            match spans::emphasis::parse(&constants, &mut arena, id) {
+                Ok(Spans(id)) => spans::rich::as_list(&constants, &mut arena, id),
+                result => result,
+            }
+        } else if op == 210 {
+            let v = Values {
+                constants: &constants,
+                arena: &arena,
+            };
+            let text = spans::rich::plain_text(v, args[0]).unwrap().into_owned();
+            let units = spans::rich::plain_utf16_count(v, args[0]).unwrap();
+            let [emoji, spoiler, underline] = spans::rich::flags(v, args[0]).unwrap();
+            let output = arena.string(text).unwrap();
+            arena.list(&[
+                output,
+                Int(units as i64),
+                Bool(emoji),
+                Bool(spoiler),
+                Bool(underline),
+            ])
+        } else if op == 209 {
+            let ends: Vec<u32> = facts
+                .next()
+                .unwrap()
+                .split(',')
+                .map(|n| n.parse().unwrap())
+                .collect();
+            let Spans(id) =
+                spans::rich::parse_with_headers(&constants, &mut arena, args[0], &[&ends]).unwrap()
+            else {
+                panic!()
+            };
+            spans::rich::as_list(&constants, &mut arena, id)
+        } else if op == 208 {
+            let facts: Vec<_> = facts.map(|f| decode(f, &mut arena)).collect();
+            let v = Values {
+                constants: &constants,
+                arena: &arena,
+            };
+            let input = v.double(args[1]).unwrap();
+            format_host::temperature(&constants, &mut arena, input, &facts)
+        } else if op == 207 {
+            let name = Values {
+                constants: &constants,
+                arena: &arena,
+            }
+            .text(args[0])
+            .unwrap();
+            if facts.next() == Some("S") {
+                let facts: Vec<_> = facts.map(|f| decode(f, &mut arena)).collect();
+                standard::resolve(&constants, &mut arena, &name, &args[1..], &facts)
+            } else {
+                standard::call(&constants, &mut arena, &name, &args[1..])
+            }
+        } else if op == 206 {
+            struct Recorded(Vec<Value>);
+            impl spans::markdown::Provider for Recorded {
+                fn parse(
+                    &mut self,
+                    c: &Constants<'_>,
+                    a: &mut Arena,
+                    inputs: &[Value],
+                    mode: &str,
+                    link_weight: &str,
+                ) -> Result<Vec<Value>> {
+                    if inputs.len() != self.0.len() {
+                        return Err(Error::InvalidReference);
+                    }
+                    self.0
+                        .iter()
+                        .map(|&item| {
+                            if !matches!(item, Record(_)) {
+                                return recorded_runs(c, a, item);
+                            }
+                            let v = Values {
+                                constants: c,
+                                arena: a,
+                            };
+                            let String(text) = v.lookup(item, "string")? else {
+                                panic!()
+                            };
+                            let List(b) = v.lookup(item, "bold")? else {
+                                panic!()
+                            };
+                            let List(l) = v.lookup(item, "links")? else {
+                                panic!()
+                            };
+                            let fields = |&r: &Value| match r {
+                                List(r) => v.list(r).unwrap(),
+                                _ => panic!(),
+                            };
+                            let range = |xs: &[Value]| {
+                                let i = v.integer(xs[0]).unwrap() as usize;
+                                i..i + v.integer(xs[1]).unwrap() as usize
+                            };
+                            let bold: Vec<_> = v.list(b)?.iter().map(fields).map(range).collect();
+                            let links: Vec<_> = v
+                                .list(l)?
+                                .iter()
+                                .map(fields)
+                                .map(|xs| {
+                                    let String(id) = xs[2] else { panic!() };
+                                    (range(xs), id)
+                                })
+                                .collect();
+                            spans::markdown::inline(
+                                c,
+                                a,
+                                spans::markdown::Inline {
+                                    text,
+                                    bold: &bold,
+                                    links: &links,
+                                },
+                                mode,
+                                link_weight,
+                            )
+                        })
+                        .collect()
+                }
+            }
+            let List(r) = decode(facts.next().unwrap(), &mut arena) else {
+                panic!()
+            };
+            let v = Values {
+                constants: &constants,
+                arena: &arena,
+            };
+            let mut provider = Recorded(v.list(r).unwrap().to_vec());
+            let mode = v.text(args[1]).unwrap();
+            let weight = v.text(args[3]).unwrap();
+            let ink = color::canonical(&constants, &mut arena, args[2], true).unwrap();
+            let mark = arena.mark();
+            let recorded = spans::markdown::compose_with(
+                &constants,
+                &mut arena,
+                args[0],
+                &mode,
+                ink,
+                &weight,
+                &mut provider,
+            );
+            let recorded = match recorded {
+                Ok(Spans(id)) => spans::rich::as_list(&constants, &mut arena, id),
+                answer => answer,
+            };
+            {
+                let v = Values {
+                    constants: &constants,
+                    arena: &arena,
+                };
+                assert_eq!(
+                    encode(recorded.unwrap(), v),
+                    expected,
+                    "Swift marker replay {}",
+                    i + 1
+                );
+                arena.rewind(mark);
+                match spans::markdown::compose(&constants, &mut arena, args[0], &mode, ink, &weight)
+                {
+                    Ok(Spans(id)) => spans::rich::as_list(&constants, &mut arena, id),
+                    answer => answer,
+                }
+            }
+        } else if facts.clone().next() == Some("F") {
+            facts.next();
+            let primitive: Vec<_> = facts.map(|f| decode(f, &mut arena)).collect();
+            replay(
+                &constants,
+                &mut arena,
+                op,
+                &args,
+                batch::Reply::Format(primitive),
+            )
+        } else if matches!(op, 204 | 205 | 211) || facts.clone().next() == Some("C") {
+            let forms = if facts.next() == Some("C") {
+                let values: Vec<_> = facts.map(|item| decode(item, &mut arena)).collect();
+                let v = Values {
+                    constants: &constants,
+                    arena: &arena,
+                };
+                canonical::Forms::new(
+                    values
+                        .chunks_exact(2)
+                        .map(|p| (v.text(p[0]).unwrap(), v.text(p[1]).unwrap())),
+                )
+                .unwrap()
+            } else {
+                canonical::Forms::default()
+            };
+            if op == 211 {
+                let List(r) = args[0] else { panic!() };
+                let v = Values {
+                    constants: &constants,
+                    arena: &arena,
+                };
+                let source: Vec<_> = v.list(r).unwrap().to_vec();
+                let items: Vec<_> = source
+                    .into_iter()
+                    .map(|value| spans::rich::parse(&constants, &mut arena, value).unwrap())
+                    .collect();
+                let list = arena.list(&items).unwrap();
+                let List(result) =
+                    collection::with_forms(&constants, &mut arena, 41, &[list], &forms).unwrap()
+                else {
+                    panic!()
+                };
+                let v = Values {
+                    constants: &constants,
+                    arena: &arena,
+                };
+                let output: Vec<_> = v
+                    .list(result)
+                    .unwrap()
+                    .to_vec()
+                    .into_iter()
+                    .map(|value| {
+                        let Spans(id) = value else { panic!() };
+                        spans::rich::as_list(&constants, &mut arena, id).unwrap()
+                    })
+                    .collect();
+                arena.list(&output)
+            } else if matches!(op, 204 | 205) {
+                let List(r) = args[0] else { panic!() };
+                let v = Values {
+                    constants: &constants,
+                    arena: &arena,
+                };
+                let keys: Vec<_> = v
+                    .list(r)
+                    .unwrap()
+                    .iter()
+                    .map(|&item| v.lookup(item, "k").unwrap())
+                    .collect();
+                collection::finish_each_with_forms(
+                    &constants,
+                    &mut arena,
+                    if op == 204 { 3 } else { 12 },
+                    args[0],
+                    &keys,
+                    &forms,
+                )
+            } else {
+                replay(
                     &constants,
                     &mut arena,
                     op,
                     &args,
-                    &clusters(source),
-                    &clusters(part),
-                ),
-                answer => answer,
+                    batch::Reply::Canonical(forms),
+                )
             }
+        } else if matches!(op, 202 | 203) {
+            let Spans(id) = spans::rich::parse(&constants, &mut arena, args[0]).unwrap() else {
+                panic!()
+            };
+            if op == 202 {
+                let ends: Vec<u32> = facts
+                    .next()
+                    .unwrap()
+                    .split(',')
+                    .filter(|s| !s.is_empty())
+                    .map(|i| i.parse().unwrap())
+                    .collect();
+                let (Int(start), Int(length)) = (args[1], args[2]) else {
+                    panic!()
+                };
+                match spans::ranges::slice(&constants, &mut arena, id, start, length, Some(&ends)) {
+                    Ok(Spans(id)) => spans::rich::as_list(&constants, &mut arena, id),
+                    result => result,
+                }
+            } else {
+                use spans::ranges::Attribute::*;
+                let mut groups = Vec::new();
+                for attr in [Link, Emoji, Image, Quote, Spoiler] {
+                    let v = Values {
+                        constants: &constants,
+                        arena: &arena,
+                    };
+                    let mut group = Vec::new();
+                    for r in spans::ranges::regions(v, id, attr).unwrap() {
+                        let val = if attr == Quote {
+                            Values {
+                                constants: &constants,
+                                arena: &arena,
+                            }
+                            .lookup(r.value, "id")
+                            .unwrap()
+                        } else {
+                            r.value
+                        };
+                        group.push(
+                            arena
+                                .list(&[
+                                    Int(i64::from(r.units.start)),
+                                    Int(i64::from(r.units.end - r.units.start)),
+                                    val,
+                                ])
+                                .unwrap(),
+                        );
+                    }
+                    groups.push(arena.list(&group).unwrap());
+                }
+                arena.list(&groups)
+            }
+        } else if op == 101 {
+            let properties = facts
+                .next()
+                .map(|s| s.bytes().map(|b| b - b'0').collect::<Vec<_>>());
+            replay(
+                &constants,
+                &mut arena,
+                op,
+                &args,
+                batch::Reply::Emoji(properties.unwrap_or_default()),
+            )
+        } else if let Some(source) = facts.next() {
+            let part = facts.next().unwrap();
+            replay(
+                &constants,
+                &mut arena,
+                op,
+                &args,
+                batch::Reply::Graphemes(clusters(source), clusters(part)),
+            )
         } else if op == 201 {
             super::spans::highlight::paint_only(
                 Values {
@@ -191,13 +638,34 @@ fn compare(corpus: &str) {
             mismatch += 1;
         }
     }
+    assert!(variants.next().is_none());
     assert_eq!(mismatch, 0);
 }
 #[test]
 fn swift_reference() {
-    compare(include_str!("reference.tsv"));
+    let native = if cfg!(target_os = "linux") {
+        include_str!("reference-linux.tsv")
+    } else {
+        ""
+    };
+    compare(include_str!("reference.tsv"), native);
+    compare(include_str!("sorting.tsv"), "");
+    compare(include_str!("formatting.tsv"), "");
+    let (helpers, library) = if cfg!(target_os = "linux") {
+        (
+            include_str!("helpers-linux.tsv"),
+            include_str!("library-linux.tsv"),
+        )
+    } else {
+        ("", "")
+    };
+    compare(include_str!("library.tsv"), library);
+    compare(include_str!("helpers.tsv"), helpers);
+    compare(include_str!("span-tests.tsv"), "");
+    compare(include_str!("rich-tests.tsv"), "");
+    compare(include_str!("unicode-records.tsv"), "");
     if let Some(path) = std::env::var_os("LOOM_BUILTIN_CORPUS") {
-        compare(&std::fs::read_to_string(path).unwrap())
+        compare(&std::fs::read_to_string(path).unwrap(), "")
     }
 }
 
@@ -237,24 +705,112 @@ fn expression_benchmark() {
     use crate::model::*;
     use crate::vm::{Budget, Machine};
     let name = std::env::var("LOOM_BUILTIN_BENCH").unwrap();
+    if matches!(name.as_str(), "units" | "marker" | "storage") {
+        let c = Constants::default();
+        let mut a = Arena::default();
+        let source = "abc абв ".repeat(512);
+        let String(id) = a.push_text(&source).unwrap() else {
+            panic!()
+        };
+        let mut sum = 0;
+        let start = std::time::Instant::now();
+        let n = 5000;
+        for _ in 0..n {
+            let s = std::hint::black_box(&source);
+            sum += match name.as_str() {
+                "marker" => usize::from(spans::emphasis::has_marker(s)),
+                "units" => super::text::utf16_count(s),
+                _ => {
+                    let mark = a.mark();
+                    std::hint::black_box(a.store_spans(&c, id, &[], true).unwrap());
+                    a.rewind(mark);
+                    1
+                }
+            };
+        }
+        println!("{name} {n} {sum} {}", start.elapsed().as_nanos());
+        return;
+    }
+    if matches!(name.as_str(), "rich" | "richlong" | "plain") {
+        let source = if name == "plain" {
+            "abc абв ".repeat(512)
+        } else {
+            "Hello **world** [link](tg://abc) ~~x~~ ||hide|| `code` 👩‍💻! "
+                .repeat(if name == "rich" { 16 } else { 512 })
+        };
+        let count = if name == "richlong" { 15 } else { 500 };
+        let c = Constants::default();
+        let mut a = Arena::default();
+        let String(id) = a.push_text(&source).unwrap() else {
+            panic!()
+        };
+        let mut checksum = 0usize;
+        let start = std::time::Instant::now();
+        for _ in 0..count {
+            let mark = a.mark();
+            let Spans(p) = spans::emphasis::parse(&c, &mut a, id).unwrap() else {
+                panic!()
+            };
+            let v = Values {
+                constants: &c,
+                arena: &a,
+            };
+            let parsed = v.spans(p).unwrap();
+            let text = v.string(parsed.text).unwrap();
+            checksum += text.len()
+                + if parsed.plain {
+                    1 + super::text::utf16_count(text)
+                } else {
+                    parsed.runs.len() + parsed.runs.last().unwrap().length as usize
+                };
+            a.rewind(mark);
+        }
+        println!("{name} {count} {checksum} {}", start.elapsed().as_nanos());
+        return;
+    }
     let (op, n, count) = match name.as_str() {
         "bits" => (95, 2, 200000),
         "same" => (45, 3, 10000),
         "changed" => (45, 3, 1000),
+        "fixed" => (10, 2, 200000),
+        "sorted" | "sort" => (19, 1, 200),
+        "unique" => (41, 1, 200),
         _ => panic!(),
     };
     let mut arena = Arena::default();
+    let mut raw = b"LOOM\x01\0\x03\x80\x20".to_vec();
+    raw.extend_from_slice("abCd".repeat(1024).as_bytes());
+    let needle = if name == "same" { "xyz" } else { "C" };
+    raw.push(needle.len() as u8);
+    raw.extend_from_slice(needle.as_bytes());
+    raw.extend_from_slice(b"\x02xx");
+    let constants = crate::binary::Reader::new(&raw, crate::binary::DecodeProfile::Standard)
+        .unwrap()
+        .constants;
     let mut args = if op == 95 {
         vec![Int(0), Int(47)]
+    } else if op == 10 {
+        vec![Double(0.0), Int(2)]
+    } else if matches!(op, 19 | 41) {
+        let values: Vec<_> = (0..2048)
+            .map(|i| {
+                Int(if name == "sorted" {
+                    i
+                } else {
+                    (i * 571) % 1500
+                })
+            })
+            .collect();
+        vec![arena.list(&values).unwrap()]
     } else {
         vec![
-            arena.string("abCd".repeat(1024)).unwrap(),
-            arena
-                .string(if name == "same" { "xyz" } else { "C" }.into())
-                .unwrap(),
-            arena.string("xx".into()).unwrap(),
+            String(StringId(0)),
+            String(StringId(1)),
+            String(StringId(2)),
         ]
     };
+    let mut mark = arena.mark();
+    let discard = std::env::var_os("LOOM_BUILTIN_DISCARD").is_some();
     let mut program = Program::default();
     program.expressions.push(TableRange {
         start: 0,
@@ -268,7 +824,7 @@ fn expression_benchmark() {
         program,
         slots: vec![],
         functions: vec![],
-        constants: Constants::default(),
+        constants,
         tree: Default::default(),
         root: NodeId(0),
         title: StringId(0),
@@ -284,8 +840,14 @@ fn expression_benchmark() {
     for i in 0..count {
         if op == 95 {
             args[0] = Int(i)
+        } else if op == 10 {
+            args[0] = Double(i as f64 / 128.0)
         }
 
+        if discard {
+            arena.rewind(mark);
+            mark = arena.mark();
+        }
         reads.clear();
         let mut budget = Budget::frame();
         let mut machine = Machine {
@@ -309,8 +871,245 @@ fn expression_benchmark() {
                 .unwrap()
                 .len() as u64
             }
+            List(range) => {
+                let v = Values {
+                    constants: &doc.constants,
+                    arena: &arena,
+                };
+                let items = v.list(range).unwrap();
+                sum += items.len() as u64
+                    + v.integer(items[100]).unwrap() as u64
+                    + v.integer(*items.last().unwrap()).unwrap() as u64;
+            }
             v => panic!("unexpected {v:?}"),
         }
     }
     println!("{name} {count} {sum} {}", start.elapsed().as_nanos());
+}
+
+#[test]
+fn value_and_work_limits() {
+    let c = Constants::default();
+    let mut a = Arena::default();
+    let text = a.string("x".repeat(STRING_BYTES)).unwrap();
+    let v = Values {
+        constants: &c,
+        arena: &a,
+    };
+    assert_eq!(cost(v, 0, &[text]), Ok(STRING_BYTES >> 5));
+    assert_eq!(
+        cost(v, 15, &[Int(i64::MIN), Int(i64::MAX)]),
+        Ok(COLLECTION_LIMIT >> 4)
+    );
+    assert_eq!(cost(v, 65, &[text]), Ok(256));
+    let mut value = Null;
+    for _ in 0..32 {
+        value = a.list(&[value]).unwrap();
+    }
+    assert_eq!(
+        collection::admit(
+            Values {
+                constants: &c,
+                arena: &a
+            },
+            value
+        ),
+        Ok(value)
+    );
+    value = a.list(&[value]).unwrap();
+    assert_eq!(
+        collection::admit(
+            Values {
+                constants: &c,
+                arena: &a
+            },
+            value
+        ),
+        Ok(Null)
+    );
+    let values = a.list(&[Int(1); 128]).unwrap();
+    assert_eq!(
+        cost(
+            Values {
+                constants: &c,
+                arena: &a
+            },
+            19,
+            &[values]
+        ),
+        Ok(64)
+    );
+    let values = a.list(&vec![values; 8192]).unwrap();
+    assert_eq!(
+        collection::admit(
+            Values {
+                constants: &c,
+                arena: &a
+            },
+            values
+        ),
+        Ok(Null)
+    );
+    let key = a.string("x".into()).unwrap();
+    let expansion = a.string("xx".into()).unwrap();
+    assert_eq!(call(&c, &mut a, 45, &[text, key, expansion]), Ok(Null));
+    for op in [44, 97] {
+        assert_eq!(call(&c, &mut a, op, &[text, key]), Ok(Null));
+    }
+    let items = a.list(&[text, key]).unwrap();
+    assert_eq!(call(&c, &mut a, 12, &[items]), Ok(Null));
+    for op in [50, 53, 62, 64, 69, 70] {
+        assert_eq!(call(&c, &mut a, op, &[text, key]), Ok(Null));
+    }
+}
+
+#[test]
+fn unchanged_results_keep_their_indices() {
+    let c = Constants::default();
+    let mut a = Arena::default();
+    let original = a.string("unchanged".into()).unwrap();
+    let other = a.string("other".into()).unwrap();
+    let items = a.list(&[Int(0), Int(1)]).unwrap();
+    let bytes = a.used_bytes();
+    for op in [1, 3, 24, 31, 45, 99, 101, 108] {
+        let args = if op == 45 {
+            vec![original, other, original]
+        } else {
+            vec![original]
+        };
+        assert_eq!(call(&c, &mut a, op, &args), Ok(original), "{op}");
+    }
+    for op in [19, 41] {
+        assert_eq!(call(&c, &mut a, op, &[items]), Ok(items));
+    }
+    assert_eq!(a.used_bytes(), bytes);
+}
+
+#[test]
+fn regex_charges_expansion_before_evaluation() {
+    let constants = Constants::default();
+    let mut arena = Arena::default();
+    let text = arena.string("x".repeat(256)).unwrap();
+    let pattern = arena.string("x{32}".into()).unwrap();
+    let values = Values {
+        constants: &constants,
+        arena: &arena,
+    };
+    for op in [50, 69, 70] {
+        let charge = cost(values, op, &[text, pattern]).unwrap();
+        assert_eq!(charge, loom_regex::evaluation_cost(256, "x{32}"));
+        assert!(charge > 257 * 6);
+    }
+    let all = call(&constants, &mut arena, 70, &[text, pattern]).unwrap();
+    let List(range) = all else { panic!() };
+    assert_eq!(
+        Values {
+            constants: &constants,
+            arena: &arena
+        }
+        .list(range)
+        .unwrap()
+        .len(),
+        8
+    );
+    let rejected = arena
+        .string("x".repeat(loom_regex::INPUT_LIMIT + 1))
+        .unwrap();
+    for op in [50, 69, 70] {
+        assert_eq!(
+            call(&constants, &mut arena, op, &[rejected, pattern]),
+            Ok(Null)
+        );
+    }
+}
+
+#[test]
+fn string_limit_applies_after_transforming_the_input() {
+    let mut arena = Arena::default();
+    let letters = "a".repeat(STRING_BYTES + 1);
+    for op in [2, 3, 24] {
+        assert_eq!(
+            arena.string(text::transform(op, &letters).unwrap().into_owned()),
+            Ok(Null)
+        );
+    }
+    let trim = format!(" {} ", &letters[..STRING_BYTES]);
+    assert_eq!(text::transform(24, &trim).unwrap().len(), STRING_BYTES);
+    let kelvin = "K".repeat(STRING_BYTES / 3 + 1);
+    assert_eq!(
+        text::transform(3, &kelvin).unwrap(),
+        "k".repeat(STRING_BYTES / 3 + 1)
+    );
+}
+
+#[test]
+fn malformed_helper_facts_are_rejected() {
+    let c = Constants::default();
+    let mut a = Arena::default();
+    let text = a.push_text("é🙂").unwrap();
+    let target = a.push_text("é").unwrap();
+    let replacement = a.push_text("x").unwrap();
+    for bounds in [
+        &[Int(1), Int(2)][..],
+        &[Int(0), Int(4)],
+        &[Int(0), Int(2), Int(1), Int(6)],
+        &[Int(0), Int(7)],
+        &[Int(-1), Int(2)],
+        &[Int(2)],
+    ] {
+        let facts = a.list(bounds).unwrap();
+        assert_eq!(
+            standard::resolve(
+                &c,
+                &mut a,
+                "text.replacing",
+                &[text, target, replacement],
+                &[facts]
+            ),
+            Err(Error::InvalidReference)
+        );
+    }
+    assert_eq!(
+        format_host::temperature(&c, &mut a, 20.0, &[Bool(true), Double(20.0), text]),
+        Err(Error::InvalidReference)
+    );
+    let String(id) = text else { panic!() };
+    for ranges in [vec![0..4, 4..5], vec![0..2, 1..3]] {
+        let input = spans::markdown::Inline {
+            text: id,
+            bold: &ranges,
+            links: &[],
+        };
+        assert_eq!(
+            spans::markdown::inline(&c, &mut a, input, "bold", ""),
+            Err(Error::InvalidReference)
+        );
+    }
+    let header = a.push_text(&"🙂".repeat(257)).unwrap();
+    let quote = locale::record(&c, &mut a, &[("header", header)]).unwrap();
+    let span = locale::record(&c, &mut a, &[("quote", quote), ("text", text)]).unwrap();
+    let value = a.list(&[span]).unwrap();
+    for ends in [&[4, 5][..], &[4, 4], &[4, 8], &[4, 1032]] {
+        assert_eq!(
+            spans::rich::parse_with_headers(&c, &mut a, value, &[ends]),
+            Err(Error::InvalidReference)
+        );
+    }
+}
+
+#[test]
+fn utf16_lengths_and_markers_cross_block_edges() {
+    for prefix in 0..130 {
+        for suffix in ["", "a", "¡", "ñ", "日", "🪺", "é", "👩‍💻", "✈️", "🧑🏾‍🚀", "👩🏾‍🦽‍➡️"]
+        {
+            let s = "z".repeat(prefix) + suffix;
+            assert_eq!(text::utf16_count(&s), s.encode_utf16().count());
+            assert!(!spans::emphasis::has_marker(&s));
+            for mark in ["*", "~", "[", "\x60", "\\", "|"] {
+                assert!(spans::emphasis::has_marker(&format!("{s}{mark}{s}")));
+            }
+        }
+    }
+    let s = "𐐀".repeat(400);
+    assert_eq!(text::utf16_count(&s), 800);
 }

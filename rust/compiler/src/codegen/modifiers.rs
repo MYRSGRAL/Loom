@@ -1,3 +1,4 @@
+mod physics;
 use crate::{Prop, PropKey, PropValue, Value};
 
 use super::lint::edit_distance;
@@ -12,7 +13,8 @@ const SWIPE_DRAG_FIELDS: [&str; 4] = ["phase", "progress", "velocity", "translat
 const LOAD_MORE_LABELS: [&str; 6] = ["id", "threshold", "hasMore", "loading", "token", "enabled"];
 const CORNER_LABELS: [&str; 7] =
     ["topLeading", "topTrailing", "bottomLeading", "bottomTrailing", "all", "curve", "clamp"];
-const COLOR_MODIFIERS: [&str; 13] = [
+const COLOR_MODIFIERS: [&str; 14] = [
+    "caretColor",
     "color",
     "foreground",
     "background",
@@ -102,6 +104,9 @@ fn side_label(label: &str) -> Option<&'static str> {
 
 fn effect_key(name: &str) -> Option<PropKey> {
     Some(match name {
+        "animation" => PropKey::Animation,
+        "keyframes" => PropKey::Keyframes,
+        "colorAnimation" => PropKey::ColorAnimation,
         "gradient" => PropKey::Gradient,
         "pointerTransform" => PropKey::PointerTransform,
         "alongPath" => PropKey::AlongPath,
@@ -205,7 +210,7 @@ fn unknown_action(what: &str, name: &str) -> String {
     let near: Vec<String> = scored.iter().take(3).map(|c| format!(".{}", c.0)).collect();
     let suggestion = if near.is_empty() { String::new() } else { format!(" (did you mean {}?)", near.join(", ")) };
     format!(
-        "unknown {what}{suggestion}; a block goes on .onTap, .onChange, .onMenu, .onLongPress, .onDoubleTap, .onMagnify, .onRotate, .onPress, .onScroll, .onLook, .onHover, .onDrag, .onSwipe, .onFocus, .onLink, .onRemove, .onDrop, .onDropHover, .onScrub, .onPage, .onZoom, .onZoomOut, .reveal or .accessibilityAction"
+        "unknown {what}{suggestion}; a block goes on .onTap, .onChange, .onMenu, .onLongPress, .onDoubleTap, .onMagnify, .onRotate, .onPress, .onScroll, .onLook, .onHover, .onDrag, .onSwipe, .onFocus, .onLink, .onTextAction, .onRemove, .onDrop, .onDropHover, .onScrub, .onPage, .onZoom, .onZoomOut, .reveal or .accessibilityAction"
     )
 }
 
@@ -215,6 +220,15 @@ pub(super) fn unknown_action_argument(label: &str) -> String {
 
 fn unknown_action_modifier(name: &str) -> String {
     unknown_action(&format!("action modifier .{name}"), name)
+}
+
+pub(super) fn bold_weight(condition: Option<Ast>) -> Ast {
+    let bold = Ast::Literal(Value::string("bold"));
+    if let Some(test) = condition {
+        Ast::Ternary(Box::new(test), Box::new(bold), Box::new(Ast::Literal(Value::Null)))
+    } else {
+        bold
+    }
 }
 
 pub(super) fn color_modifier(m: &Modifier) -> Result<Option<Modifier>> {
@@ -331,8 +345,15 @@ impl Codegen<'_> {
         }
         refuse(Kind::Modifier, &m.name, Some(m.loc))?;
         match m.name.as_str() {
+            "body" | "joint" | "letters" => {
+                return self.physics_modifier(m, props, scope);
+            }
+            "snapshotSource" => {
+                props.push(self.snapshot_source(&m.args, scope, m.loc)?);
+                return Ok(());
+            }
             "shader" | "layerEffect" | "colorEffect" | "distortionEffect" => {
-                props.push(self.shader_prop(&m.args, false, scope, m.loc)?);
+                props.push(self.shader_prop(&m.args, false, &m.name, scope, m.loc)?);
                 return Ok(());
             }
             "audio" => {
@@ -372,6 +393,35 @@ impl Codegen<'_> {
                     fields.push((label.to_owned(), value));
                 }
                 props.push(Prop::new(PropKey::Audio, self.prop_value(&Ast::Record(fields), scope)?));
+                return Ok(());
+            }
+            "rowPin" => {
+                let mut fields = Vec::new();
+                for a in &m.args {
+                    let loc = a.loc.or(Some(m.loc));
+                    let (
+                        Some(label @ ("id" | "from" | "to" | "until" | "line" | "edge" | "top" | "bottom" | "level")),
+                        ArgValue::Expr(value),
+                    ) = (a.label.as_deref(), &a.value)
+                    else {
+                        return Err(error(
+                            "rowPin takes id:, from:, to: or until:, line:, edge:, top:, bottom: and level:",
+                            loc,
+                        ));
+                    };
+                    if label == "edge" && matches!(value, Ast::EnumCase(c) if c != "top" && c != "bottom") {
+                        return Err(error("rowPin edge is .top or .bottom", loc));
+                    }
+                    fields.push((label.to_owned(), value.clone()));
+                }
+                let has = |name: &str| fields.iter().any(|(label, _)| label == name);
+                if has("to") && has("until") {
+                    return Err(error("rowPin ends at to: or before until:, not both", Some(m.loc)));
+                }
+                if !has("from") {
+                    return Err(error("rowPin needs the key of its first row: rowPin(from: row.k)", Some(m.loc)));
+                }
+                props.push(Prop::new(PropKey::RowPin, self.prop_value(&Ast::Record(fields), scope)?));
                 return Ok(());
             }
             "scrollPath" => {
@@ -565,7 +615,12 @@ impl Codegen<'_> {
         let m = rewritten.as_ref().unwrap_or(m);
         match m.name.as_str() {
             "bold" => {
-                props.push(Prop::new(PropKey::FontWeight, PropValue::Constant(Value::string("bold"))));
+                let value = if let Some(ArgValue::Expr(test)) = m.args.first().map(|arg| &arg.value) {
+                    self.prop_value(&bold_weight(Some(test.clone())), scope)?
+                } else {
+                    PropValue::Constant(Value::string("bold"))
+                };
+                props.push(Prop::new(PropKey::FontWeight, value));
                 return Ok(());
             }
             "onSwipeDrag" => {
@@ -711,6 +766,9 @@ impl Codegen<'_> {
                     return Err(error(format!("{} takes values, not actions", m.name), Some(m.loc)));
                 };
                 let label = a.label.clone().unwrap_or_else(|| "value".into());
+                if self.lints {
+                    self.lint_curve(key, &label, e, &m.name, scope, a.loc.unwrap_or(m.loc));
+                }
                 if key == PropKey::AboveNatives && !matches!(label.as_str(), "value" | "inScroll") {
                     return Err(error("aboveNatives takes a condition and inScroll:", a.loc.or(Some(m.loc))));
                 }
@@ -780,24 +838,6 @@ impl Codegen<'_> {
                 return Ok(());
             }
         }
-        if matches!(m.name.as_str(), "animation" | "keyframes" | "colorAnimation")
-            && m.args.iter().any(|a| a.label.is_some())
-        {
-            let mut fields = Vec::new();
-            for a in &m.args {
-                let ArgValue::Expr(e) = &a.value else {
-                    return Err(error(format!("{} takes values, not actions", m.name), Some(m.loc)));
-                };
-                fields.push((a.label.clone().unwrap_or_else(|| "value".into()), e.clone()));
-            }
-            let key = match m.name.as_str() {
-                "animation" => PropKey::Animation,
-                "keyframes" => PropKey::Keyframes,
-                _ => PropKey::ColorAnimation,
-            };
-            props.push(Prop::new(key, self.prop_value(&Ast::Record(fields), scope)?));
-            return Ok(());
-        }
         let mut exclusive = false;
         if m.args.iter().any(|a| matches!(a.value, ArgValue::Action(_)))
             && let Some(idx) = m.args.iter().position(|a| a.label.as_deref() == Some("exclusive"))
@@ -813,6 +853,7 @@ impl Codegen<'_> {
             m.args.remove(idx);
         }
         for (i, a) in m.args.iter().enumerate() {
+            let loc = a.loc.unwrap_or(m.loc);
             let e = match &a.value {
                 ArgValue::Action(stmts) => {
                     let Some(key) = modifier_action_key(&m.name) else {
@@ -888,11 +929,11 @@ impl Codegen<'_> {
             let Some(k) = key else {
                 return Err(error(
                     format!("unknown modifier argument .{}({}:)", m.name, a.label.as_deref().unwrap_or("_")),
-                    Some(m.loc),
+                    Some(loc),
                 ));
             };
             if k == PropKey::Binding {
-                let value = self.binding_slot(e, m.loc, Some(scope), None)?;
+                let value = self.binding_slot(e, loc, Some(scope), None)?;
                 props.push(Prop::new(PropKey::Binding, value));
             } else {
                 let value = self.prop_value(e, scope)?;
@@ -900,18 +941,21 @@ impl Codegen<'_> {
                     && let PropValue::Constant(v) = &value
                     && !matches!(v.as_str(), Some("inner" | "outer"))
                 {
-                    return Err(error("a border's background is .inner or .outer", Some(m.loc)));
+                    return Err(error("a border's background is .inner or .outer", Some(loc)));
                 }
                 if (k == PropKey::Prefix || k == PropKey::Suffix)
                     && matches!(&value, PropValue::Constant(Value::String(s)) if s.is_empty())
                 {
                     continue;
                 }
-                self.lint_theme(k, &value, e, scope, m.loc);
+                self.lint_theme(k, &value, e, scope, loc);
+                if self.lints {
+                    self.lint_value(k, e, format_args!(".{}", m.name), scope, loc);
+                }
                 props.push(Prop::new(k, value));
             }
         }
-        if m.args.is_empty() {
+        if m.args.is_empty() || matches!(m.name.as_str(), "fillWidth" | "fillHeight") {
             let constant = |v: Value| PropValue::Constant(v);
             match m.name.as_str() {
                 "border" => {

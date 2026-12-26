@@ -2,13 +2,17 @@ mod actions;
 mod branches;
 mod cps;
 mod exprs;
+mod idle;
 mod lint;
 mod modifiers;
 mod modules;
 mod pixels;
+mod repair;
+mod scans;
 mod scene3d;
 mod shaders;
 mod types;
+mod value_lint;
 mod views;
 
 use std::cell::{Cell, RefCell};
@@ -17,14 +21,14 @@ use std::rc::Rc;
 
 use crate::{Action, Builtin, Document, EachOp, Expr, Instr, Node, NodeKind, Record, Source, StateSlot, Value};
 
+use crate::CompileError;
 use crate::contract::{Contract, Notes};
 use crate::features::{self, Kind, Status};
 use crate::libraries::{FunctionKind, Libraries};
 use crate::syntax::{ActionFunction, Expr as Ast, FileAst, Location, LoomType, PureBinding, PureFunction, View};
-use crate::{CompileError, Lexer, Parser};
 
-pub(crate) use modules::ModuleGraph;
 pub use modules::ModuleSource;
+pub(crate) use modules::{ModuleGraph, is_module};
 
 pub(crate) type Result<T> = std::result::Result<T, CompileError>;
 
@@ -313,6 +317,8 @@ pub(crate) struct Codegen<'a> {
     branches: branches::Branches,
     trust: crate::Trust,
     file: Rc<FileAst>,
+    shader_info: HashMap<String, shaders::Block>,
+    textures: shaders::TextureSources,
     pure_index: HashMap<String, usize>,
     nodes: Vec<Node>,
     exprs: Vec<Expr>,
@@ -335,6 +341,8 @@ pub(crate) struct Codegen<'a> {
     module_values: HashMap<String, Value>,
     user_functions: HashMap<String, (i32, usize)>,
     inline_bodies: HashMap<String, Rc<InlineBody>>,
+    joint_sources: HashMap<crate::PropValue, Vec<(Ast, Scope)>>,
+    voxel_cache: HashMap<String, Value>,
     inlining: HashSet<String>,
     inline_depth: usize,
     inline_enabled: bool,
@@ -351,8 +359,12 @@ pub(crate) struct Codegen<'a> {
     constant_repeat_slots: HashMap<i32, i32>,
     linted_padding: HashSet<u64>,
     linted_transparent: HashSet<String>,
+    theme: Option<&'a crate::ThemeVocabulary>,
     linted_theme: HashSet<(i32, u64, String)>,
+    linted_input: HashSet<(i32, u64, String)>,
     prelude_components: HashSet<String>,
+    prelude_types_only: bool,
+    source_is_module: bool,
     in_3d: bool,
     panel_3d: bool,
     fold_exceeded: bool,
@@ -397,6 +409,7 @@ fn refuse(kind: Kind, name: &str, loc: Option<Location>) -> Result<()> {
                 | "VoiceBlob"
                 | "PieChart"
                 | "Chart"
+                | "Voxels"
                 | "ChartPreview"
                 | "ChartLegend"
         )
@@ -408,6 +421,12 @@ fn refuse(kind: Kind, name: &str, loc: Option<Location>) -> Result<()> {
             name,
             "audio"
                 | "shader"
+                | "snapshotSource"
+                | "fontFeatures"
+                | "caretColor"
+                | "letters"
+                | "body"
+                | "joint"
                 | "layerEffect"
                 | "colorEffect"
                 | "distortionEffect"
@@ -506,20 +525,38 @@ pub use prelude::Prelude;
 
 pub type Resolver<'r> = &'r dyn Fn(&str, Option<&str>) -> std::result::Result<ModuleSource, String>;
 
-pub(crate) fn compile(source: &str, options: &crate::Options, performance_checks: bool) -> Result<Compiled> {
-    let mut codegen = codegen(source, options, options.lints)?;
+pub(crate) fn compile<'a>(
+    source: &str,
+    options: &crate::Options<'a>,
+    performance_checks: bool,
+    theme: Option<&'a crate::ThemeVocabulary>,
+) -> Result<Compiled> {
+    let scans = performance_checks && options.lints && !source.as_bytes().contains(&1);
+    let (mut codegen, original) = codegen(source, options, options.lints, scans)?;
+    let before_codegen = codegen.warnings.len();
+    codegen.theme = theme;
     codegen.performance_checks = performance_checks && options.lints;
-    let result = codegen.run();
+    let result = codegen.run(source);
     codegen.spend(0, None)?;
-    let document = result.map_err(|e| codegen.placed(e))?;
+    let document = result.map_err(|mut e| {
+        if codegen.source_is_module && e.line == 0 && e.message == "no views" && e.file.is_none() {
+            codegen.warnings.truncate(before_codegen);
+            e.module_warnings = Some(std::mem::take(&mut codegen.warnings).into_boxed_slice());
+        }
+        codegen.placed(e)
+    })?;
+    if scans {
+        let found = scans::warnings(original.as_ref().unwrap_or(&codegen.file), source, &codegen);
+        codegen.warnings.extend(found);
+    }
     Ok(Compiled { document, warnings: codegen.warnings })
 }
 
 pub(crate) fn contract(source: &str, options: &crate::Options) -> Result<Contract> {
     let libraries = options.libraries;
-    let mut codegen = codegen(source, options, false)?;
+    let (mut codegen, _) = codegen(source, options, false, false)?;
     codegen.notes = Some(Notes::default());
-    let result = codegen.run();
+    let result = codegen.run(source);
     codegen.spend(0, None)?;
     let document = result.map_err(|e| codegen.placed(e))?;
     let mut notes = codegen.notes.take().unwrap_or_default();
@@ -535,13 +572,19 @@ pub(crate) fn contract(source: &str, options: &crate::Options) -> Result<Contrac
     Ok(Contract::new(&codegen.file, &document, notes, imported.into_iter().collect(), type_of))
 }
 
-fn codegen<'a>(source: &str, options: &crate::Options<'a>, lints: bool) -> Result<Codegen<'a>> {
+fn codegen<'a>(
+    source: &str,
+    options: &crate::Options<'a>,
+    lints: bool,
+    scans: bool,
+) -> Result<(Codegen<'a>, Option<FileAst>)> {
     let crate::Options { trust, prelude, libraries, resolver, source_id, pixels, .. } = *options;
     if trust != crate::Trust::App && source.len() > 1 << 20 {
         return Err(CompileError::new("source is larger than 1 MiB", 1, 1));
     }
-    let tokens = Lexer::new(source, 0, 1).tokens()?;
-    let mut file = Parser::new(tokens, false).file(false)?;
+    let (mut file, warnings) = crate::parser::document(source, lints)?;
+    let original = (scans && (pixels || prelude.is_some() || !file.module_imports.is_empty())).then(|| file.clone());
+    let source_is_module = modules::is_module(&file);
     let mut pixel_lets = HashMap::new();
     if pixels {
         let mut names = HashSet::new();
@@ -565,14 +608,25 @@ fn codegen<'a>(source: &str, options: &crate::Options<'a>, lints: bool) -> Resul
         if resolver.is_none() && !builtin_only {
             return Err(error("module imports require a resolver", Some(first.loc)));
         }
-        let (linked, linked_graph) = modules::link(file, resolver, source_id)?;
+        let (linked, linked_graph) = modules::link(
+            file,
+            resolver,
+            source_id,
+            prelude.filter(|_| trust == crate::Trust::App).map(|p| &p.modules),
+        )?;
         file = linked;
         graph = Some(linked_graph);
     }
+    let prelude_types_only = file.types.is_empty();
     let mut prelude_components = HashSet::new();
     if let Some(prelude) = prelude {
         let texts = graph.as_mut().map(|g| std::mem::take(&mut g.texts)).unwrap_or_default();
         let prelude = prelude.resolve(source, &texts)?;
+        for shader in prelude.shaders {
+            if !file.shaders.iter().any(|other| other.name == shader.name) {
+                file.shaders.push(shader);
+            }
+        }
         for (name, ty) in prelude.types {
             file.types.entry(name).or_insert(ty);
         }
@@ -596,9 +650,6 @@ fn codegen<'a>(source: &str, options: &crate::Options<'a>, lints: bool) -> Resul
         }
         file.function_types.extend(prelude.function_types);
         file.func_bindings.extend(prelude.func_bindings);
-        if let Some(g) = graph.as_mut() {
-            g.prelude = prelude.components.clone();
-        }
         for (name, component) in &prelude.components {
             if !file.components.contains_key(name) {
                 file.components.insert(name.clone(), component.clone());
@@ -606,18 +657,21 @@ fn codegen<'a>(source: &str, options: &crate::Options<'a>, lints: bool) -> Resul
             }
         }
         if !prelude.state.is_empty() {
-            let mut linked = graph.take().unwrap_or_default();
-            linked.prelude = prelude.components.clone();
-            linked.add_prelude_constants(&prelude.state);
-            graph = Some(linked);
+            graph.get_or_insert_with(ModuleGraph::default).add_prelude_constants(prelude.state);
+        }
+        if let Some(g) = graph.as_mut() {
+            g.prelude = prelude.components;
         }
     }
     let mut codegen = Codegen::new(file, libraries, graph, lints, trust);
+    codegen.warnings = warnings;
+    codegen.source_is_module = source_is_module;
     codegen.prelude_components = prelude_components;
+    codegen.prelude_types_only = prelude_types_only;
     codegen.pixels = pixels;
     codegen.scale_slot = codegen.file.state.len() as i32;
     codegen.pixel_lets = pixel_lets;
-    Ok(codegen)
+    Ok((codegen, original))
 }
 
 impl<'a> Codegen<'a> {
@@ -635,6 +689,13 @@ impl<'a> Codegen<'a> {
         Codegen {
             branches: branches::Branches::default(),
             trust,
+            textures: Default::default(),
+            shader_info: file
+                .shaders
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (s.name.clone(), shaders::Block::new(i, s)))
+                .collect(),
             file: Rc::new(file),
             pure_index,
             nodes: Vec::new(),
@@ -658,6 +719,8 @@ impl<'a> Codegen<'a> {
             module_values: HashMap::new(),
             user_functions: HashMap::new(),
             inline_bodies: HashMap::new(),
+            joint_sources: HashMap::new(),
+            voxel_cache: HashMap::new(),
             inlining: HashSet::new(),
             inline_depth: 0,
             inline_enabled: true,
@@ -674,8 +737,12 @@ impl<'a> Codegen<'a> {
             constant_repeat_slots: HashMap::new(),
             linted_padding: HashSet::new(),
             linted_transparent: HashSet::new(),
+            theme: None,
             linted_theme: HashSet::new(),
+            linted_input: HashSet::new(),
             prelude_components: HashSet::new(),
+            prelude_types_only: false,
+            source_is_module: false,
             in_3d: false,
             panel_3d: false,
             fold_exceeded: false,
@@ -720,13 +787,16 @@ impl<'a> Codegen<'a> {
         self.modules.as_ref()?.sources.get(&scope.module()).cloned()
     }
 
-    fn host_function(&mut self, name: &str, argc: usize, kind: FunctionKind, l: Location, module: i32) -> Result<i32> {
-        let (library, member) = name.split_once('.').unwrap_or((name, ""));
-        let imported = match self.modules.as_ref().and_then(|m| m.imports.get(&module)) {
+    fn imports_library(&self, library: &str, module: i32) -> bool {
+        match self.modules.as_ref().and_then(|m| m.imports.get(&module)) {
             Some(imports) => imports.contains(library),
             None => self.file.imports.contains(library),
-        };
-        if !imported {
+        }
+    }
+
+    fn host_function(&mut self, name: &str, argc: usize, kind: FunctionKind, l: Location, module: i32) -> Result<i32> {
+        let (library, member) = name.split_once('.').unwrap_or((name, ""));
+        if !self.imports_library(library, module) {
             return Err(error(format!("add `import {library}` to use {name}"), Some(l)));
         }
         let refused = features::library(library, member).and_then(|f| features::refusal(f, Status::Partly));
@@ -784,16 +854,13 @@ impl<'a> Codegen<'a> {
 
     fn refuse_file_features(&self) -> Result<()> {
         let file = &self.file;
-        if let Some(shader) = file.shaders.first() {
-            refuse(Kind::Language, "shader", Some(shader.loc))?;
-        }
-        for asset in file.voxels.iter().chain(&file.game_assets) {
+        for asset in &file.game_assets {
             refuse(Kind::Language, &asset.keyword, Some(asset.loc))?;
         }
         Ok(())
     }
 
-    fn run(&mut self) -> Result<Document> {
+    fn run(&mut self, source_text: &str) -> Result<Document> {
         let file = self.file.clone();
         let global = Scope::root(0);
         for (i, s) in file.state.iter().enumerate() {
@@ -876,6 +943,7 @@ impl<'a> Codegen<'a> {
         }
         self.refuse_file_features()?;
         let mut meta = Record::empty();
+        let pending_metal = if file.shaders.is_empty() { None } else { self.shader_table(&mut meta)? };
         let mut opening = Vec::new();
         let mut initial = None;
         for m in &file.meta {
@@ -919,6 +987,7 @@ impl<'a> Codegen<'a> {
         if !bound.is_empty() {
             meta.set("libraries", Value::list(bound));
         }
+        self.textures.layers(&self.nodes, &mut meta);
         if self.nodes.iter().any(|node| node.prop(crate::PropKey::PixelSnap).is_some()) {
             meta.set("pixelSnap", Value::Bool(true));
         }
@@ -976,6 +1045,12 @@ impl<'a> Codegen<'a> {
         if self.trust != crate::Trust::App && document.sources.len() > 32 {
             return Err(CompileError::new("too many source subscriptions", 1, 1));
         }
+        if let Some(loc) = pending_metal {
+            return Err(error("portable shader Metal translation isn't supported yet", Some(loc)));
+        }
+        if self.lints && !document.sources.is_empty() {
+            self.lint_idle_clocks(&mut document, source_text);
+        }
         document.prune();
         Expr::link(&mut document.exprs);
         Ok(document)
@@ -983,10 +1058,10 @@ impl<'a> Codegen<'a> {
 
     fn compile_functions(&mut self) -> Result<()> {
         let file = self.file.clone();
-        let mut pure_functions: Vec<PureFunction> = file.functions.clone();
+        let mut promoted = Vec::new();
         self.resolved_action_functions = file.action_functions.clone();
         if !self.resolved_action_functions.is_empty() {
-            let known_pure: HashSet<&str> = pure_functions.iter().map(|f| f.name.as_str()).collect();
+            let known_pure: HashSet<&str> = file.functions.iter().map(|f| f.name.as_str()).collect();
             let mut waiting: HashMap<String, Vec<String>> = HashMap::new();
             let mut ready: Vec<String> = Vec::new();
             for (name, action) in &file.action_functions {
@@ -1019,7 +1094,7 @@ impl<'a> Codegen<'a> {
                 match &action.body[0] {
                     crate::syntax::Stmt::Host(callee, args, loc)
                     | crate::syntax::Stmt::CallAction { name: callee, args, loc } => {
-                        pure_functions.push(PureFunction {
+                        promoted.push(PureFunction {
                             name: name.clone(),
                             params: action.params.clone(),
                             body: Ast::Call(callee.clone(), args.clone(), *loc),
@@ -1033,6 +1108,7 @@ impl<'a> Codegen<'a> {
                 }
             }
         }
+        let mut pure_functions: Vec<_> = file.functions.iter().chain(&promoted).collect();
         pure_functions.sort_by_key(|f| (f.loc.offset >= PRELUDE_BASE, f.loc.offset % PRELUDE_BASE));
         for af in self.resolved_action_functions.values() {
             if Builtin::named(&af.name).is_some() || EachOp::named(&af.name).is_some() {

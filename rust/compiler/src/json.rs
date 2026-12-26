@@ -399,20 +399,15 @@ fn write_string(text: &str, out: &mut String) {
 }
 
 fn write_double(d: f64, out: &mut String) {
-    let scientific = format!("{d:.16e}");
-    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
-    let exponent: i32 = exponent.parse().unwrap_or(0);
-    if (-4..17).contains(&exponent) {
-        let fixed = format!("{d:.0$}", (16 - exponent) as usize);
-        out.push_str(trim_fraction(&fixed));
+    if d.fract() == 0.0 && d.abs() < 1e17 {
+        if d == 0.0 && d.is_sign_negative() {
+            out.push_str("-0");
+        } else {
+            out.push_str(&(d as i64).to_string());
+        }
     } else {
-        out.push_str(trim_fraction(mantissa));
-        out.push_str(&format!("e{}{:02}", if exponent < 0 { '-' } else { '+' }, exponent.abs()));
+        out.push_str(&crate::number::description(d));
     }
-}
-
-fn trim_fraction(text: &str) -> &str {
-    if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.') } else { text }
 }
 
 fn key_order(a: &str, b: &str) -> std::cmp::Ordering {
@@ -574,25 +569,26 @@ mod tests {
     }
 
     #[test]
-    fn doubles_have_seventeen_digits() {
+    fn doubles_match_swift_json_and_round_trip_exactly() {
         let cases = [
-            (0.1, "0.10000000000000001"),
-            (1e-7, "9.9999999999999995e-08"),
+            (0.1, "0.1"),
+            (1e-7, "1e-07"),
             (1e16, "10000000000000000"),
             (1e17, "1e+17"),
-            (5e-324, "4.9406564584124654e-324"),
+            (5e-324, "5e-324"),
             (1e-4, "0.0001"),
-            (1e-5, "1.0000000000000001e-05"),
+            (1e-5, "1e-05"),
             (-0.0, "-0"),
             (123456789.123, "123456789.123"),
             (f64::MAX, "1.7976931348623157e+308"),
-            (1.0 / 3.0, "0.33333333333333331"),
+            (1.0 / 3.0, "0.3333333333333333"),
             (9.999999999999998e16, "99999999999999984"),
         ];
         for (d, text) in cases {
             let mut out = String::new();
             write_double(d, &mut out);
             assert_eq!(out, text);
+            assert_eq!(out.parse::<f64>().unwrap().to_bits(), d.to_bits());
         }
     }
 }

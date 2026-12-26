@@ -1,3 +1,4 @@
+use super::canonical::Forms;
 use crate::binary::Constants;
 use crate::model::Value::{self, *};
 use crate::values::{Arena, Error, Result, STRING_BYTES, Values};
@@ -53,6 +54,7 @@ fn read(
     arena: &mut Arena,
     left: &mut usize,
     depth: usize,
+    forms: &Forms,
 ) -> Result<Option<Value>> {
     if *left == 0 {
         return Ok(None);
@@ -66,12 +68,12 @@ fn read(
         ValueStart::Bool(b) => Bool(b),
         ValueStart::Number(Number::Int(i)) => Int(i),
         ValueStart::Number(Number::Double(f)) => Double(f),
-        ValueStart::String(s) => arena.string(s.into_owned())?,
+        ValueStart::String(s) => arena.push_text(&s)?,
         ValueStart::Array => {
             let mut items = Vec::new();
             if !scanner.take(b']') {
                 loop {
-                    let Some(v) = read(scanner, c, arena, left, depth - 1)? else {
+                    let Some(v) = read(scanner, c, arena, left, depth - 1, forms)? else {
                         return Ok(None);
                     };
                     items.push(v);
@@ -94,10 +96,15 @@ fn read(
                     if !scanner.take_member_separator() {
                         return Ok(None);
                     }
-                    let Some(value) = read(scanner, c, arena, left, depth - 1)? else {
+                    let Some(value) = read(scanner, c, arena, left, depth - 1, forms)? else {
                         return Ok(None);
                     };
-                    fields.entry(name).or_insert(value);
+                    if name.is_ascii() {
+                        fields.entry(name).or_insert((None, value));
+                    } else {
+                        let key = forms.key(&name)?.to_owned().into();
+                        fields.entry(key).or_insert((Some(name), value));
+                    }
                     match scanner.take_container_end(b'}', true) {
                         Some(true) => break,
                         Some(false) => (),
@@ -109,19 +116,26 @@ fn read(
                 Vec::with_capacity(fields.len()),
                 Vec::with_capacity(fields.len()),
             );
-            for (name, value) in fields {
-                let String(id) = arena.string(name.into_owned())? else {
+            for (name, (original, value)) in fields {
+                let String(id) = arena.push_text(&original.unwrap_or(name))? else {
                     return Err(Error::InvalidReference);
                 };
                 keys.push(id);
                 values.push(value);
             }
-            arena.record(c, &keys, &values)?
+            arena.record_ordered(c, &keys, &values)?
         }
     }))
 }
 
-fn matches(v: Values<'_>, value: Value, s: Values<'_>, schema: Value, depth: i32) -> Result<bool> {
+fn matches(
+    v: Values<'_>,
+    value: Value,
+    s: Values<'_>,
+    schema: Value,
+    depth: i32,
+    forms: &Forms,
+) -> Result<bool> {
     if depth < 0 {
         return Ok(false);
     }
@@ -149,7 +163,7 @@ fn matches(v: Values<'_>, value: Value, s: Values<'_>, schema: Value, depth: i32
         return Ok(false);
     };
     Ok(match s.string(*kind)? {
-        "optional" => value == Null || matches(v, value, s, *member, depth - 1)?,
+        "optional" => value == Null || matches(v, value, s, *member, depth - 1, forms)?,
         "list" | "dictionary" => {
             let items = match (s.string(*kind)?, value) {
                 ("list", List(r)) => v.list(r)?,
@@ -157,7 +171,7 @@ fn matches(v: Values<'_>, value: Value, s: Values<'_>, schema: Value, depth: i32
                 _ => return Ok(false),
             };
             for &item in items {
-                if !matches(v, item, s, *member, depth - 1)? {
+                if !matches(v, item, s, *member, depth - 1, forms)? {
                     return Ok(false);
                 }
             }
@@ -171,10 +185,13 @@ fn matches(v: Values<'_>, value: Value, s: Values<'_>, schema: Value, depth: i32
             let (names, values) = v.record(actual)?;
             let mut i = 0;
             for (&key, &schema) in keys.iter().zip(types) {
-                let key = s.string(key)?;
-                let next = names.get(i).map(|&name| v.string(name)).transpose()?;
+                let key = forms.key(s.string(key)?)?;
+                let next = names
+                    .get(i)
+                    .map(|&name| forms.key(v.string(name)?))
+                    .transpose()?;
                 if next == Some(key) {
-                    if !matches(v, values[i], s, schema, depth - 1)? {
+                    if !matches(v, values[i], s, schema, depth - 1, forms)? {
                         return Ok(false);
                     }
                     i += 1;
@@ -197,7 +214,7 @@ fn matches(v: Values<'_>, value: Value, s: Values<'_>, schema: Value, depth: i32
                 let name = v.string(id)?;
                 for &v in s.list(r)? {
                     if let String(k) = v {
-                        if s.string(k)? == name {
+                        if forms.key(s.string(k)?)? == forms.key(name)? {
                             return Ok(true);
                         }
                     }
@@ -215,7 +232,7 @@ fn matches(v: Values<'_>, value: Value, s: Values<'_>, schema: Value, depth: i32
             ) else {
                 return Ok(false);
             };
-            if v.string(name)? != s.string(want)?
+            if forms.key(v.string(name)?)? != forms.key(s.string(want)?)?
                 || !v
                     .record(r)?
                     .0
@@ -224,14 +241,42 @@ fn matches(v: Values<'_>, value: Value, s: Values<'_>, schema: Value, depth: i32
             {
                 return Ok(false);
             }
-            let schema = s.lookup(s.lookup(*member, "payloads")?, v.string(tag)?)?;
-            matches(v, v.lookup(value, "$payload")?, s, schema, depth - 1)?
+            let Record(payloads) = s.lookup(*member, "payloads")? else {
+                return Ok(false);
+            };
+            let (names, schemas) = s.record(payloads)?;
+            let tag = forms.key(v.string(tag)?)?;
+            let mut schema = Null;
+            for (&name, &candidate) in names.iter().zip(schemas) {
+                if forms.key(s.string(name)?)? == tag {
+                    schema = candidate;
+                    break;
+                }
+            }
+            matches(v, v.lookup(value, "$payload")?, s, schema, depth - 1, forms)?
         }
         _ => false,
     })
 }
 
 pub(super) fn call(c: &Constants<'_>, arena: &mut Arena, op: u8, args: &[Value]) -> Result<Value> {
+    let forms = arena.forms.clone();
+    with_forms(
+        c,
+        arena,
+        op,
+        args,
+        forms.as_deref().unwrap_or(&Forms::default()),
+    )
+}
+
+pub(super) fn with_forms(
+    c: &Constants<'_>,
+    arena: &mut Arena,
+    op: u8,
+    args: &[Value],
+    forms: &Forms,
+) -> Result<Value> {
     let Some(String(id)) = args.first() else {
         return Ok(Null);
     };
@@ -261,7 +306,7 @@ pub(super) fn call(c: &Constants<'_>, arena: &mut Arena, op: u8, args: &[Value])
             let mut staging = Arena::default();
             let mut scanner = Scanner::new(source.as_bytes(), true);
             scanner.skip_whitespace();
-            let Some(value) = read(&mut scanner, c, &mut staging, &mut 8192, 24)? else {
+            let Some(value) = read(&mut scanner, c, &mut staging, &mut 8192, 24, forms)? else {
                 return Ok(Null);
             };
             scanner.skip_whitespace();
@@ -272,7 +317,16 @@ pub(super) fn call(c: &Constants<'_>, arena: &mut Arena, op: u8, args: &[Value])
                 constants: c,
                 arena: &staging,
             };
-            if op == 64 && !matches(from, value, v, args.get(1).copied().unwrap_or(Null), 24)? {
+            if op == 64
+                && !matches(
+                    from,
+                    value,
+                    v,
+                    args.get(1).copied().unwrap_or(Null),
+                    24,
+                    forms,
+                )?
+            {
                 return Ok(Null);
             }
             from.transfer(value, arena, 0)

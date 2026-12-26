@@ -111,7 +111,7 @@ pub(super) fn check(
     } else {
         let resolve = |name: &str, from: Option<&str>| {
             let root = files::module_root(file.as_ref().unwrap());
-            let mut module = files::module(root, name, from)?;
+            let mut module = env.resolve(root, name, from)?;
             if let Some((_, open)) = docs
                 .iter()
                 .find(|(u, _)| navigation::file(u).as_deref() == Some(Path::new(&module.id)))

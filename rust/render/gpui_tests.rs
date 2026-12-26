@@ -4,11 +4,17 @@ use loom_render::{TableRange, geometry::Affine};
 use safer_ffi::prelude::char_p;
 use std::{cell::RefCell, path::PathBuf};
 
+#[path = "runtime_tests.rs"]
+mod runtime_tests;
+
+const RUNTIME: &str = include_str!("proof/pixels/runtime.tsv");
+
 #[path = "presenter_tests.rs"]
 mod presenter_tests;
 
 #[derive(Default)]
 struct Fixture {
+    runtime: Option<Display>,
     commands: Vec<Command>,
     paths: Vec<Path>,
     verbs: Vec<u8>,
@@ -89,7 +95,19 @@ impl Fixture {
                 cut: None,
             }];
             let shaped = resources::ShapedText::prepare(&source, base, &spans, &rows)?;
-            line.block = shaped.handle();
+            *line = TextLine::placed(
+                shaped.handle(),
+                resources::PlacedLine {
+                    line: 0,
+                    x: 0.,
+                    baseline: 0.,
+                },
+                [f64::from(line.x), f64::from(line.baseline)],
+            )?;
+            let width = shaped.measured_line(0, false)?.width;
+            if width <= 0. || !width.is_finite() {
+                return Err(Error::Resource);
+            }
             self.text_blocks.push(shaped);
         }
         for (draw, pixels) in self
@@ -202,9 +220,12 @@ impl Fixture {
                         )
                     } else {
                         let d = fixture.dashes.len();
-                        fixture
-                            .dashes
-                            .extend(values[7].split(',').map(|v| v.parse::<f32>().unwrap()));
+                        fixture.dashes.extend(
+                            values[7]
+                                .split(',')
+                                .filter(|v| !v.is_empty())
+                                .map(|v| v.parse::<f32>().unwrap()),
+                        );
                         (
                             PathStyle::Stroke {
                                 width: f(3),
@@ -276,7 +297,7 @@ impl Fixture {
                         time: 0.,
                         shape: shape(),
                         image: frame(),
-                        tint: 0,
+                        tint: (values.len() > 10).then(|| color(10)),
                         opacity: 1.,
                         grows: 1.,
                     });
@@ -299,9 +320,22 @@ impl Fixture {
                             mode: n(1) as u32,
                             linear: n(2) != 0.,
                         },
+                        "mask" => Layer::Mask {
+                            bounds: frame(),
+                            content: n(5) as u32,
+                        },
+                        "cross" => Layer::CrossFade {
+                            before: n(2) as u32,
+                            progress: f(1),
+                        },
                         "clip" => Layer::Clip(frame()),
                         "rounded" => Layer::RoundedClip(shape()),
                         "opacity" => Layer::Opacity(f(1)),
+                        "shade" => Layer::ContentShadow {
+                            offset: [f(1), f(2)],
+                            sigma: f(3),
+                            color: color(4),
+                        },
                         "blur" => Layer::Blur(f(1)),
                         "transform" => Layer::Transform(Affine {
                             a: n(1),
@@ -320,6 +354,9 @@ impl Fixture {
                 }
             };
             fixture.commands.push(cmd);
+        }
+        if source == RUNTIME || source == include_str!("proof/pixels/tiles.tsv") {
+            fixture.runtime = Some(runtime_tests::runtime(&fixture));
         }
         fixture
     }
@@ -342,7 +379,7 @@ extern "C" fn frame(_: f32, _: f32, _: f32, _: f64) {
         let list = fixture.list();
         if let Err(e) = list
             .validate()
-            .and_then(|()| Batch::new(list, false).draw(list.commands, 1.))
+            .and_then(|()| Batch::new(list, false).submit())
         {
             ERROR.replace(Some(e));
         }
@@ -361,9 +398,40 @@ extern "C" fn step(_: u32) -> bool {
 fn swift_canvas_and_rust_batch_have_equal_rgba() {
     let directory =
         PathBuf::from(std::env::var_os("LOOM_SWIFT_RENDER_SHOTS").expect("Swift oracle directory"));
+    let mut failures = Vec::new();
+    captures(|name, scale, file, candidate| {
+        let reference = image::open(directory.join(file)).unwrap().into_rgba8();
+        assert_eq!(reference.dimensions(), candidate.dimensions());
+        let unequal = reference
+            .pixels()
+            .zip(candidate.pixels())
+            .filter(|(a, b)| a != b)
+            .count();
+        if unequal > 0 {
+            failures.push(format!("{name} at {scale}x: {unequal} pixels"));
+        }
+    });
+    assert!(failures.is_empty(), "{}", failures.join(", "));
+}
+
+#[test]
+#[ignore = "requires a writable LOOM_RENDER_OUT directory"]
+fn native_batches_match_retained_window_pixels() {
+    captures(|_, _, _, _| {});
+}
+
+fn captures(mut compare: impl FnMut(&str, f32, &str, &image::RgbaImage)) {
     let out = PathBuf::from(std::env::var_os("LOOM_RENDER_OUT").expect("Rust capture directory"));
     std::fs::create_dir_all(&out).unwrap();
     for (name, source) in [
+        ("runtime", RUNTIME),
+        ("tints", include_str!("proof/pixels/tints.tsv")),
+        ("scaled", include_str!("proof/pixels/scaled.tsv")),
+        ("tiles", include_str!("proof/pixels/tiles.tsv")),
+        ("masks", include_str!("proof/pixels/masks.tsv")),
+        ("rings", include_str!("proof/pixels/rings.tsv")),
+        ("clips", include_str!("proof/pixels/clips.tsv")),
+        ("turns", include_str!("proof/pixels/turns.tsv")),
         ("paths", include_str!("proof/pixels/paths.tsv")),
         ("gradients", include_str!("proof/pixels/gradients.tsv")),
         ("edges", include_str!("proof/pixels/edges.tsv")),
@@ -388,10 +456,39 @@ fn swift_canvas_and_rust_batch_have_equal_rgba() {
                 step
             ));
             assert_eq!(ERROR.take(), None);
-            let reference = image::open(directory.join(file)).unwrap().into_rgba8();
             let candidate = image::open(&path).unwrap().into_rgba8();
-            assert_eq!(reference.dimensions(), candidate.dimensions());
             let presented = presenter_tests::capture(source, scale);
+            {
+                let _guard = media::tests::exclusive();
+                let mut reader = Capture::open(96., 72., scale).unwrap();
+                let mut resources = Fixture::read_at(source, f64::from(scale));
+                resources.prepare_resources().unwrap();
+                let input = || match &resources.runtime {
+                    Some(display) => Input::Runtime(RuntimeFrame {
+                        display,
+                        resources: &resources,
+                    }),
+                    None => Input::Commands(resources.list()),
+                };
+                let revision = Revision {
+                    session: 7,
+                    display: 1,
+                    resources: 2,
+                };
+                let image = reader.render(revision, input()).unwrap().unwrap();
+                assert_eq!(image.dimensions(), candidate.dimensions());
+                assert_eq!(
+                    image
+                        .pixels()
+                        .zip(candidate.pixels())
+                        .filter(|(a, b)| a != b)
+                        .count(),
+                    0,
+                    "{name} at {scale}x readback"
+                );
+                assert!(reader.render(revision, input()).unwrap().is_none());
+                assert!(reader.expose().unwrap() == image);
+            }
             assert_eq!(presented.dimensions(), candidate.dimensions());
             let presentation_errors = presented
                 .pixels()
@@ -420,17 +517,7 @@ fn swift_canvas_and_rust_batch_have_equal_rgba() {
                     assert_eq!(white.last().map(|x| x + 1), Some(bounds.right as u32));
                 }
             }
-            let unequal = reference
-                .pixels()
-                .zip(candidate.pixels())
-                .filter(|(a, b)| a != b)
-                .count();
-            assert_eq!(
-                unequal,
-                0,
-                "{name} at {scale}x, {} pixels",
-                reference.pixels().len()
-            );
+            compare(name, scale, &file, &candidate);
         }
     }
 }
@@ -513,10 +600,19 @@ thread_local! {
 extern "C" fn bench_frame(_: f32, _: f32, _: f32, _: f64) {
     CAPTURE.with_borrow(|fixture| {
         let started = std::time::Instant::now();
-        let list = fixture.list();
-        let result = list
-            .validate()
-            .and_then(|()| Batch::new(list, false).draw(list.commands, 1.));
+        let result = if let Some(display) = &fixture.runtime {
+            let input = RuntimeFrame {
+                display,
+                resources: &(),
+            };
+            Input::Runtime(input)
+                .validated_solid_clip()
+                .and_then(|clip| runtime_batch::submit(input, false, clip))
+        } else {
+            let list = fixture.list();
+            list.validate()
+                .and_then(|()| Batch::new(list, false).submit())
+        };
         TIMES.with_borrow_mut(|times| times.push(started.elapsed().as_nanos()));
         if let Err(e) = result {
             ERROR.replace(Some(e));
@@ -531,6 +627,16 @@ extern "C" fn bench_step(index: u32) -> bool {
 #[test]
 #[ignore = "matched Release measurement with the Swift Canvas benchmark"]
 fn release_quad_submission() {
+    measure_boxes(false)
+}
+
+#[test]
+#[ignore = "matched Release measurement with the runtime Display"]
+fn release_display_submission() {
+    measure_boxes(true)
+}
+
+fn measure_boxes(runtime: bool) {
     let out = PathBuf::from(std::env::var_os("LOOM_RENDER_OUT").expect("Rust capture directory"));
     let mut fixture = Fixture::default();
     for i in 0u32..4096 {
@@ -549,6 +655,13 @@ fn release_quad_submission() {
             ..Default::default()
         });
         fixture.commands.push(Command::Quad(i));
+    }
+    if runtime {
+        let display = runtime_tests::runtime(&fixture);
+        fixture = Fixture {
+            runtime: Some(display),
+            ..Fixture::default()
+        };
     }
     CAPTURE.replace(fixture);
     std::fs::create_dir_all(&out).unwrap();
@@ -641,4 +754,209 @@ fn a_retained_window_repaints_the_same_command_pixels_on_exposure() {
     assert_eq!(image.dimensions(), (96, 72));
     assert_eq!(image.get_pixel(4, 4).0, [34, 85, 136, 255]);
     assert_eq!(image.get_pixel(18, 17).0, [221, 85, 51, 255]);
+}
+
+#[test]
+fn glass_programs_and_software_fallbacks_follow_the_surface() {
+    macro_rules! programs {
+        ($look:literal) => {
+            [
+                include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/src/glass/fixtures/regular-pill-",
+                    $look,
+                    "-0.bin"
+                ))
+                .as_slice(),
+                include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/src/glass/fixtures/regular-pill-",
+                    $look,
+                    "-1.bin"
+                ))
+                .as_slice(),
+                include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/src/glass/fixtures/regular-pill-",
+                    $look,
+                    "-2.bin"
+                ))
+                .as_slice(),
+                include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/src/glass/fixtures/regular-pill-",
+                    $look,
+                    "-3.bin"
+                ))
+                .as_slice(),
+            ]
+        };
+    }
+    let surface = Surface {
+        width: 800.,
+        height: 300.,
+        scale: 1.,
+        effects: true,
+    };
+    let mut presenter = Presenter::default();
+    let mut requested = Revision {
+        session: 1,
+        display: 0,
+        resources: 0,
+    };
+    let mut fixture = Fixture::read("glass 20 20 100 30 15 335577ff 1 88ccddff");
+    for bytes in [programs!("day"), programs!("night"), programs!("tint")]
+        .into_iter()
+        .flatten()
+    {
+        requested.display += 1;
+        fixture.glass[0].program.count = bytes.len() as u32;
+        let list = DisplayList {
+            programs: bytes,
+            ..fixture.list()
+        };
+        assert_eq!(presenter.update(surface, requested, list), Ok(Damage::Full));
+        assert!(matches!(
+            presenter.scene.as_ref().unwrap().items()[0].shape,
+            Shape::Glass(_)
+        ));
+        assert_eq!(
+            presenter.update(
+                Surface {
+                    effects: false,
+                    ..surface
+                },
+                requested,
+                list
+            ),
+            Ok(Damage::Full)
+        );
+        assert!(matches!(
+            presenter.scene.as_ref().unwrap().items()[0].shape,
+            Shape::Quad(..)
+        ));
+        let faded = DisplayList {
+            commands: &[
+                Command::Group {
+                    layer: 0,
+                    children: 1,
+                },
+                Command::Glass(0),
+            ],
+            layers: &[Layer::Opacity(0.5)],
+            ..list
+        };
+        assert_eq!(
+            presenter.update(surface, requested, faded),
+            Err(Error::Effect)
+        );
+        assert!(matches!(
+            presenter.scene.as_ref().unwrap().items()[0].shape,
+            Shape::Quad(..)
+        ));
+    }
+}
+
+#[test]
+fn unchanged_revisions_preserve_the_same_frame_and_buffers() {
+    let mut p = Presenter::default();
+    let fixture = Fixture::read(PAINT);
+    let surface = Surface {
+        width: 96.,
+        height: 72.,
+        scale: 1.,
+        effects: false,
+    };
+    let rev = Revision {
+        session: 1,
+        display: 1,
+        resources: 1,
+    };
+    assert_eq!(p.update(surface, rev, fixture.list()), Ok(Damage::Full));
+    let scene = p.scene.as_ref().unwrap().clone();
+    let retained = scene.frame.as_ref().unwrap();
+    for _ in 0..10_000 {
+        assert_eq!(p.update(surface, rev, fixture.list()), Ok(Damage::None));
+    }
+    assert!(std::rc::Rc::ptr_eq(
+        retained,
+        p.scene.as_ref().unwrap().frame.as_ref().unwrap()
+    ));
+    assert_eq!(
+        p.update(
+            Surface {
+                scale: 1.5,
+                ..surface
+            },
+            rev,
+            fixture.list()
+        ),
+        Ok(Damage::Full)
+    );
+    assert_eq!(p.update(surface, rev, fixture.list()), Ok(Damage::Full));
+    assert_eq!(
+        p.update(
+            surface,
+            Revision {
+                resources: 2,
+                ..rev
+            },
+            fixture.list()
+        ),
+        Ok(Damage::Full)
+    );
+}
+
+#[test]
+fn blocks_wait_for_the_last_retained_window_to_release_them() {
+    text::tests::install_bundled();
+    let mut fixture =
+        Fixture::read_at("text 1 14 12 .SystemUIFont Élan 88bbffff Rose ffffffff", 1.);
+    fixture.prepare_resources().unwrap();
+    let handle = fixture.text[0].block;
+    let surface = Surface {
+        width: 96.,
+        height: 72.,
+        scale: 1.,
+        effects: false,
+    };
+    let revision = Revision {
+        session: 1,
+        display: 1,
+        resources: 1,
+    };
+    let mut first = Presenter::default();
+    let mut second = Presenter::default();
+    for renderer in [&mut first, &mut second] {
+        assert_eq!(
+            renderer.update(surface, revision, fixture.list()),
+            Ok(Damage::Full)
+        );
+    }
+    fixture.text_blocks.clear();
+    assert!(text::batch::has_line(handle, 0));
+    assert_eq!(
+        first.update(
+            surface,
+            Revision {
+                display: 2,
+                ..revision
+            },
+            fixture.list()
+        ),
+        Ok(Damage::None)
+    );
+    drop(second);
+    assert!(text::batch::has_line(handle, 0));
+    first
+        .update(
+            surface,
+            Revision {
+                display: 3,
+                ..revision
+            },
+            DisplayList::default(),
+        )
+        .unwrap();
+    assert!(!text::batch::has_line(handle, 0));
 }

@@ -48,7 +48,11 @@ impl Arena {
         if text_value.len() > STRING_BYTES {
             return Err(Error::Limit("span text"));
         }
-        let units = text_value.encode_utf16().count() as u32;
+        let units = if runs.is_empty() {
+            0
+        } else {
+            crate::builtins::text::utf16_count(text_value) as u32
+        };
         for run in runs {
             if run.location > units || run.length > units - run.location {
                 return Err(Error::InvalidReference);

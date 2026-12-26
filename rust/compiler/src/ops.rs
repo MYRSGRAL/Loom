@@ -33,6 +33,13 @@ macro_rules! builtins {
         }
 
         impl Builtin {
+            fn canonical(name: &str) -> Option<Self> {
+                match name {
+                    $($name => Some(Self::$case),)*
+                    _ => None,
+                }
+            }
+
             pub const ALL: &[Builtin] = &[$(Builtin::$case),*];
 
             pub fn name(self) -> &'static str {
@@ -182,7 +189,7 @@ impl Builtin {
             "colour" => Builtin::Color,
             "hsla" => Builtin::Hsl,
             "substr" => Builtin::Substring,
-            _ => return Builtin::ALL.iter().copied().find(|b| b.name() == name),
+            _ => return Self::canonical(name),
         };
         Some(alias)
     }
@@ -201,9 +208,6 @@ impl Builtin {
                 | Oklch
                 | OklchToRGB
                 | Log
-                | Darker
-                | Lighter
-                | Mix
                 | DateParts
                 | ShortTime
                 | Uses12HourClock
@@ -211,7 +215,6 @@ impl Builtin {
                 | FormatPercent
                 | CurrencyName
                 | FormatUnits
-                | MixColors
                 | BitAnd
                 | BitOr
                 | BitXor

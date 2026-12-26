@@ -3,6 +3,7 @@ use crate::binary::Constants;
 use crate::builtins::{color, locale};
 use crate::model::Value;
 use crate::values::{Arena, Error, Result, STRING_BYTES, Values};
+use std::borrow::Cow;
 
 use crate::span_storage::SpanRun;
 fn string_value(
@@ -34,7 +35,7 @@ fn string_value(
     a.string(s)
 }
 
-fn quote(c: &Constants<'_>, a: &mut Arena, value: Value) -> Result<Value> {
+fn quote(c: &Constants<'_>, a: &mut Arena, value: Value, ends: Option<&[u32]>) -> Result<Value> {
     use Value::*;
     let Record(_) = value else { return Ok(Null) };
     let get = |a: &Arena, k| {
@@ -52,7 +53,7 @@ fn quote(c: &Constants<'_>, a: &mut Arena, value: Value) -> Result<Value> {
     };
     let color = color::canonical(c, a, get(a, "color")?, false)?;
     let color = if color == Null {
-        a.string("accent".into())?
+        a.push_text("accent")?
     } else {
         color
     };
@@ -90,7 +91,7 @@ fn quote(c: &Constants<'_>, a: &mut Arena, value: Value) -> Result<Value> {
             }
             "header" if item != Null => {
                 let text = v.text(item)?;
-                if text.encode_utf16().count() <= 256 {
+                if crate::builtins::text::utf16_count(&text) <= 256 {
                     string_value(c, a, item, STRING_BYTES, true)?
                 } else if text.is_ascii() {
                     let end = (0..text.len())
@@ -99,7 +100,26 @@ fn quote(c: &Constants<'_>, a: &mut Arena, value: Value) -> Result<Value> {
                         .unwrap_or(text.len());
                     a.string(text[..end].to_owned())?
                 } else {
-                    return Err(Error::Unsupported("quote header grapheme boundaries"));
+                    let ends =
+                        ends.ok_or(Error::Unsupported("quote header grapheme boundaries"))?;
+                    let mut n = 0;
+                    if ends.len() > 256 {
+                        return Err(Error::InvalidReference);
+                    }
+                    for &end in ends {
+                        let end = end as usize;
+                        if end <= n || !text.is_char_boundary(end) {
+                            return Err(Error::InvalidReference);
+                        }
+                        n = end;
+                    }
+                    if n == text.len() {
+                        string_value(c, a, item, STRING_BYTES, true)?
+                    } else if ends.len() == 256 {
+                        a.string(text[..n].to_owned())?
+                    } else {
+                        return Err(Error::InvalidReference);
+                    }
                 }
             }
             _ => string_value(c, a, item, STRING_BYTES, false)?,
@@ -110,7 +130,7 @@ fn quote(c: &Constants<'_>, a: &mut Arena, value: Value) -> Result<Value> {
     }
     locale::record(c, a, &fields)
 }
-fn style(c: &Constants<'_>, a: &mut Arena, item: Value) -> Result<Value> {
+fn style(c: &Constants<'_>, a: &mut Arena, item: Value, ends: Option<&[u32]>) -> Result<Value> {
     use Value::*;
     let Record(id) = item else { return Ok(Null) };
     let (keys, values) = Values {
@@ -168,7 +188,7 @@ fn style(c: &Constants<'_>, a: &mut Arena, item: Value) -> Result<Value> {
                     .map_or(Null, |n| Double(n.clamp(lower, upper)))
             }
             "color" | "background" => color::canonical(c, a, item, name == "color")?,
-            "quote" => quote(c, a, item)?,
+            "quote" => quote(c, a, item, ends)?,
             _ => Null,
         };
         if made != Null {
@@ -179,10 +199,10 @@ fn style(c: &Constants<'_>, a: &mut Arena, item: Value) -> Result<Value> {
     if keys.is_empty() {
         Ok(Null)
     } else {
-        a.record(c, &keys, &values)
+        a.record_ordered(c, &keys, &values)
     }
 }
-fn attribute_bytes(v: Values<'_>, style: Value) -> Result<u32> {
+pub(crate) fn attribute_bytes(v: Values<'_>, style: Value) -> Result<u32> {
     let mut bytes = 0usize;
     for key in ["link", "emoji", "image", "style", "name", "weight"] {
         if let Value::String(id) = v.lookup(style, key)? {
@@ -238,7 +258,66 @@ pub(crate) fn flags(v: Values<'_>, value: Value) -> Result<[bool; 3]> {
     }
     Ok(flags)
 }
+fn content(v: Values<'_>, item: Value) -> Result<Value> {
+    if matches!(item, Value::Record(_)) {
+        v.lookup(item, "text")
+    } else {
+        Ok(item)
+    }
+}
+
+fn visit_text<'a>(
+    v: Values<'a>,
+    value: Value,
+    mut visit: impl FnMut(Cow<'a, str>) -> Result<()>,
+) -> Result<()> {
+    match value {
+        Value::List(range) => {
+            for &item in v.list(range)?.iter().take(MAX_RUNS) {
+                visit(crate::builtins::text::text(v, content(v, item)?)?)?;
+            }
+        }
+        Value::Spans(id) => visit(Cow::Borrowed(v.string(v.spans(id)?.text)?))?,
+        _ => (),
+    }
+    Ok(())
+}
+
+pub(crate) fn plain_text(v: Values<'_>, value: Value) -> Result<Cow<'_, str>> {
+    let mut output = Cow::Borrowed("");
+    visit_text(v, value, |s| {
+        if output.len() + s.len() > STRING_BYTES {
+            return Err(Error::Limit("combined span text"));
+        }
+        if output.is_empty() {
+            output = s;
+        } else if !s.is_empty() {
+            output.to_mut().push_str(&s);
+        }
+        Ok(())
+    })?;
+    Ok(output)
+}
+
+pub(crate) fn plain_utf16_count(v: Values<'_>, value: Value) -> Result<usize> {
+    let mut count = 0usize;
+    visit_text(v, value, |s| {
+        count += crate::builtins::text::utf16_count(&s);
+        Ok(())
+    })?;
+    Ok(count)
+}
+
 pub(crate) fn parse(c: &Constants<'_>, a: &mut Arena, value: Value) -> Result<Value> {
+    parse_with_headers(c, a, value, &[])
+}
+
+pub(crate) fn parse_with_headers(
+    c: &Constants<'_>,
+    a: &mut Arena,
+    value: Value,
+    headers: &[&[u32]],
+) -> Result<Value> {
     use Value::*;
     if let Spans(id) = value {
         Values {
@@ -273,19 +352,18 @@ pub(crate) fn parse(c: &Constants<'_>, a: &mut Arena, value: Value) -> Result<Va
             return Err(Error::InvalidReference);
         };
         let item = v.list(range)?[i];
-        let content = if matches!(item, Record(_)) {
-            v.lookup(item, "text")?
-        } else {
-            item
-        };
+        let content = content(v, item)?;
         let text = crate::builtins::text::text(v, content)?;
         if text.is_empty() {
             continue;
         }
+        if let Some(previous) = single.take() {
+            combined.push_str(v.string(previous)?);
+        }
         if combined.len() + text.len() > STRING_BYTES {
             return Err(Error::Limit("combined span text"));
         }
-        let units = text.encode_utf16().count() as u32;
+        let units = crate::builtins::text::utf16_count(&text) as u32;
         if runs.is_empty() {
             single = if let String(id) = content {
                 Some(id)
@@ -295,8 +373,10 @@ pub(crate) fn parse(c: &Constants<'_>, a: &mut Arena, value: Value) -> Result<Va
         } else {
             single = None
         }
-        combined.push_str(&text);
-        let style = style(c, a, item)?;
+        if single.is_none() {
+            combined.push_str(&text);
+        }
+        let style = style(c, a, item, headers.get(i).copied())?;
         let v = Values {
             constants: c,
             arena: a,
@@ -344,7 +424,7 @@ pub(crate) fn as_list(c: &Constants<'_>, a: &mut Arena, id: u32) -> Result<Value
     .string(parsed.text)?
     .encode_utf16()
     .collect();
-    let String(text_key) = a.string("text".into())? else {
+    let String(text_key) = a.push_text("text")? else {
         return Err(Error::InvalidReference);
     };
     let mut parts = Vec::with_capacity(runs.len());

@@ -119,16 +119,53 @@ pub(crate) fn parse_double(text: &str) -> Option<f64> {
     Some(f64::from_bits(sign | ((biased << 52) + mantissa)))
 }
 
+fn decimal(negative: bool, mut value: u64, digits: usize) -> std::string::String {
+    let mut bytes = [0u8; 32];
+    let mut start = bytes.len();
+    let point = start - digits;
+    loop {
+        if digits != 0 && start == point {
+            start -= 1;
+            bytes[start] = b'.';
+        }
+        start -= 1;
+        bytes[start] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 && start < point {
+            break;
+        }
+    }
+    if negative {
+        start -= 1;
+        bytes[start] = b'-';
+    }
+    std::str::from_utf8(&bytes[start..]).unwrap().to_owned()
+}
+
 fn fixed(number: f64, digits: usize) -> std::string::String {
     if number.is_nan() {
-        return if number.is_sign_negative() {
+        return if !cfg!(target_vendor = "apple") && number.is_sign_negative() {
             "-nan"
         } else {
             "nan"
         }
         .into();
     }
-    format!("{number:.digits$}")
+    let bits = number.to_bits();
+    let shift = 1075 - ((bits >> 52) & 2047) as i32;
+    if digits <= 3 && shift > 0 {
+        let mut rounded = 0;
+        if shift < 64 {
+            let product = ((bits & ((1 << 52) - 1)) | (1 << 52)) * [1, 10, 100, 1000][digits];
+            let half = 1u64 << (shift - 1);
+            let remainder = product & ((half << 1) - 1);
+            rounded = product >> shift;
+            rounded += u64::from(remainder > half || remainder == half && rounded & 1 != 0);
+        }
+        decimal(number.is_sign_negative(), rounded, digits)
+    } else {
+        format!("{number:.digits$}")
+    }
 }
 
 pub(super) fn call(
@@ -162,27 +199,6 @@ pub(super) fn call(
                 double_text(value)
             };
             arena.string(text)?
-        }
-        49 => {
-            let [value, low, high] = args else {
-                return Ok(Null);
-            };
-            match (
-                v.compare(*value, *low)?,
-                v.compare(*value, *high)?,
-                v.compare(*low, *high)?,
-            ) {
-                (Some(below), Some(above), Some(bounds)) if !bounds.is_gt() => {
-                    if below.is_lt() {
-                        *low
-                    } else if above.is_gt() {
-                        *high
-                    } else {
-                        *value
-                    }
-                }
-                _ => Null,
-            }
         }
         71 | 72 => match a {
             Int(i) if op == 72 => Double(i as f64),

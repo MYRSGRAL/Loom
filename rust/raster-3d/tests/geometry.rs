@@ -1,0 +1,184 @@
+#![forbid(unsafe_code)]
+
+use loom_raster_3d::{AsciiSets, Error, IDENTITY, Instance, MAX_SIDE, Mesh, Renderer, Scene, Surface, Vertex};
+
+fn square(z: f32, color: u32) -> Instance {
+    let vertices = [[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]].map(|[x, y]| Vertex {
+        position: [x, y, z],
+        color: u32::MAX,
+        normal: [0., 0., 1.],
+        uv: [0.; 2],
+    });
+    Instance {
+        mesh: Mesh::new(vertices.into(), vec![0, 1, 2, 0, 2, 3]).expect("square"),
+        transform: IDENTITY,
+        color,
+        surface: Surface::default(),
+    }
+}
+
+#[test]
+fn coverage_and_depth_are_independent_of_lanes() {
+    let mut renderer = Renderer::default();
+    let near = square(0.25, 0xff00_ff00);
+    let far = square(0.75, 0xff00_00ff);
+    let mut scene = Scene { instances: vec![far, near], ..Default::default() };
+    for lanes in [1, 2, 3, 4, 5, 6] {
+        renderer.set_lanes(lanes);
+        let image = renderer.draw(&scene, 71, 119).expect("draw");
+        assert!(image.pixels.as_chunks::<4>().0.iter().all(|p| *p == [0, 255, 0, 255]));
+        scene.instances.reverse();
+    }
+    let bytes = renderer.bytes();
+    renderer.draw(&scene, 71, 119).expect("repeat");
+    assert_eq!(bytes, renderer.bytes());
+    renderer.release();
+    assert_eq!(renderer.bytes(), 0);
+}
+
+#[test]
+fn ascii_metadata_and_clear_follow_the_mode() {
+    let mut renderer = Renderer::default();
+    let mut scene = Scene::default();
+    scene.view.ascii = true;
+    scene.view.eye = [0., 0., 8.25];
+    scene.view.background = 0x8000_00ff;
+    let mut object = square(0.25, 0xff00_ff00);
+    object.surface.ascii_style = 3;
+    object.surface.ascii_set = scene.ascii_sets.index([0.75, 0.25, 1., 1.], [0., 1., 0., 0.5]);
+    scene.instances.push(object);
+    let image = renderer.draw(&scene, 1, 1).expect("ascii");
+    assert_eq!(image.depth, [0.25]);
+    assert_eq!(image.info, [[128, 3, 1, 189]]);
+    assert_eq!(image.sets.len(), 8);
+    assert_eq!(image.tints[1], [0., 1., 0., 0.5]);
+    scene.instances.clear();
+    let image = renderer.draw(&scene, 1, 1).expect("clear");
+    assert_eq!(image.pixels, [128, 0, 0, 255]);
+    assert_eq!(image.info, [[255, 0, 0, 128]]);
+    scene.view.ascii = false;
+    let image = renderer.draw(&scene, 1, 1).expect("normal");
+    assert_eq!(image.pixels, [128, 0, 0, 128]);
+    assert!(image.info.is_empty() && image.depth.is_empty() && image.tints.is_empty() && image.sets.is_empty());
+}
+
+#[test]
+fn set_table_keeps_the_first_seven_overrides() {
+    let mut table = AsciiSets::default();
+    for i in 1..10 {
+        let key = [i as f32, 1., 0., 1.];
+        for _ in 0..2 {
+            assert_eq!(table.index(key, [0.; 4]), if i < 8 { i } else { 0 });
+        }
+    }
+}
+
+#[test]
+fn malformed_meshes_and_limits() {
+    let mut renderer = Renderer::default();
+    let mut scene = Scene::default();
+    assert!(matches!(Mesh::new(Vec::new(), vec![u32::MAX, 0, 1]), Err(Error::InvalidMesh)));
+    assert!(matches!(Mesh::new(Vec::new(), vec![0]), Err(Error::InvalidMesh)));
+    for side in [0, MAX_SIDE + 1, usize::MAX] {
+        assert_eq!(renderer.draw(&scene, side, 1).expect_err("width"), Error::InvalidSize);
+        assert_eq!(renderer.draw(&scene, 1, side).expect_err("height"), Error::InvalidSize);
+    }
+    let mut object = square(0.5, u32::MAX);
+    object.transform[0][1] = f32::NAN;
+    scene.instances.push(object);
+    assert_eq!(renderer.draw(&scene, 1, 1).expect("invalid matrix").pixels, [0; 4]);
+    scene.instances.push(square(0.5, u32::MAX));
+    scene.view.triangles = 1;
+    assert_eq!(renderer.draw(&scene, 1, 1).expect("budget").pixels, [0; 4]);
+}
+
+#[test]
+fn shared_workers_and_cached_geometry_follow_each_edit() {
+    use std::sync::Arc;
+    let mut scene = Arc::new(Scene { instances: vec![square(0.25, 0xff00_ff00)], ..Scene::default() });
+    let mut renderer = Renderer::default();
+    renderer.set_lanes(6);
+    for i in 0..20 {
+        let s = Arc::make_mut(&mut scene);
+        match i {
+            1 => s.view.background = 0xff00_00ff,
+            2 => s.view.light.fog = Some([0., 1.]),
+            3 => s.view.light.fog_color = [0., 0., 1.],
+            4 => s.view.light.fog = None,
+            5 => s.instances[0].surface = Surface::new(1, 90, 0),
+            6 => s.view.light.ambient = [0.; 3],
+            7 => s.instances[0].surface = Surface::default(),
+            8 => s.instances[0].transform[3][0] = 0.3,
+            9 => s.instances[0].color = 0xff00_00ff,
+            10 => s.view.view_proj[0][0] = 0.75,
+            11 => {
+                s.instances[0].surface.texture =
+                    Some(loom_raster_3d::Texture::new(1, 1, vec![123, 144, 17, 255]).expect("map"))
+            }
+            12 => s.view.ascii = true,
+            13 => s.instances[0].surface.ascii_style = 5,
+            14 => s.view.triangles = 0,
+            15 => s.view.triangles = 10,
+            16 => s.view.ascii = false,
+            17 => s.instances[0] = square(0.7, 0xffff_0000),
+            18 => s.instances.clear(),
+            _ => {}
+        }
+        let mut fresh = Renderer::default();
+        fresh.set_lanes(1);
+        let expected = fresh.draw(&scene, 137, 125).expect("single lane");
+        let actual = renderer.draw_shared(&scene, 137, 125).expect("workers");
+        assert!(
+            actual.pixels == expected.pixels && actual.depth == expected.depth && actual.info == expected.info,
+            "change {i}"
+        );
+        assert_eq!(Arc::strong_count(&scene), 1);
+    }
+    renderer.release();
+    assert_eq!(renderer.bytes(), 0);
+}
+
+#[test]
+fn pose_and_billboard_apply_after_mesh_upload() {
+    use loom_raster_3d::Binding;
+    let mut object = square(0.5, 0xff00_00ff);
+    let v = object.mesh.vertices().to_vec();
+    let indices = object.mesh.indices().to_vec();
+    assert!(Mesh::model(v.clone(), indices.clone(), vec![]).is_err());
+    let binding = Binding { weights: [0.5, 0.5, 0., 0.], joints: [0, 400, 0, 0], card: [512, 0] };
+    let mesh = Mesh::model(v, indices, vec![binding; 4]).expect("model");
+    let mut right = IDENTITY;
+    right[3][0] = 1.;
+    object.mesh = mesh.posed(vec![IDENTITY, right].into()).expect("bones");
+    assert!(mesh.posed(vec![IDENTITY; 257].into()).is_err());
+    let mut scene = Scene { instances: vec![object], ..Scene::default() };
+    let mut renderer = Renderer::default();
+    assert_eq!(renderer.draw(&scene, 2, 1).expect("posed").pixels, [0, 0, 0, 0, 255, 0, 0, 255]);
+    scene.view.right = [-1., 0., 0.];
+    assert_eq!(renderer.draw(&scene, 2, 1).expect("turned").pixels, [255, 0, 0, 255, 255, 0, 0, 255]);
+}
+
+#[test]
+fn clouds_animate_only_when_the_sun_reaches_a_lit_surface() {
+    let mut scene = Scene { instances: vec![square(0.25, u32::MAX)], ..Scene::default() };
+    scene.view.clouds_moving = true;
+    scene.view.light.clouds = Some(loom_raster_3d::Clouds::new([0.5; 4], [0.; 2]));
+    let mut renderer = Renderer::default();
+    renderer.draw(&scene, 2, 2).expect("unlit");
+    assert!(!renderer.animates_clouds());
+    scene.instances[0].surface.kind = 1;
+    renderer.draw(&scene, 2, 2).expect("lit");
+    assert!(renderer.animates_clouds());
+    scene.view.light.sun = [0.; 3];
+    renderer.draw(&scene, 2, 2).expect("night");
+    assert!(!renderer.animates_clouds());
+}
+
+#[test]
+fn ascii_node_defaults_and_packed_indices_use_the_swift_layout() {
+    let mut table = AsciiSets::default();
+    assert_eq!(table.index_node([1., 0., 0., 1.], [1., 1., 1., 0.]), 0);
+    for i in 1..8 {
+        assert_eq!(table.bits([i as f32, 0., 0., 0.], [0.; 4]), ((i & 3) << 26) | ((i >> 2) << 31));
+    }
+}

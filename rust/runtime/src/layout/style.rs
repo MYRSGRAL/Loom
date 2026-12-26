@@ -1,5 +1,6 @@
 use super::box_model::{Insets, Size};
-use std::hash::{BuildHasher, Hasher};
+use crate::hashing::WordHasher;
+use std::hash::Hasher;
 
 pub const NONE: f64 = f64::NAN;
 pub const COORDINATE: f64 = 1e7;
@@ -124,7 +125,7 @@ impl Input<'_> {
         }
     }
 
-    fn text(&self) -> Option<&str> {
+    pub fn text(&self) -> Option<&str> {
         match self {
             Input::Text(t) => Some(t),
             _ => None,
@@ -590,35 +591,6 @@ impl LayoutStyle {
     }
 }
 
-#[derive(Default)]
-struct WordHasher(u64);
-
-impl Hasher for WordHasher {
-    fn finish(&self) -> u64 {
-        self.0 ^ self.0 >> 29
-    }
-    fn write(&mut self, bytes: &[u8]) {
-        for chunk in bytes.chunks(8) {
-            let mut word = [0; 8];
-            word[..chunk.len()].copy_from_slice(chunk);
-            self.write_u64(u64::from_le_bytes(word));
-        }
-    }
-    fn write_u64(&mut self, word: u64) {
-        self.0 = (self.0.rotate_left(23) ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    }
-}
-
-#[derive(Default, Clone)]
-struct Words;
-
-impl BuildHasher for Words {
-    type Hasher = WordHasher;
-    fn build_hasher(&self) -> WordHasher {
-        WordHasher::default()
-    }
-}
-
 const VACANT: u32 = u32::MAX;
 
 #[derive(Default)]
@@ -652,7 +624,7 @@ impl StyleTable {
     pub fn intern(&mut self, style: LayoutStyle) -> u32 {
         let style = style.derived();
         let words = style.words();
-        let mut hasher = Words.build_hasher();
+        let mut hasher = WordHasher::default();
         for word in words {
             hasher.write_u64(word);
         }

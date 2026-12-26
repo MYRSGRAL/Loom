@@ -1,8 +1,13 @@
 #![forbid(unsafe_code)]
 
+#[path = "project.rs"]
+mod project;
+
 use loom_runtime::{
+    environment::Environment,
     binary::DecodeProfile,
     document::{Document, decode},
+    host::Binding,
     model::{SlotId, Trust, Value},
     session::{Event, Input, Session},
     values::Values,
@@ -22,7 +27,7 @@ enum Item<'a> {
     Scalar(Input<'a>),
     List(Vec<usize>),
     Record(Vec<(&'a str, usize)>),
-    Spans(usize),
+    Spans,
 }
 
 struct Node<'a> {
@@ -73,8 +78,11 @@ impl<'a> Reader<'a> {
                 let mut record = Vec::new();
                 for _ in 0..count {
                     let key = if tag == 7 {
-                        let id = self.parse(depth + 1)?;
-                        Some(self.text(id)?)
+                        if self.take(1)? != [5] {
+                            return Err("invalid record key".into());
+                        }
+                        let size = self.count()?;
+                        Some(std::str::from_utf8(self.take(size)?).map_err(|_| "bad record key")?)
                     } else {
                         None
                     };
@@ -92,7 +100,10 @@ impl<'a> Reader<'a> {
                     Item::List(list)
                 }
             }
-            8 => Item::Spans(self.parse(depth + 1)?),
+            8 => {
+                self.parse(depth + 1)?;
+                Item::Spans
+            }
             _ => return Err("unknown value tag".into()),
         };
         self.nodes.push(Node { item, level });
@@ -131,7 +142,7 @@ fn inputs<T>(
                     .map(|(k, i)| (*k, previous[*i]))
                     .collect::<Vec<_>>(),
             ),
-            Item::Spans(_) => return Err("unsupported span input".into()),
+            Item::Spans => return Err("unsupported span input".into()),
             _ => {}
         }
     }
@@ -147,7 +158,7 @@ fn inputs<T>(
             Item::Scalar(value) => value,
             Item::List(_) => Input::List(lists.next().unwrap()),
             Item::Record(_) => Input::Record(records.next().unwrap()),
-            Item::Spans(_) => unreachable!(),
+            Item::Spans => unreachable!(),
         };
     }
     if nodes.iter().any(|n| n.level > level) {
@@ -157,49 +168,65 @@ fn inputs<T>(
     }
 }
 
-fn matches(reader: &Reader<'_>, id: usize, values: Values<'_>, actual: Value) -> Result<bool> {
-    let error = |e| format!("{e:?}");
-    Ok(match (&reader.nodes[id].item, actual) {
-        (Item::Scalar(Input::Null), Value::Null) => true,
-        (Item::Scalar(Input::Bool(a)), Value::Bool(b)) => *a == b,
-        (Item::Scalar(Input::Int(a)), Value::Int(b)) => *a == b,
-        (Item::Scalar(Input::Double(a)), Value::Double(b)) => a.to_bits() == b.to_bits(),
-        (Item::Scalar(Input::Text(a)), Value::String(b)) => {
-            *a == values.string(b).map_err(error)?
+fn compare_value(reader: &Reader<'_>, id: usize, values: Values<'_>, actual: Value) -> Result<()> {
+    let error = |e| format!(" {e:?}");
+    let item = &reader.nodes[id].item;
+    match (item, actual) {
+        (Item::Scalar(Input::Null), Value::Null) => return Ok(()),
+        (Item::Scalar(Input::Bool(a)), Value::Bool(b)) if *a == b => return Ok(()),
+        (Item::Scalar(Input::Int(a)), Value::Int(b)) if *a == b => return Ok(()),
+        (Item::Scalar(Input::Double(a)), Value::Double(b)) if a.to_bits() == b.to_bits() => {
+            return Ok(());
+        }
+        (Item::Scalar(Input::Text(a)), Value::String(b))
+            if *a == values.string(b).map_err(error)? =>
+        {
+            return Ok(());
         }
         (Item::List(ids), Value::List(range)) => {
             let items = values.list(range).map_err(error)?;
-            if ids.len() != items.len() {
-                return Ok(false);
+            if items.len() != ids.len() {
+                return Err(format!(" length {} vs {}", ids.len(), items.len()));
             }
-            for (id, b) in ids.iter().zip(items) {
-                if !matches(reader, *id, values, *b)? {
-                    return Ok(false);
-                }
+            for (at, (id, item)) in ids.iter().zip(items).enumerate() {
+                compare_value(reader, *id, values, *item).map_err(|e| format!("[{at}]{e}"))?;
             }
-            true
+            return Ok(());
         }
         (Item::Record(pairs), Value::Record(id)) => {
             let (keys, items) = values.record(id).map_err(error)?;
-            if keys.len() != pairs.len() {
-                return Ok(false);
+            if pairs.len() != keys.len() {
+                return Err(format!(" field count {} vs {}", pairs.len(), keys.len()));
             }
             for (key, item) in keys.iter().zip(items) {
                 let key = values.string(*key).map_err(error)?;
-                let Ok(i) = pairs.binary_search_by_key(&key, |(name, _)| *name) else {
-                    return Ok(false);
-                };
-                if !matches(reader, pairs[i].1, values, *item)? {
-                    return Ok(false);
-                }
+                let index = pairs
+                    .binary_search_by_key(&key, |(name, _)| *name)
+                    .map_err(|_| format!(".{key} only in Rust"))?;
+                compare_value(reader, pairs[index].1, values, *item)
+                    .map_err(|e| format!(".{key}{e}"))?;
             }
-            true
+            return Ok(());
         }
-        (Item::Spans(id), Value::Spans(_)) => {
-            return Err(format!("unsupported parsed span comparison at value {id}"));
-        }
-        _ => false,
-    })
+        (Item::Spans, Value::Spans(_)) => return Err(" parsed spans unsupported".into()),
+        _ => {}
+    }
+    let describe = |s: &str| format!("Text({:?})", s.chars().take(70).collect::<String>());
+    let want = match item {
+        Item::Scalar(Input::Text(t)) => describe(t),
+        Item::Scalar(v) => format!("{v:?}"),
+        Item::List(_) => "List".into(),
+        Item::Record(_) => "Record".into(),
+        Item::Spans => "Spans".into(),
+    };
+    let got = match actual {
+        Value::String(id) => describe(values.string(id).map_err(error)?),
+        Value::List(_) => "List".into(),
+        Value::Record(_) => "Record".into(),
+        Value::Spans(_) => "Spans".into(),
+        other => format!("{other:?}"),
+    };
+    Err(format!(" {want} vs {got}"))
 }
 
 fn slots<'a>(
@@ -221,6 +248,104 @@ fn slots<'a>(
 }
 
 fn step<'a>(session: &mut Option<Session<'a>>, bytes: &'a [u8], frame: &[u8]) -> Result<bool> {
+    step_with(session, bytes, frame, &[], false, |_| Ok(()))
+}
+
+pub type Strings<'a> = &'a [(&'a str, &'a str)];
+
+fn open<'a>(
+    doc: Document<'a>,
+    initial: &[(SlotId, Input<'_>)],
+    strings: Strings<'a>,
+) -> loom_runtime::values::Result<Session<'a>> {
+    let mut session = Session::open_with_state(doc, Trust::App, initial)?;
+    if !strings.is_empty() {
+        session.refresh_environment(Environment::new(strings, &[])?)?;
+    }
+    Ok(session)
+}
+
+pub fn give<'a>(
+    session: &mut Option<Session<'a>>,
+    bytes: &'a [u8],
+    frame: &[u8],
+    strings: Strings<'a>,
+) -> Result<()> {
+    let mut r = Reader {
+        bytes: frame,
+        nodes: Vec::new(),
+    };
+    let op = r.parse(0)?;
+    let opens = r.text(op)? == "open";
+    r.parse(0)?;
+    let state = r.parse(0)?;
+    let blank = vec![Input::Null; r.nodes.len()];
+    let err = |e| format!("{e:?}");
+    inputs(&r.nodes, 0, &blank, &mut |items| {
+        let fields = r.record(state)?;
+        if opens || session.is_none() {
+            let doc = decode(bytes, DecodeProfile::Bundled).map_err(|e| e.to_string())?;
+            let all = slots(&doc, fields, items)?;
+            *session = Some(open(doc, &all, strings).map_err(err)?);
+            return Ok(());
+        }
+        let s = session.as_mut().ok_or("missing session")?;
+        let mut events = Vec::new();
+        for (at, (slot, actual)) in s.document().slots.iter().zip(s.state()).enumerate() {
+            let name = s.values().string(slot.name).map_err(err)?;
+            let i = fields
+                .binary_search_by_key(&name, |(key, _)| *key)
+                .map_err(|_| format!("missing state.{name}"))?;
+            if compare_value(&r, fields[i].1, s.values(), *actual).is_err() {
+                events.push(Event::Set(SlotId(at as u32), items[fields[i].1]));
+            }
+        }
+        s.step(&events).map_err(err)
+    })
+}
+
+pub fn with_state(
+    bytes: &[u8],
+    frame: &[u8],
+    run: &mut dyn FnMut(&[(SlotId, Input<'_>)]) -> Result<()>,
+) -> Result<()> {
+    let mut r = Reader {
+        bytes: frame,
+        nodes: Vec::new(),
+    };
+    r.parse(0)?;
+    let arg = r.parse(0)?;
+    let count = r.nodes.len();
+    let doc = decode(bytes, DecodeProfile::Bundled).map_err(|e| e.to_string())?;
+    inputs(
+        &r.nodes[..count],
+        0,
+        &vec![Input::Null; count],
+        &mut |items| run(&slots(&doc, r.record(arg)?, items)?),
+    )
+}
+
+pub fn step_with<'a>(
+    session: &mut Option<Session<'a>>,
+    bytes: &'a [u8],
+    frame: &[u8],
+    strings: Strings<'a>,
+    scrolls: bool,
+    settle: impl FnOnce(&mut Session<'a>) -> Result<()>,
+) -> Result<bool> {
+    run_step(session, bytes, frame, strings, scrolls, None, settle)
+}
+
+fn run_step<'a>(
+    session: &mut Option<Session<'a>>,
+    bytes: &'a [u8],
+    frame: &[u8],
+    strings: Strings<'a>,
+    scrolls: bool,
+    bindings: Option<(&[Binding<'a>], Environment<'a>)>,
+    settle: impl FnOnce(&mut Session<'a>) -> Result<()>,
+) -> Result<bool> {
+    let mut bindings = bindings;
     let mut r = Reader {
         bytes: frame,
         nodes: Vec::new(),
@@ -245,7 +370,19 @@ fn step<'a>(session: &mut Option<Session<'a>>, bytes: &'a [u8], frame: &[u8]) ->
             if op == "open" {
                 let doc = decode(bytes, DecodeProfile::Bundled).map_err(|e| e.to_string())?;
                 let initial = slots(&doc, r.record(arg)?, items)?;
-                *session = Some(Session::open_with_state(doc, Trust::App, &initial).map_err(err)?);
+                *session = Some(
+                    match bindings.take() {
+                        Some((host, environment)) => Session::open_with_environment(
+                            doc,
+                            Trust::App,
+                            &initial,
+                            host,
+                            environment,
+                        ),
+                        None => open(doc, &initial, strings),
+                    }
+                    .map_err(err)?,
+                );
             } else {
                 let s = session.as_mut().ok_or("missing session")?;
                 match op {
@@ -273,12 +410,17 @@ fn step<'a>(session: &mut Option<Session<'a>>, bytes: &'a [u8], frame: &[u8]) ->
                         s.step(&[Event::Handler(name, args)]).map_err(err)?;
                     }
                     "observe" | "idle" => s.step(&[]).map_err(err)?,
+                    "tap" | "type" | "menu" | "focus" | "select" if bindings.is_some() => {
+                        project::control(s, op, items[arg])?
+                    }
+                    "scroll" | "scrollIfPresent" if scrolls => s.step(&[]).map_err(err)?,
                     other => return Err(format!("unsupported event {other}")),
                 }
             }
             Ok(())
         },
     )?;
+    settle(session.as_mut().ok_or("missing session")?)?;
     let s = session.as_ref().unwrap();
     let fields = r.record(expected)?;
     if fields.len() != s.state().len() {
@@ -289,15 +431,17 @@ fn step<'a>(session: &mut Option<Session<'a>>, bytes: &'a [u8], frame: &[u8]) ->
         let i = fields
             .binary_search_by_key(&name, |(key, _)| *key)
             .map_err(|_| format!("missing state.{name}"))?;
-        if !matches(&r, fields[i].1, s.values(), *actual)? {
-            return Err(format!("state.{name} differs"));
-        }
+        compare_value(&r, fields[i].1, s.values(), *actual)
+            .map_err(|e| format!("state.{name}{e}"))?;
     }
     Ok(true)
 }
 
 fn run() -> Result<bool> {
     let bundle = PathBuf::from(env::args_os().nth(1).ok_or("expected bundle")?);
+    if let Some(mode) = env::args().nth(2) {
+        return project::run(&bundle, &mode);
+    }
     let io = |e: io::Error| e.to_string();
     let mut bytes = Vec::new();
     File::open(bundle.join("page.loomb"))

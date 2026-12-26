@@ -3,7 +3,8 @@ use std::hash::{Hash, Hasher};
 
 use crate::builtins::fill;
 use crate::vm::{COLLECTION_LIMIT, STRING_LIMIT, admitted, compare, equal, int_exactly};
-use crate::{Builtin, Record, Value, date, json, limits, number, regex, text};
+use crate::{Builtin, Record, Value, date, json, limits, number, text};
+use loom_regex as regex;
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
@@ -124,7 +125,7 @@ pub fn call(f: Builtin, args: &[Value]) -> Value {
         RegexExtract => {
             let (Some(text), Some(pattern)) = (first.as_str(), second.as_str()) else { return Value::Null };
             let group = if args.len() > 2 { args[2].as_int().unwrap_or(0) } else { 0 };
-            regex::extract(text, pattern, group).map(|s| Value::string(&s)).unwrap_or_default()
+            regex::extract(text, pattern, group).map(Value::string).unwrap_or_default()
         }
         RegexFindAll => {
             let (Some(text), Some(pattern)) = (first.as_str(), second.as_str()) else { return Value::Null };
@@ -462,7 +463,7 @@ pub fn sha256(input: &[u8]) -> [u8; 32] {
 
 const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-fn base64_encode(bytes: &[u8]) -> String {
+pub(crate) fn base64_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
@@ -478,7 +479,7 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
-fn base64_decode(source: &str) -> Option<Vec<u8>> {
+pub(crate) fn base64_decode(source: &str) -> Option<Vec<u8>> {
     let count = source.len();
     if !count.is_multiple_of(4) {
         return None;
@@ -547,7 +548,9 @@ mod tests {
     #[test]
     fn regular_expressions() {
         assert_eq!(run(Builtin::RegexMatches, &[s("abc123"), s("^[a-z]+\\d+$")]), Value::Bool(true));
-        assert_eq!(run(Builtin::RegexMatches, &[s("abc"), s("a{2}")]), Value::Null);
+        assert_eq!(run(Builtin::RegexMatches, &[s("abc"), s("a{2}")]), Value::Bool(false));
+        assert_eq!(run(Builtin::RegexMatches, &[s("aaa"), s("a{2}")]), Value::Bool(true));
+        assert_eq!(run(Builtin::RegexMatches, &[s("abc"), s("a{2,1}")]), Value::Null);
         assert_eq!(run(Builtin::RegexExtract, &[s("key=value; k2=v2"), s("(\\w+)=(\\w+)"), Value::Int(2)]), s("value"));
         let all = run(Builtin::RegexFindAll, &[s("a1 b22 c333"), s("\\d+")]);
         assert_eq!(all, Value::list(vec![s("1"), s("22"), s("333")]));

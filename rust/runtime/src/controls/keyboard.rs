@@ -148,6 +148,10 @@ pub struct FocusOrder {
 }
 
 impl FocusOrder {
+    pub fn items(&self) -> &[u32] {
+        &self.items
+    }
+
     pub fn rebuild(
         &mut self,
         nodes: &[FocusNode],

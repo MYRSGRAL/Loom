@@ -31,3 +31,9 @@ func coreValue(_ value: Value, into data: inout Data) {
         coreValue(spans.asValueList(), into: &data)
     }
 }
+
+func packet(_ data: Data, to file: FileHandle) {
+    var count = UInt32(data.count).littleEndian
+    withUnsafeBytes(of: &count) { file.write(Data($0)) }
+    file.write(data)
+}

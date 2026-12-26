@@ -533,7 +533,19 @@ impl Codegen<'_> {
             code.push(Instr::Apply(index, arity as u8));
             return Ok(());
         }
-        if name.contains('.') {
+        if let Some((owner, function)) = name.split_once('.') {
+            if !self.imports_library(owner, scope.module())
+                && (scope.lookup_local(owner).is_some()
+                    || scope.lookup_param(owner).is_some()
+                    || (scope.module() == 0 && self.slots.contains_key(owner)))
+            {
+                let suggestion = if self.user_functions.contains_key(&self.symbol(function, scope.module())) {
+                    format!("; write {function}({owner})")
+                } else {
+                    format!(": a value takes only functions of the standard library, as in {owner}.upper()")
+                };
+                return Err(error(format!("unknown function {function} on {owner}{suggestion}"), Some(l)));
+            }
             self.note_call(name, args, FunctionKind::Pure, None, scope, l);
             let index = self.host_function(name, args.len(), FunctionKind::Pure, l, scope.module())?;
             for a in args {
@@ -696,6 +708,12 @@ impl Codegen<'_> {
             )?,
             MoveAt => check(count == 3, "move takes from: and to:")?,
             _ => {}
+        }
+        if self.lints
+            && matches!(f, RegexMatches | RegexExtract | RegexFindAll)
+            && let Some(pattern) = args.get(1)
+        {
+            self.lint_pattern(name, pattern, scope, l);
         }
         for a in args {
             self.emit(a, scope, code)?;
@@ -1169,7 +1187,7 @@ impl Codegen<'_> {
                     return (e.clone(), scope.clone());
                 }
                 match self.inlined_body(&self.symbol(name, scope.module()), args, scope, depth + 1) {
-                    Some((body, s, _)) => self.resolve_members(&body, &s, depth + 1, members),
+                    Some((body, s, _)) => self.resolve_members(&body.body, &s, depth + 1, members),
                     None => (e.clone(), scope.clone()),
                 }
             }
@@ -1249,7 +1267,13 @@ impl Codegen<'_> {
         }
     }
 
-    fn inlined_body(&self, symbol: &str, args: &[Ast], caller: &Scope, depth: usize) -> Option<(Ast, Scope, bool)> {
+    fn inlined_body(
+        &self,
+        symbol: &str,
+        args: &[Ast],
+        caller: &Scope,
+        depth: usize,
+    ) -> Option<(Rc<super::InlineBody>, Scope, bool)> {
         if !self.inline_enabled
             || depth >= 16
             || self.inline_depth >= INLINE_DEPTH_LIMIT
@@ -1302,7 +1326,7 @@ impl Codegen<'_> {
             scope.set_param(p, bound, s);
             folded = true;
         }
-        Some((f.body.clone(), scope, folded))
+        Some((f.clone(), scope, folded))
     }
 
     pub(super) fn list_literal(&self, e: &Ast, scope: &Scope) -> Option<(Vec<Ast>, Scope)> {
@@ -1326,9 +1350,10 @@ impl Codegen<'_> {
     }
 
     fn emit_inlined(&mut self, symbol: &str, args: &[Ast], scope: &Scope, code: &mut Vec<Instr>) -> Result<bool> {
-        let Some((body, s, folded)) = self.inlined_body(symbol, args, scope, 0) else { return Ok(false) };
+        let Some((inline, s, folded)) = self.inlined_body(symbol, args, scope, 0) else { return Ok(false) };
+        let body = &inline.body;
         if !folded {
-            let body_nodes = self.node_count(&body, Some(&s), 0);
+            let body_nodes = self.node_count(body, Some(&s), 0);
             if body_nodes == usize::MAX {
                 return Ok(false);
             }
@@ -1340,7 +1365,7 @@ impl Codegen<'_> {
         }
         self.inlining.insert(symbol.to_owned());
         self.inline_depth += 1;
-        let result = self.emit(&body, &s, code);
+        let result = self.emit(body, &s, code);
         self.inlining.remove(symbol);
         self.inline_depth -= 1;
         result.map(|_| true)

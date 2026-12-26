@@ -1,10 +1,10 @@
 use crate::binary::Constants;
 use crate::model::Value;
 use crate::number::{double_text, parse_double};
-use crate::values::{Arena, Result, Values};
+use crate::values::{Arena, Error, Result, Values};
 
 #[derive(Clone)]
-enum Color<'a> {
+pub(crate) enum Color<'a> {
     Token(&'a str),
     Rgba(u32),
     Pair(Box<(Self, Self)>),
@@ -12,13 +12,13 @@ enum Color<'a> {
     Mix(Box<(Self, Self)>, Blend, f64),
 }
 #[derive(Clone, Copy, PartialEq)]
-enum Adjustment {
+pub(crate) enum Adjustment {
     Shade,
     Opacity,
     Fixed,
 }
 #[derive(Clone, Copy, PartialEq)]
-enum Blend {
+pub(crate) enum Blend {
     Premultiplied,
     Rgb,
     Hsb,
@@ -54,7 +54,7 @@ fn nested_argument(s: &str) -> Option<(&str, &str)> {
 }
 
 impl<'a> Color<'a> {
-    fn parse(s: &'a str) -> Option<Self> {
+    pub(crate) fn parse(s: &'a str) -> Option<Self> {
         if !fits(s) || s.is_empty() {
             return None;
         }
@@ -356,7 +356,7 @@ fn triple(v: Values<'_>, a: Value) -> Result<Option<[f64; 3]>> {
         .map(|((a, b), c)| [a, b, c])
         .filter(|v| v.iter().all(|c| c.is_finite())))
 }
-fn oklch(rgb: [f64; 3]) -> [f64; 3] {
+fn lms(rgb: [f64; 3]) -> [f64; 3] {
     let [r, g, b] = rgb.map(|c| {
         let c = unit(c);
         if c <= 0.04045 {
@@ -365,9 +365,17 @@ fn oklch(rgb: [f64; 3]) -> [f64; 3] {
             ((c + 0.055) / 1.055).powf(2.4)
         }
     });
-    let l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b).cbrt();
-    let m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b).cbrt();
-    let s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b).cbrt();
+    [
+        0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b,
+        0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b,
+        0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b,
+    ]
+}
+
+pub(crate) fn cube_root_inputs(v: Values<'_>, value: Value) -> Result<[f64; 3]> {
+    triple(v, value)?.map(lms).ok_or(Error::InvalidReference)
+}
+pub(super) fn oklch([l, m, s]: [f64; 3]) -> [f64; 3] {
     let a = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s;
     let b = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s;
     [
@@ -435,7 +443,10 @@ pub(super) fn call(
                 return Ok(Null);
             };
             let result = if op == 75 {
-                oklch(rgb)
+                if cfg!(target_os = "linux") {
+                    return Err(Error::Unsupported("system cube roots"));
+                }
+                oklch(lms(rgb).map(f64::cbrt))
             } else {
                 let steps = args
                     .get(1)

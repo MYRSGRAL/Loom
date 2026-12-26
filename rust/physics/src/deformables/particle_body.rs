@@ -1,9 +1,10 @@
-use core::f32::consts::PI;
 use std::collections::{HashMap, HashSet};
 
 use crate::math::{F4, Quat, V3};
 
 use super::soft_step::SoftStep;
+
+const SWIFT_FLOAT_PI: f32 = f32::from_bits(0x4049_0fda);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ParticleKind {
@@ -209,7 +210,7 @@ impl ParticleBody {
             ParticleKind::Soft => {
                 let ring_count = count.max(8);
                 for i in 0..ring_count {
-                    let angle = 2.0 * PI * (i as f32) / (ring_count as f32);
+                    let angle = 2.0 * SWIFT_FLOAT_PI * (i as f32) / (ring_count as f32);
                     vertices.push(V3::new(angle.cos() * half.x, angle.sin() * half.y, 0.0));
                     connect(i, (i + 1) % ring_count);
                 }

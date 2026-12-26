@@ -387,6 +387,10 @@ final class Scenario {
 }
 
 let arguments = CommandLine.arguments
+if arguments.dropFirst().first == "page" {
+    try pageBench(Array(arguments.dropFirst(2)))
+    exit(0)
+}
 let first = UInt64(arguments.count > 1 ? arguments[1] : "1") ?? 1
 let count = UInt64(arguments.count > 2 ? arguments[2] : "100") ?? 100
 let steps = Int(arguments.count > 3 ? arguments[3] : "8") ?? 8

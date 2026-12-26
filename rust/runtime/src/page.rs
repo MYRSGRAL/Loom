@@ -1,0 +1,367 @@
+use crate::{
+    access::{AccessHost, AccessNode},
+    binary::DecodeProfile,
+    controls::{
+        Point,
+        actions::{Actions, Tap},
+        batch::{Change, Controls, TimedInput},
+        page::ControlPage,
+    },
+    display::{Display, Grid, Theme},
+    document::decode,
+    host::Binding,
+    layout::{
+        box_model::Size,
+        page::{PageLayout, TextHost},
+    },
+    model::{SlotId, Trust},
+    session::{Event, Input, OpenError, Session},
+    values::{Error, Result},
+};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Surface {
+    pub viewport: Size,
+    pub grid: Grid,
+    pub dark: bool,
+    pub right_to_left: bool,
+    pub row_keep: Option<f64>,
+    pub resources: u64,
+    pub accessibility: bool,
+}
+
+impl Surface {
+    fn validate(self) -> Result<()> {
+        let density = self.grid.factor * self.grid.backing;
+        if self.row_keep.is_some_and(|n| !n.is_finite() || n < 0.)
+            || ![self.viewport.width, self.viewport.height]
+                .into_iter()
+                .all(|n| (0.0..=1e7).contains(&n))
+            || ![self.grid.factor, self.grid.backing, density]
+                .into_iter()
+                .all(|n| n.is_finite() && n > 0.0 && (n * 1e7).is_finite() && n.recip().is_finite())
+        {
+            return Err(Error::InvalidReference);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Scroll {
+    pub instance: u32,
+    pub distance: f64,
+}
+
+pub struct Snapshot<'s, 'doc> {
+    pub session_id: u64,
+    pub resources: u64,
+    pub revision: u64,
+    pub session: &'s Session<'doc>,
+    pub layout: &'s PageLayout,
+    pub display: &'s Display,
+    pub access: &'s [AccessNode],
+}
+
+#[derive(Default)]
+struct Interaction {
+    controls: Controls,
+    actions: Actions,
+    view: ControlPage,
+    revision: u64,
+}
+
+pub struct Page<'doc> {
+    interaction: Option<Box<Interaction>>,
+    session: Session<'doc>,
+    layout: PageLayout,
+    display: Display,
+    access: Vec<AccessNode>,
+    surface: Surface,
+    session_id: u64,
+    resources: u64,
+    revision: u64,
+    failed: bool,
+}
+
+impl<'doc> Page<'doc> {
+    pub fn open_bytes(
+        bytes: &'doc [u8],
+        trust: Trust,
+        initial: &[(SlotId, Input<'_>)],
+        bindings: &[Binding<'doc>],
+        surface: Surface,
+        host: &mut (impl TextHost + AccessHost),
+    ) -> std::result::Result<Self, OpenError> {
+        catch_unwind(AssertUnwindSafe(|| {
+            let session = if trust == Trust::App {
+                let document = decode(bytes, DecodeProfile::Bundled).map_err(OpenError::Decode)?;
+                Session::open_with_host(document, trust, initial, bindings)
+                    .map_err(OpenError::Runtime)?
+            } else {
+                Session::open_restricted(bytes, trust, initial, bindings)?
+            };
+            Self::open(session, surface, host).map_err(OpenError::Runtime)
+        }))
+        .unwrap_or(Err(OpenError::Runtime(Error::PageFault)))
+    }
+
+    pub fn open(
+        session: Session<'doc>,
+        surface: Surface,
+        host: &mut (impl TextHost + AccessHost),
+    ) -> Result<Self> {
+        surface.validate()?;
+        let mut page = Self {
+            interaction: None,
+            session,
+            layout: PageLayout::default(),
+            display: Display::default(),
+            access: Vec::new(),
+            surface,
+            session_id: NEXT_ID
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                .map_err(|_| Error::Limit("session id"))?,
+            resources: 0,
+            revision: 0,
+            failed: false,
+        };
+        catch_unwind(AssertUnwindSafe(|| page.present(surface, host, false)))
+            .unwrap_or(Err(Error::PageFault))?;
+        Ok(page)
+    }
+
+    pub fn snapshot(&self) -> Result<Snapshot<'_, 'doc>> {
+        if self.failed {
+            return Err(Error::PageFault);
+        }
+        Ok(Snapshot {
+            session_id: self.session_id,
+            resources: self.resources,
+            revision: self.revision,
+            session: &self.session,
+            layout: &self.layout,
+            display: &self.display,
+            access: &self.access,
+        })
+    }
+
+    pub fn step(
+        &mut self,
+        events: &[Event<'_>],
+        scrolls: &[Scroll],
+        surface: Surface,
+        host: &mut (impl TextHost + AccessHost),
+    ) -> Result<Snapshot<'_, 'doc>> {
+        if self.failed {
+            return Err(Error::PageFault);
+        }
+        match catch_unwind(AssertUnwindSafe(|| {
+            self.advance(events, scrolls, surface, host)
+        })) {
+            Ok(result) => result?,
+            Err(_) => {
+                self.failed = true;
+                return Err(Error::PageFault);
+            }
+        }
+        self.snapshot()
+    }
+
+    pub fn refresh_environment(
+        &mut self,
+        environment: crate::environment::Environment<'doc>,
+        surface: Surface,
+        host: &mut (impl TextHost + AccessHost),
+    ) -> Result<Snapshot<'_, 'doc>> {
+        if self.failed {
+            return Err(Error::PageFault);
+        }
+        surface.validate()?;
+        match catch_unwind(AssertUnwindSafe(|| -> Result<()> {
+            let captured = self
+                .interaction
+                .as_ref()
+                .map(|state| state.controls.capture_instances(self.session.instances()));
+            self.session.refresh_environment(environment)?;
+            self.present(surface, host, true)?;
+            if let (Some(state), Some(captured)) = (&mut self.interaction, captured) {
+                state
+                    .controls
+                    .rebind_instances(captured, self.session.instances());
+            }
+            Ok(())
+        })) {
+            Ok(result) => result?,
+            Err(_) => {
+                self.failed = true;
+                return Err(Error::PageFault);
+            }
+        }
+        self.snapshot()
+    }
+
+    pub fn step_inputs(
+        &mut self,
+        events: &[Event<'_>],
+        inputs: &[TimedInput<'_>],
+        surface: Surface,
+        host: &mut (impl TextHost + AccessHost),
+        tap: impl FnMut(u32, Option<Point>, bool) -> Tap,
+    ) -> Result<(Snapshot<'_, 'doc>, &[Change])> {
+        if inputs.is_empty() {
+            return self
+                .step(events, &[], surface, host)
+                .map(|snapshot| (snapshot, &[][..]));
+        }
+        if inputs.iter().any(|input| !input.time.is_finite())
+            || inputs.windows(2).any(|pair| pair[0].time > pair[1].time)
+        {
+            return Err(Error::InvalidReference);
+        }
+        self.step(events, &[], surface, host)?;
+        self.failed = true;
+        let result = catch_unwind(AssertUnwindSafe(|| -> Result<()> {
+            let interaction = self.interaction.get_or_insert_with(Box::default);
+            if interaction.revision != self.revision {
+                interaction.view.sync(&self.session, &mut self.layout)?;
+                interaction.revision = self.revision;
+            }
+            let before = self.session.revision();
+            let changed = self.session.project(|session| {
+                let changes = interaction.view.step(
+                    &mut interaction.controls,
+                    &mut interaction.actions,
+                    session,
+                    &mut self.layout,
+                    inputs,
+                    tap,
+                )?;
+                Ok(changes.iter().any(|c| matches!(c, Change::Scroll { .. }))
+                    || before != session.revision())
+            })?;
+            if changed {
+                let captured = interaction
+                    .controls
+                    .capture_instances(self.session.instances());
+                self.present(surface, host, false)?;
+                if let Some(state) = self.interaction.as_mut() {
+                    state
+                        .controls
+                        .rebind_instances(captured, self.session.instances());
+                }
+            }
+            Ok(())
+        }))
+        .unwrap_or(Err(Error::PageFault));
+        self.failed = result.is_err();
+        result?;
+        let changes = self
+            .interaction
+            .as_ref()
+            .ok_or(Error::PageFault)?
+            .controls
+            .changes();
+        Ok((self.snapshot()?, changes))
+    }
+
+    fn advance(
+        &mut self,
+        events: &[Event<'_>],
+        scrolls: &[Scroll],
+        surface: Surface,
+        host: &mut (impl TextHost + AccessHost),
+    ) -> Result<()> {
+        surface.validate()?;
+        for scroll in scrolls {
+            if !scroll.distance.is_finite()
+                || self.layout.element(scroll.instance as usize).is_none()
+            {
+                return Err(Error::InvalidReference);
+            }
+        }
+        let captured = self
+            .interaction
+            .as_ref()
+            .map(|state| state.controls.capture_instances(self.session.instances()));
+        let prior = self.session.revision();
+        self.session.step(events)?;
+        let mut changed = prior != self.session.revision() || self.surface != surface;
+        for scroll in scrolls {
+            let e = self
+                .layout
+                .element(scroll.instance as usize)
+                .ok_or(Error::InvalidReference)?;
+            changed |= self.layout.scroll_by(e, scroll.distance);
+        }
+        if changed {
+            self.present(surface, host, false)?;
+            if let (Some(state), Some(captured)) = (&mut self.interaction, captured) {
+                state
+                    .controls
+                    .rebind_instances(captured, self.session.instances());
+            }
+        }
+        Ok(())
+    }
+
+    fn present(
+        &mut self,
+        surface: Surface,
+        host: &mut (impl TextHost + AccessHost),
+        environment_changed: bool,
+    ) -> Result<()> {
+        self.failed = true;
+        self.layout.layout.scale = surface.grid.factor * surface.grid.backing;
+        self.layout.layout.right_to_left = surface.right_to_left;
+        self.layout.row_keep = surface.row_keep;
+        let theme_changed = surface.dark != self.surface.dark;
+        if self.revision == 0 {
+            self.layout.theme = Theme::standard(surface.dark);
+        } else if theme_changed {
+            self.layout.sync(&self.session)?;
+            self.layout
+                .wear(Theme::standard(surface.dark), &self.session)?;
+        }
+        if self.revision == 0
+            || environment_changed
+            || theme_changed
+            || surface.right_to_left != self.surface.right_to_left
+            || surface.resources != self.surface.resources
+            || surface.grid != self.surface.grid
+        {
+            self.resources = self
+                .resources
+                .checked_add(1)
+                .ok_or(Error::Limit("resources"))?;
+            if self.revision != 0 {
+                let root = self.layout.root();
+                self.layout.layout.tree.invalidate_subtree(root);
+            }
+        }
+        self.session
+            .show(&mut self.layout, host, surface.viewport)?;
+        self.layout
+            .display(surface.viewport, surface.grid, &mut self.display);
+        if !self.display.is_complete() {
+            return Err(Error::Limit("display layers"));
+        }
+        if surface.accessibility {
+            self.access = self.layout.access(&self.session, host)?;
+        } else {
+            self.access.clear();
+        }
+        self.surface = surface;
+        self.revision = self
+            .revision
+            .checked_add(1)
+            .ok_or(Error::Limit("revision"))?;
+        self.failed = false;
+        Ok(())
+    }
+}

@@ -24,7 +24,7 @@ stateType "caf\u{e9}" "[string: [int]]"
 stateType "items" "[Point]"
 functionTypes "add" [("a" "int")] "int" []
 functionTypes "pick" [("xs" "[T]")] "T?" ["T"]
-binding "pick" "first" - (call "first" 33:5@1120 [(id "xs" 32:17@1105)]) 32:9@1097
+binding "pick" "first" - (call "first" 32:20@1108 [(id "xs" 32:17@1105)]) 32:9@1097
 on "refresh" ["a" "b"] true [(await "load" 62:30@1872 - [])] 62:14@1856
 on "appear" [] false [(assign "count" (lit int 0) 63:13@1899)] 63:4@1890
 meta "version" (lit int 3) 4:6@72
@@ -43,14 +43,14 @@ state "combined" (add (add (add (add (lit str "\u{e9}") (interp [(add (id "gr\u{
 state "raw" (lit str "  raw \u{5c}(not) text\u{a}  \u{22}quoted\u{22} \u{22}\u{22}\u{a}  ") 17:5@540
 state "ternary" (? (id "flag" 21:15@602) (lit int 1) (coalesce (lit int 2) (or (lit int 3) (and (lit int 4) (ne (eq (lit int 5) (lit int 6)) (ge (gt (le (lt (lit int 7) (lit int 8)) (lit int 9)) (lit int 1)) (sub (add (lit int 2) (lit int 3)) (mod (div (mul (lit int 4) (lit int 5)) (lit int 6)) (lit int 7))))))))) 21:5@592
 state "opt" (coalesce (field (field (id "items" 22:11@688) "first" 22:18@695) "x" 22:24@701) (index (index (id "items" 22:29@706) (lit int 0)) (lit str "y"))) 22:5@682
-state "lambda" (call "count" 24:1@801 [(call "sortBy" 23:73@792 [(call "filter" 23:57@776 [(call "map" 23:33@752 [(id "items" 23:14@733) (lambda ["p"] (field (id "p" 23:29@748) "x" 23:31@750) 23:24@743)]) (lambda ["a" "b"] (gt (id "a" 23:51@770) (id "b" 23:55@774)) 23:41@760)]) (lambda ["x"] (neg (id "x" 23:71@790)) 23:65@784)])]) 23:5@724
+state "lambda" (call "count" 23:74@793 [(call "sortBy" 23:58@777 [(call "filter" 23:34@753 [(call "map" 23:20@739 [(id "items" 23:14@733) (lambda ["p"] (field (id "p" 23:29@748) "x" 23:31@750) 23:24@743)]) (lambda ["a" "b"] (gt (id "a" 23:51@770) (id "b" 23:55@774)) 23:41@760)]) (lambda ["x"] (neg (id "x" 23:71@790)) 23:65@784)])]) 23:5@724
 state "spread" (call "mergeRecord" 24:14@814 [(index (id "items" 24:18@818) (lit int 0)) (rec [("z" (lit int 3))])]) 24:5@805
 state "spread2" (call "mergeRecord" 25:15@848 [(index (id "items" 25:19@852) (lit int 0)) (rec [("w" (lit int 4))]) (rec [("q" (lit int 1))])]) 25:5@838
 state "shape" (rec [("case" (lit str "label")) ("_0" (lit str "hi"))]) 26:5@885
 state "shape2" (rec [("case" (lit str "circle")) ("radius" (lit int 2)) ("_0" (lit int 3))]) 27:5@910
 state "tint" (call "color" 28:12@952 [(lit str "#fff") (lit str "#000") (lit double 3fe0000000000000)]) 28:5@945
 state "mid" (call "geo.lerp" 29:11@1009 [(lit int 1) (lit int 2)]) 29:5@1003
-component "Card" "Card" [("title" -) ("subtitle" (lit str "")) ("items" -)] [(view "VStack" 70:5@2073 [(arg "spacing" (lit int 4))] [(view "Text" 71:9@2102 [(arg - (id "title" 71:14@2107))] - - [(mod "font" 71:21@2114 [(arg - (case "headline"))] -)]) (slot "header" [(id "title" 72:21@2150)] [(view "Text" 72:30@2159 [(arg - (lit str "default"))] - - [])] 72:9@2138) (slot "footer" [] - 73:9@2185) (content) (let "n" (call "count" 76:9@2251 [(id "items" 75:17@2229)]) 75:13@2225 -) (let "m" (lit int 2) 76:13@2255 "int") (for "p" "i" (id "items" 77:21@2286) (field (id "p" 77:31@2296) "x" 77:33@2298) [(view "Text" 77:37@2302 [(arg - (interp [(id "i" 77:45@2310) (lit str ": ") (field (id "p" 77:51@2316) "x" 77:53@2318)]))] - - [])] [(mod "padding" 77:60@2325 [(arg - (lit int 2))] -)] 77:9@2274) (for "item" - (id "items" 78:25@2360) (field (id "item" 78:34@2369) "y" 78:39@2374) [(view "Spacer" 78:43@2378 [] - - [])] [] 78:9@2344) (if (gt (id "n" 79:12@2400) (lit int 0)) [(view "Divider" 79:20@2408 [] - - [])] [(if (lt (id "n" 79:40@2428) (lit int 0)) [(view "Spacer" 79:48@2436 [] - - [])] [(view "EmptyView" 79:66@2454 [] - - [])])])] - [(mod "mask" 80:7@2474 [] [(view "Circle" 80:14@2481 [] - - [])]) (mod "onTap" 80:25@2492 [(arg - (action [(callAction "act" 80:33@2500 [(lit int 1)])]))] -)])] [("items" "[Point]") ("title" "string")]
+component "Card" "Card" [("title" -) ("subtitle" (lit str "")) ("items" -)] [(view "VStack" 70:5@2073 [(arg "spacing" (lit int 4))] [(view "Text" 71:9@2102 [(arg - (id "title" 71:14@2107))] - - [(mod "font" 71:21@2114 [(arg - (case "headline"))] -)]) (slot "header" [(id "title" 72:21@2150)] [(view "Text" 72:30@2159 [(arg - (lit str "default"))] - - [])] 72:9@2138) (slot "footer" [] - 73:9@2185) (content) (let "n" (call "count" 75:23@2235 [(id "items" 75:17@2229)]) 75:13@2225 -) (let "m" (lit int 2) 76:13@2255 "int") (for "p" "i" (id "items" 77:21@2286) (field (id "p" 77:31@2296) "x" 77:33@2298) [(view "Text" 77:37@2302 [(arg - (interp [(id "i" 77:45@2310) (lit str ": ") (field (id "p" 77:51@2316) "x" 77:53@2318)]))] - - [])] [(mod "padding" 77:60@2325 [(arg - (lit int 2))] -)] 77:9@2274) (for "item" - (id "items" 78:25@2360) (field (id "item" 78:34@2369) "y" 78:39@2374) [(view "Spacer" 78:43@2378 [] - - [])] [] 78:9@2344) (if (gt (id "n" 79:12@2400) (lit int 0)) [(view "Divider" 79:20@2408 [] - - [])] [(if (lt (id "n" 79:40@2428) (lit int 0)) [(view "Spacer" 79:48@2436 [] - - [])] [(view "EmptyView" 79:66@2454 [] - - [])])])] - [(mod "mask" 80:7@2474 [] [(view "Circle" 80:14@2481 [] - - [])]) (mod "onTap" 80:25@2492 [(arg - (action [(callAction "act" 80:33@2500 [(lit int 1)])]))] -)])] [("items" "[Point]") ("title" "string")]
 func "add" ["a" "b"] (add (id "a" 30:30@1053) (id "b" 30:34@1057)) 30:6@1029
 func "pick" ["xs"] (id "first" 33:12@1127) 31:6@1064
 func "twice" ["x"] (mul (id "x" 35:17@1151) (lit int 2)) 35:6@1140
@@ -64,178 +64,178 @@ root (view "VStack" 82:1@2511 [] [(view "Card" 83:5@2524 [(arg "title" (lit str 
 half 0: 1:8 expected library name or relative module path
 drop 0: 53:16 unknown mutation .tap(): haptics takes = value, += value, -= value, *= value, .toggle(), .append(value) or .remove(at: index)
 half 1: 2:16 expected library name or relative module path
-drop 1: ok de214a14694af12a
+drop 1: ok 84ce18400981b295
 half 2: 3:7 unterminated string
-drop 2: ok 1cccb84bd0e1e346
+drop 2: ok c0fbe7aa98bf732b
 half 3: ok f2a73ae2a472f31a
-drop 3: ok fc92d4437db38134
+drop 3: ok 3224fb910599ab56
 half 4: 5:19 expected ',' or '}'
-drop 4: ok 61f3ec913aceda9c
+drop 4: ok df9cf417b2bd4726
 half 5: 6:27 expected ')'
-drop 5: ok 97425d5297bca5dd
+drop 5: ok bda449509be65e3a
 half 6: 7:13 expected '='
-drop 6: ok 722486467345c6a1
+drop 6: ok 4b8cb07df706d7b0
 half 7: 8:9 expected '='
-drop 7: ok 122e2c8139ebf5be
+drop 7: ok 46ee6ec850e937be
 half 8: 9:17 expected ']'
-drop 8: ok 9f20d294f89bc9a6
+drop 8: ok 9656b284369afbcb
 half 9: 10:30 expected an expression
-drop 9: ok daf8a8aaa46e5aab
+drop 9: ok adea9e2a917169ef
 half 10: 11:7 expected '='
-drop 10: ok 5dc3642824226059
+drop 10: ok 42f864e10c0356cb
 half 11: 12:15 expected '='
-drop 11: ok bcd7610b731f3d63
+drop 11: ok 9b8d4b96dac1732d
 half 12: ok d8863dffb557672
-drop 12: ok e4f0d44ec357d604
+drop 12: ok fef7f660e85eba8d
 half 13: 14:8 expected '='
-drop 13: ok 4521422e9f00e468
+drop 13: ok c3880ea80386f0af
 half 14: 15:12 unterminated string
-drop 14: ok fce0ff10bd5c4b65
+drop 14: ok f93b2143c7264ee8
 half 15: 16:40 unterminated string
-drop 15: ok 828fa2629b4aa6d1
+drop 15: ok a27c4092e6a86ea8
 half 16: 17:7 expected '='
 drop 16: 17:7 unexpected character '\'
 half 17: 17:11 unterminated """ string
-drop 17: ok feca0a4739010c5c
+drop 17: ok e0a502d6310a0f03
 half 18: 17:11 unterminated """ string
-drop 18: ok 3585999421449032
+drop 18: ok 80dbbed1d9f30700
 half 19: 17:11 unterminated """ string
 drop 19: 67:3 unterminated """ string
 half 20: 21:45 expected an expression
-drop 20: ok bc37101635a270d2
+drop 20: ok 26faee25ca9eee3f
 half 21: ok ff791342efe8f000
-drop 21: ok e551fe9d6e7df8ad
+drop 21: ok 3cf1e0a62fcec754
 half 22: 23:41 expected an expression
-drop 22: ok 55e0bf5fdaaa84f3
+drop 22: ok 69dd8ed52cb8a75
 half 23: 24:14 expected an expression
-drop 23: ok 9cd8e56f0cc73854
+drop 23: ok 4cee3757ce3bf19d
 half 24: 25:24 expected ',' or ']'
-drop 24: ok 7852a348fd5d9917
+drop 24: ok aca7589192207c24
 half 25: 26:13 expected an expression
-drop 25: ok a85d39274f17e39d
-half 26: ok d23dfeec7908b98e
-drop 26: ok 4027fe1adf904117
+drop 25: ok b63322740ec79d30
+half 26: ok a443265d58eee3aa
+drop 26: ok b627e80643f76a06
 half 27: 28:25 unterminated string
-drop 27: ok 2fb36072f8ff96d7
-half 28: ok e15b46098ce4ab6c
-drop 28: ok 7ff52d880912752f
+drop 27: ok 3c73f721116702a1
+half 28: ok b1270da3793f6eea
+drop 28: ok e096c3aecec15cc4
 half 29: 30:18 expected identifier
-drop 29: ok 15fa99c7bbc87342
+drop 29: ok 8c7d8ff9bbc900d7
 half 30: 31:15 expected ',' or ')'
-drop 30: 33:1 expected identifier
+drop 30: 33:1 unexpected '}': every { is already closed
 half 31: 32:9 expected an assignment
-drop 31: ok 336fd235ff3b30b3
+drop 31: ok 5e77872aa7326b00
 half 32: 33:9 expected an assignment
 drop 32: 34:1 type parameters need a pure function
-half 33: 34:1 unexpected end of file in action
-drop 33: 34:6 expected an assignment
+half 33: 31:29 expected '}': this { is never closed
+drop 33: 31:29 expected '}': this { is never closed
 half 34: 35:12 expected identifier
-drop 34: ok e77824a14afe79fc
+drop 34: ok 1b65bb64a889493e
 half 35: 36:13 expected ',' or ')'
-drop 35: ok c51a9589a2bc90bc
-half 36: ok 9f7a6751d4c6a009
+drop 35: ok 369f5a3ac6893a71
+half 36: ok 60bd760f140521a5
 drop 36: 37:11 expected identifier
 half 37: 38:8 expected an assignment
-drop 37: ok da3878d99bdc5f21
+drop 37: ok f28663960861b85d
 half 38: 39:10 expected an assignment
-drop 38: ok ea3a37ac5cdd0af2
+drop 38: ok a847c3b79fd23813
 half 39: 40:11 expected an expression
-drop 39: ok 716ed8fce380a459
+drop 39: ok ef8db13897f4aa4f
 half 40: 41:9 expected an assignment
-drop 40: ok 8c593ced8562224c
+drop 40: ok 265bc925de1cd83b
 half 41: 42:9 list cannot be extended here: an assignment target is name, name.field, name[i] or name[i].field; to change something deeper, assign the whole item (name[i] = [...name[i], "field": value])
-drop 41: ok 2a5bc756585e3b05
+drop 41: ok bf65154f98b641b6
 half 42: 43:12 expected =, +=, -=, *=, .toggle(), .append(value) or .remove(at: index) after list.re
-drop 42: ok 66136f906d398587
+drop 42: ok 44267fcce995f633
 half 43: 44:10 panel cannot be extended here: an assignment target is name, name.field, name[i] or name[i].field; to change something deeper, assign the whole item (name[i] = [...name[i], "field": value])
-drop 43: ok cee0ab1ffa4b1588
+drop 43: ok 54d04effcde45a5b
 half 44: 45:17 expected ',' or ')'
-drop 44: ok acc29d569fc14cb5
-half 45: 46:16 unexpected end of file in action
-drop 45: ok 3e03415a707050c4
+drop 44: ok bc243e484acb4709
+half 45: 37:13 expected '}': this { is never closed
+drop 45: ok 62ea38f7179a1c74
 half 46: 47:8 expected =, +=, -=, *=, .toggle(), .append(value) or .remove(at: index) after t.c
-drop 46: ok 844151fb6ef53143
+drop 46: ok 113671a0506fc90f
 half 47: 48:12 expected ',' or ')'
-drop 47: ok 39766b85ebecdfcd
-half 48: 49:19 unexpected end of file in action
-drop 48: ok 52f6e12e531cf171
+drop 47: ok d162ba792910c923
+half 48: 37:13 expected '}': this { is never closed
+drop 48: ok 16feb27399486d4d
 half 49: 50:30 expected a function call after await
-drop 49: ok 6312b68172d031e
+drop 49: ok aff8f84f6d93e8e8
 half 50: 51:46 expected '{'
-drop 50: ok 768fd2d48dfdb1e
+drop 50: ok 9a14e35ac2e9c98f
 half 51: 52:20 expected ')'
-drop 51: ok 88d4486fd60d1bae
-half 52: 53:15 unexpected end of file in action
-drop 52: ok e5d99e528f57c580
+drop 51: ok 7719b8e21d4da9da
+half 52: 53:13 expected '}': this { is never closed
+drop 52: ok b07df20d67144055
 half 53: 54:9 expected an assignment
-drop 53: ok 92a18c52dd2932a6
+drop 53: ok d51ba5411154dde5
 half 54: 55:10 unterminated string
-drop 54: ok c407a0869451fc19
+drop 54: ok 601a8e9aa13cd2e5
 half 55: 56:7 expected an assignment
-drop 55: ok a450b034d4218c25
-half 56: 57:1 unexpected end of file in action
+drop 55: ok 389cc4abc2718337
+half 56: 37:13 expected '}': this { is never closed
 drop 56: 57:7 expected an assignment
-half 57: ok 5e72e32fffd3706e
+half 57: ok 78b72810d7c88c2a
 drop 57: 59:10 expected identifier
 half 58: 59:20 expected an expression
-drop 58: ok e4943da9927ce024
+drop 58: ok 4a20562ecbc4763e
 half 59: 60:7 expected an assignment
-drop 59: ok 2193987355e8b1d4
-half 60: 61:1 unexpected end of file in action
+drop 59: ok ea13100d519d5f36
+half 60: 58:19 expected '}': this { is never closed
 drop 60: 61:11 expected an assignment
 half 61: 62:22 expected identifier
-drop 61: ok 37b04c64e09a8bcc
-half 62: 63:12 unexpected end of file in action
-drop 62: ok 2fdb24576850432e
+drop 61: ok b3dd6d90f1d42143
+half 62: 63:11 expected '}': this { is never closed
+drop 62: ok 4a5032862576294
 half 63: 64:14 expected ',' or ')'
-drop 63: ok 1f021bb9c6870295
-half 64: ok 42eacce7608153ab
-drop 64: ok 9b6580e1292b008d
-half 65: ok b3685d307c549dd3
+drop 63: ok cc3ebb34a1cf03ce
+half 64: ok 9b7022f059e647fd
+drop 64: ok 619b80e904f0e2e2
+half 65: ok 6f2fec8790b901a5
 drop 65: 67:3 unterminated """ string
 half 66: 66:13 unterminated """ string
-drop 66: ok 45921bb0c8af1daa
+drop 66: ok 244c3abf5f08bd27
 half 67: 66:13 unterminated """ string
 drop 67: 66:13 unterminated """ string
 half 68: 69:32 expected ',' or ')'
-drop 68: 80:1 expected identifier
+drop 68: 80:1 unexpected '}': every { is already closed
 half 69: 70:13 expected ',' or ')'
 drop 69: 79:6 expected identifier
 half 70: 71:18 expected ',' or ')'
-drop 70: ok e3dce5d0b3c310b3
+drop 70: ok 5291640c9698e847
 half 71: 72:24 expected ',' or ')'
-drop 71: ok 81299b6a16566a23
-half 72: 73:10 unexpected end of file, expected '}'
-drop 72: ok e61ef693c6ab7bf
-half 73: 74:8 unexpected end of file, expected '}'
-drop 73: ok 31ee06838e3aa868
-half 74: 75:15 unexpected end of file, expected '}'
-drop 74: ok 9e36165cee2db762
-half 75: 76:12 unexpected end of file, expected '}'
-drop 75: ok 9808db26503e7883
+drop 71: ok ae8d68f341da48e3
+half 72: 70:24 expected '}': this { is never closed
+drop 72: ok e32c57a88d106750
+half 73: 70:24 expected '}': this { is never closed
+drop 73: ok ecfe3e68d9240e79
+half 74: 70:24 expected '}': this { is never closed
+drop 74: ok c1eb8b5b13385fee
+half 75: 70:24 expected '}': this { is never closed
+drop 75: ok c94c973b82deae28
 half 76: 77:35 expected '{'
-drop 76: ok af2110a555028228
+drop 76: ok b5a19744aecb8e55
 half 77: 78:27 expected '{'
-drop 77: ok ad69edf1a5a676a0
+drop 77: ok 1598a5febad395b9
 half 78: 79:40 expected an expression
-drop 78: ok afa8a3f997009023
+drop 78: ok 109008732ebadf94
 half 79: 80:21 expected an expression
-drop 79: 88:1 unexpected end of file, expected '}'
-half 80: 81:1 unexpected end of file, expected '}'
-drop 80: 88:1 unexpected end of file, expected '}'
-half 81: ok 2c25271619243503
-drop 81: 87:1 expected identifier
+drop 79: 70:24 expected '}': this { is never closed
+half 80: 69:62 expected '}': this { is never closed
+drop 80: 69:62 expected '}': this { is never closed
+half 81: ok cae0168668768a96
+drop 81: 87:1 unexpected '}': every { is already closed
 half 82: 83:23 expected ',' or ')'
-drop 82: ok 245bc0bedd4501ae
+drop 82: ok 9aaa0803f431bf23
 half 83: 84:22 expected an assignment
-drop 83: ok 10488ab841c56f44
+drop 83: ok 8d2e9a4821498bd3
 half 84: 85:19 unterminated string
-drop 84: ok d956aa8924ec48b4
-half 85: 86:11 unexpected end of file, expected '}'
-drop 85: ok e3cd1fdc367ed7f0
+drop 84: ok d57b93c6e94af499
+half 85: 82:8 expected '}': this { is never closed
+drop 85: ok 500c7295c294b003
 half 86: 87:19 expected ',' or ')'
-drop 86: ok c5bfa5e6392b434d
-half 87: 88:1 unexpected end of file, expected '}'
-drop 87: 88:1 unexpected end of file, expected '}'
-half 88: ok d02969da1b88151f
-drop 88: ok d02969da1b88151f
+drop 86: ok 5d3c4010225551dc
+half 87: 82:8 expected '}': this { is never closed
+drop 87: 82:8 expected '}': this { is never closed
+half 88: ok cb12c1982c35557e
+drop 88: ok cb12c1982c35557e

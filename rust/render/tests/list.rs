@@ -123,3 +123,35 @@ fn path_ranges_must_cover_every_control_point_before_drawing() {
         Err(Error::Geometry)
     );
 }
+
+#[test]
+fn two_pass_layers_never_cut_a_child_group_in_half() {
+    let group = |layer, children| Command::Group { layer, children };
+    let commands = [group(0, 3), group(1, 1), group(1, 0), group(1, 0)];
+    for first in [0, 1, 2, 3, 4, u32::MAX] {
+        for layer in [
+            Layer::Mask {
+                bounds: Default::default(),
+                content: first,
+            },
+            Layer::CrossFade {
+                before: first,
+                progress: 0.8,
+            },
+        ] {
+            let list = DisplayList {
+                commands: &commands,
+                layers: &[layer, Layer::Opacity(0.5)],
+                ..Default::default()
+            };
+            assert_eq!(
+                list.validate(),
+                if first == 1 || first > 3 {
+                    Err(Error::Group)
+                } else {
+                    Ok(())
+                }
+            );
+        }
+    }
+}

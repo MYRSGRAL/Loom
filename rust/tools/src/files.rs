@@ -104,3 +104,40 @@ pub fn is_module(source: &str) -> bool {
             || !file.types.is_empty()
             || !file.module_imports.is_empty())
 }
+
+pub fn screens(root: &Path, exclude_modules: bool) -> std::collections::BTreeMap<String, PathBuf> {
+    let mut screens = std::collections::BTreeMap::new();
+    if let Ok(packages) = fs::read_dir(root.join("packages")) {
+        for package in packages.flatten() {
+            if let Ok(targets) = fs::read_dir(package.path().join("Sources")) {
+                for target in targets.flatten() {
+                    if let Ok(items) = fs::read_dir(target.path().join("Loom")) {
+                        for file in items.flatten() {
+                            let path = file.path();
+                            if path.extension().is_some_and(|e| e == "loom")
+                                && let Some(stem) = path.file_stem().and_then(|n| n.to_str())
+                                && !stem.ends_with(".test")
+                                && !stem.ends_with(".mock")
+                            {
+                                if exclude_modules
+                                    && !path.with_extension("loomb").exists()
+                                    && fs::read_to_string(&path).is_ok_and(|s| is_module(&s))
+                                {
+                                    continue;
+                                }
+                                screens.insert(stem.to_owned(), path);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    screens
+}
+pub fn screen(root: Option<&Path>, raw: &str) -> Option<PathBuf> {
+    Path::new(raw)
+        .canonicalize()
+        .ok()
+        .or_else(|| screens(root?, false).get(raw)?.canonicalize().ok())
+}

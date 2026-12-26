@@ -138,7 +138,7 @@ pub struct RowEdge {
 }
 
 pub struct HitTree<'a> {
-    pub nodes: &'a [HitNode],
+    pub nodes: &'a mut [HitNode],
     pub edges: &'a [HitEdge],
     pub poses: &'a [ProjectivePose],
     pub lazy: &'a [LazyHitRows],

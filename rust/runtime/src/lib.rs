@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 pub mod controls;
+pub mod access;
+pub mod display;
 pub mod layout;
 pub mod binary;
 pub mod document;
@@ -15,4 +17,7 @@ pub mod span_storage;
 mod builtin_table;
 pub mod identity;
 mod dependencies;
+mod hashing;
 pub mod host;
+pub mod environment;
+pub mod page;

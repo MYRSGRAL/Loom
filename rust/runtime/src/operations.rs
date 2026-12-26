@@ -23,10 +23,13 @@ impl Values<'_> {
             (Double(d), Int(i)) => mixed_order(i, d).reverse(),
             (String(x), String(y)) => {
                 let (x, y) = (self.string(x)?, self.string(y)?);
-                if x != y && (!x.is_ascii() || !y.is_ascii()) {
+                if x == y {
+                    return Ok(Some(Equal));
+                }
+                if self.arena.forms.is_none() && (!x.is_ascii() || !y.is_ascii()) {
                     return Err(Error::Unsupported("Unicode comparison"));
                 }
-                x.cmp(y)
+                self.canonical(x)?.cmp(self.canonical(y)?)
             }
             _ => {
                 let (Some(x), Some(y)) = (self.double(a), self.double(b)) else {
@@ -54,13 +57,17 @@ impl Values<'_> {
         }
         *left -= 1;
         let (xs, ys) = match (a, b) {
-            (String(x), String(y)) => return Ok(self.string(x)? == self.string(y)?),
+            (String(x), String(y)) => {
+                return Ok(x == y
+                    || self.string(x)? == self.string(y)?
+                    || self.key(x)? == self.key(y)?);
+            }
             (Int(i), Double(d)) | (Double(d), Int(i)) if numeric => {
                 return Ok(d.is_finite() && mixed_order(i, d) == Equal);
             }
             (Spans(x), Spans(y)) => {
                 let (x, y) = (self.spans(x)?, self.spans(y)?);
-                if self.string(x.text)? != self.string(y.text)?
+                if self.key(x.text)? != self.key(y.text)?
                     || x.runs.len() != y.runs.len()
                     || x.plain != y.plain
                 {
@@ -83,7 +90,7 @@ impl Values<'_> {
                     return Ok(false);
                 }
                 for (&x, &y) in kx.iter().zip(ky) {
-                    if self.string(x)? != self.string(y)? {
+                    if self.key(x)? != self.key(y)? {
                         return Ok(false);
                     }
                 }
@@ -111,21 +118,30 @@ impl Values<'_> {
         }
     }
 
+    pub(crate) fn field_position(
+        self,
+        keys: &[crate::model::StringId],
+        field: &str,
+    ) -> Result<Option<usize>> {
+        let field = self.canonical(field)?;
+        let (mut start, mut end) = (0, keys.len());
+        while start < end {
+            let mid = start + (end - start) / 2;
+            match self.key(keys[mid])?.cmp(field) {
+                Less => start = mid + 1,
+                Greater => end = mid,
+                Equal => return Ok(Some(mid)),
+            }
+        }
+        Ok(None)
+    }
+
     pub(crate) fn lookup(self, base: Value, field: &str) -> Result<Value> {
         Ok(match base {
             Record(id) => {
                 let (keys, values) = self.record(id)?;
-                let mut start = 0;
-                let mut end = keys.len();
-                while start < end {
-                    let mid = start + (end - start) / 2;
-                    match self.string(keys[mid])?.cmp(field) {
-                        Less => start = mid + 1,
-                        Greater => end = mid,
-                        Equal => return Ok(values[mid]),
-                    }
-                }
-                Null
+                self.field_position(keys, field)?
+                    .map_or(Null, |i| values[i])
             }
             List(range) => {
                 let items = self.list(range)?;

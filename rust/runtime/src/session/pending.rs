@@ -17,10 +17,34 @@ struct Await {
 pub(super) struct Pending {
     pub now: f64,
     sequence: u64,
+    rate: Option<(f64, f64)>,
     calls: BTreeMap<u64, Await>,
 }
 
 impl Pending {
+    fn admit(&mut self, trust: Trust, count: usize) -> std::result::Result<(), &'static str> {
+        let (maximum, rate, burst) = match trust {
+            Trust::App => (256, 0.0, 0.0),
+            Trust::User => (32, 30.0, 40.0),
+            Trust::Untrusted => (8, 10.0, 16.0),
+        };
+        let used = self.calls.values().map(|a| a.replies.len()).sum::<usize>();
+        if count == 0 || count > maximum || used > maximum - count {
+            return Err("limit");
+        }
+        if trust == Trust::App {
+            return Ok(());
+        }
+        let (last, balance) = self.rate.get_or_insert((self.now, burst));
+        *balance = burst.min(*balance + (self.now - *last).max(0.0) * rate);
+        *last = self.now;
+        if *balance < count as f64 {
+            return Err("rate");
+        }
+        *balance -= count as f64;
+        Ok(())
+    }
+
     pub(super) fn deadline(&self) -> Option<f64> {
         self.calls
             .values()
@@ -47,6 +71,7 @@ impl Pending {
         }
         Ok(Self {
             now: self.now,
+            rate: self.rate,
             sequence: self.sequence,
             calls,
         })
@@ -97,6 +122,10 @@ impl Turn<'_, '_> {
         for branch in branches {
             calls.push((branch.function, self.arguments(branch.arguments, locals)?));
         }
+        if self.trust != Trust::App && !self.capture_fits(locals, 1 << 20)? {
+            let error = self.state.arena.string("limit".into())?;
+            return self.resume(site, false, error, locals.to_vec(), depth);
+        }
         let timeout = match site.timeout {
             None => Some(60.0),
             Some(expr) => {
@@ -124,22 +153,8 @@ impl Turn<'_, '_> {
                 };
             }
         }
-        let max = match self.trust {
-            Trust::App => 256,
-            Trust::User => 32,
-            Trust::Untrusted => 8,
-        };
-        let pending = &self.state.pending;
-        if fail.is_none()
-            && pending
-                .calls
-                .values()
-                .map(|a| a.replies.len())
-                .sum::<usize>()
-                + branches.len()
-                > max
-        {
-            fail = Some("limit");
+        if fail.is_none() {
+            fail = self.state.pending.admit(self.trust, branches.len()).err();
         }
         if let Some(message) = fail {
             let value = self.state.arena.string(message.into())?;
@@ -157,6 +172,9 @@ impl Turn<'_, '_> {
             60.0
         };
         let deadline = pending.now + timeout.unwrap_or(60.0).min(max_timeout);
+        if !deadline.is_finite() || deadline <= pending.now {
+            return Err(Error::Limit("await deadline"));
+        }
         pending.calls.insert(
             id,
             Await {
@@ -196,7 +214,7 @@ impl Turn<'_, '_> {
         if slot.is_some() {
             return Ok(());
         }
-        let success = reply.is_ok();
+        let mut success = reply.is_ok();
         let answer = reply
             .unwrap_or_else(|error| error)
             .value(&self.doc.constants, &mut self.state.arena)?;
@@ -211,13 +229,23 @@ impl Turn<'_, '_> {
             .remove(&request)
             .ok_or(Error::InvalidReference)?;
         self.cancel_branches(request, &call);
-        let value = if success && call.group && !call.race {
+        let mut value = if success && call.group && !call.race {
             self.state
                 .arena
                 .list(&call.replies.iter().flatten().copied().collect::<Vec<_>>())?
         } else {
             answer
         };
+        if self.trust != Trust::App {
+            let mut remaining = 1 << 20;
+            match self.values().charge_state(value, &mut remaining, 0) {
+                Err(Error::Limit(_)) => {
+                    success = false;
+                    value = self.state.arena.string("limit".into())?;
+                }
+                checked => checked?,
+            }
+        }
         let previous = std::mem::replace(&mut self.exclusive, call.exclusive);
         let result = self.resume(&call.site, success, value, call.captured, 0);
         self.exclusive = previous;
@@ -279,5 +307,36 @@ impl Turn<'_, '_> {
         }
         self.state.pending.now = time;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grouped_calls_take_one_token_per_branch_and_refill_on_the_page_clock() {
+        for (trust, cap, burst, rate) in [(Trust::User, 32, 40, 30), (Trust::Untrusted, 8, 16, 10)]
+        {
+            let mut p = Pending::default();
+            assert_eq!(p.admit(trust, 0), Err("limit"));
+            assert_eq!(p.admit(trust, cap + 1), Err("limit"));
+            assert_eq!(p.admit(trust, cap), Ok(()));
+            assert_eq!(p.admit(trust, burst - cap), Ok(()));
+            assert_eq!(p.admit(trust, 1), Err("rate"));
+            p.now = 0.5;
+            assert_eq!(p.admit(trust, rate / 2 + 1), Err("rate"));
+            assert_eq!(p.admit(trust, rate / 2), Ok(()));
+            p.now = 10000.0;
+            assert_eq!(p.admit(trust, cap), Ok(()));
+            assert_eq!(p.admit(trust, cap + 1), Err("limit"));
+            assert_eq!(p.admit(trust, burst - cap), Ok(()));
+            assert_eq!(p.admit(trust, 1), Err("rate"));
+        }
+        let mut p = Pending::default();
+        assert_eq!(p.admit(Trust::App, 257), Err("limit"));
+        for _ in 0..10 {
+            assert_eq!(p.admit(Trust::App, 256), Ok(()));
+        }
     }
 }

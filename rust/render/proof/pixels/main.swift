@@ -48,8 +48,8 @@ func draw(_ range: Range<Int>, _ canvas: Canvas) {
                 precondition(loom_image_show(handle,2,2,rgba,rgba.count))
                 pictures[key] = handle
             }
-            let x = Float(n(1)), y = Float(n(2)), w = Float(n(3)), h = Float(n(4)), r = Float(n(5))
-            precondition(loom_image_paint(pictures[key]!,0,x,y,w,h,x,y,w,h,r,r,r,r,0,Float(canvas.alpha),1))
+            let tint = row.count > 10 ? color(10) : nil
+            precondition(canvas.image(pictures[key]!, rect(), picture: rect(), Radii(n(5)), time: 0, tint: tint))
         case "radial", "conic":
             var gradient = Gradient(stops: stride(from: 11, to: row.count, by: 2).map { (n($0), color($0+1)) }, angle: n(10))
             if row[0] == "radial" {
@@ -62,7 +62,7 @@ func draw(_ range: Range<Int>, _ canvas: Canvas) {
             var cursor = fill ? 4 : 8
             func point() -> (Double,Double) {
                 defer { cursor += 2 }
-                return (n(cursor), n(cursor+1))
+                return canvas.t.apply(n(cursor), n(cursor+1))
             }
             var anchor = (0.0,0.0), last = anchor
             loom_path_begin()
@@ -94,10 +94,29 @@ func draw(_ range: Range<Int>, _ canvas: Canvas) {
             precondition(cursor == row.count)
             if fill { loom_path_fill(color(2).faded(canvas.alpha).packed, n(3) != 0) }
             else {
-                for dash in row[7].split(separator: ",") { loom_path_dash(Float(dash)!) }
+                for dash in row[7].split(separator: ",") { loom_path_dash(Float(Double(dash)! * canvas.t.magnitude)) }
                 loom_path_miter(Float(n(6)))
-                loom_path_stroke(color(2).faded(canvas.alpha).packed,Float(n(3)),UInt32(n(4)),UInt32(n(5)))
+                loom_path_stroke(color(2).faded(canvas.alpha).packed,Float(n(3) * canvas.t.magnitude),UInt32(n(4)),UInt32(n(5)))
             }
+        case "mask":
+            let inner = group(Int(row[6])!)
+            let cut = inner.lowerBound + Int(n(5))
+            precondition(canvas.grouped(canvas.t.area(rect()), clears: false) {
+                draw(inner.lowerBound..<cut, canvas)
+                loom_group_next()
+                var stencil = canvas.opaque(1)
+                stencil.clips = []
+                draw(cut..<inner.upperBound, stencil)
+                return canvas.finish(.mask)
+            })
+        case "cross":
+            let inner = group(Int(row[3])!)
+            let cut = inner.lowerBound + Int(n(2))
+            precondition(loom_fade_begin())
+            draw(inner.lowerBound..<cut, canvas)
+            precondition(loom_fade_begin())
+            draw(cut..<inner.upperBound, canvas)
+            precondition(loom_cross_end(Float(n(1))))
         case "blend":
             let inner = group(Int(row[3])!)
             precondition(loom_fade_begin())
@@ -114,12 +133,7 @@ func draw(_ range: Range<Int>, _ canvas: Canvas) {
             canvas.clipped(to: Area(rect())) { draw(inner, $0) }
         case "rounded":
             let inner = group(Int(row[6])!)
-            let r = Float(n(5))
-            loom_clip_push(Float(n(1)),Float(n(2)),Float(n(3)),Float(n(4)))
-            loom_round_begin()
-            draw(inner, canvas)
-            loom_round_end(Float(n(1)),Float(n(2)),Float(n(3)),Float(n(4)),r,r,r,r,false)
-            loom_clip_pop()
+            canvas.clipping(rect(), Radii(n(5))) { draw(inner, $0) }
         case "opacity":
             let inner = group(Int(row[2])!)
             let faded = canvas.moved(0, 0, opacity: n(1))
@@ -128,12 +142,19 @@ func draw(_ range: Range<Int>, _ canvas: Canvas) {
             let inner = group(Int(row[2])!)
             loom_blur_begin()
             draw(inner, canvas)
-            precondition(loom_blur_end(Float(n(1))))
+            _ = loom_blur_end(Float(n(1)))
+        case "shade":
+            let inner = group(Int(row[5])!)
+            canvas.shaded(dx:n(1),dy:n(2),radius:n(3),color(4)) { draw(inner,canvas) }
         case "transform":
             let inner = group(Int(row[7])!)
             precondition(loom_turn_begin())
             draw(inner, canvas)
-            precondition(loom_turn_end(Float(n(1)),Float(n(2)),Float(n(3)),Float(n(4)),Float(n(5)),Float(n(6)),Float(canvas.alpha)))
+            if !loom_turn_end(Float(n(1)),Float(n(2)),Float(n(3)),Float(n(4)),Float(n(5)),Float(n(6)),Float(canvas.alpha)) {
+                var transformed = canvas
+                transformed.t = Affine(a:n(1),b:n(2),c:n(3),d:n(4),tx:n(5),ty:n(6)).then(canvas.t)
+                draw(inner,transformed)
+            }
         default: fatalError("unknown drawing command")
         }
     }

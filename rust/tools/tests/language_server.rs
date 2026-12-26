@@ -266,3 +266,124 @@ fn lost_edits_suspend_a_document_until_full_text_arrives() {
         assert!(c.issues()[u].is_empty());
     }
 }
+
+#[test]
+fn completion_argument_help_and_hover() {
+    let mut c = Client::new();
+    let root = Folder::new(&[]);
+    c.0.bind_prelude(
+        "component PanelRow(title, value = \"\") { Text(title) }".into(),
+        &root.0.join("prelude.loom"),
+    );
+    c.open(
+        "untitled:a",
+        "state count = 1\n/* 🙂 */ PanelR\nText(\"a\")",
+    );
+    let answer = c.ask("textDocument/completion", &at("untitled:a", 1, 15));
+    let item = &answer.field("result").field("items").as_list().unwrap()[0];
+    assert_eq!(item.string("label"), Some("PanelRow"));
+    assert_eq!(span(item.field("textEdit").field("range")), [1, 9, 1, 15]);
+    let resolved = c.ask(
+        "completionItem/resolve",
+        &loom_tools::protocol::encode(item),
+    );
+    assert!(
+        resolved
+            .field("result")
+            .field("documentation")
+            .string("value")
+            .unwrap()
+            .contains("PanelRow")
+    );
+    c.open(
+        "untitled:b",
+        "Text(\"a\").padding(8)\nPanelRow(title: \"a\", )",
+    );
+    let help = c.ask("textDocument/signatureHelp", &at("untitled:b", 1, 21));
+    assert_eq!(help.field("result").integer("activeParameter"), Some(1));
+    assert_eq!(
+        help.field("result").field("signatures").as_list().unwrap()[0]
+            .field("parameters")
+            .as_list()
+            .unwrap()
+            .len(),
+        2
+    );
+    let hover = c.ask("textDocument/hover", &at("untitled:b", 0, 12));
+    assert_eq!(span(hover.field("result").field("range")), [0, 10, 0, 17]);
+    assert!(
+        hover
+            .field("result")
+            .field("contents")
+            .string("value")
+            .unwrap()
+            .starts_with("```loom")
+    );
+}
+
+#[test]
+fn broken_libraries_and_too_many_documents_are_reported() {
+    let root = Folder::new(&[("main.loom", "Text(\"a\")"), ("main.libraries.json", "{")]);
+    let u = root.uri("main.loom");
+    let mut c = Client::new();
+    c.open(&u, "Text(\"a\")");
+    assert!(
+        c.issues()[&u][0]
+            .string("message")
+            .unwrap()
+            .starts_with("main.libraries.json: ")
+    );
+    for i in 0..256 {
+        c.open(&format!("untitled:{i}"), "Text(\"a\")")
+    }
+    assert!(
+        c.issues()["untitled:255"][0]
+            .string("message")
+            .unwrap()
+            .contains("Too many documents")
+    );
+}
+#[test]
+fn references_stay_in_the_folder_of_the_document() {
+    let root = Folder::new(&[
+        ("a.loom", "component Tile(a) { Text(a) }\nTile(a: 1)"),
+        ("b.loom", "import \"./a.loom\"\nTile(a: 2)"),
+    ]);
+    let outside = root.0.parent().unwrap().join("outside.loom");
+    fs::write(&outside, "import \"./a.loom\"\nTile(a: 3)").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, root.0.join("link.loom")).unwrap();
+    let paths = navigation::paths(&root.0);
+    assert_eq!(
+        paths.iter().filter(|p| !p.ends_with("link.loom")).count(),
+        2
+    );
+    let u = root.uri("a.loom");
+    let mut c = Client::new();
+    c.open(&u, &fs::read_to_string(root.0.join("a.loom")).unwrap());
+    let result = c.ask("textDocument/references", &at(&u, 1, 1));
+    let urls: Vec<_> = result
+        .field("result")
+        .as_list()
+        .unwrap()
+        .iter()
+        .map(|v| v.string("uri").unwrap())
+        .collect();
+    assert_eq!(urls, [u.as_str(), u.as_str(), root.uri("b.loom").as_str()]);
+}
+#[test]
+fn oversized_documents_are_refused_until_reopened() {
+    let mut c = Client::new();
+    let u = "untitled:a";
+    let half = "a".repeat((2 << 20) + 1);
+    c.open(u, &half);
+    c.change(u,&format!(r#"{{"range":{{"start":{{"line":0,"character":0}},"end":{{"line":0,"character":0}}}},"text":{}}}"#,quote(&half)));
+    assert!(
+        c.issues()[u][0]
+            .string("message")
+            .unwrap()
+            .contains("too large")
+    );
+    c.open(u, "Text(\"a\")");
+    assert!(c.issues()[u].is_empty());
+}

@@ -6,7 +6,7 @@ Based on [TelegramMessenger/loom-rs](https://github.com/TelegramMessenger/loom-r
 
 ## Development
 
-From rust/ run `cargo test --release -p loom-compiler` and `cargo build --release -p loom-compiler`. No network is required. The comparison uses an existing Swift executable and the newly built Rust executable.
+From rust/ run `cargo test -j 6 --release -p loom-compiler` and `cargo build -j 6 --release -p loom-compiler`. No network is required. The comparison uses an existing Swift executable and the newly built Rust executable.
 
 ```sh
 python3 -B compiler/compare.py --swift /path/to/loomc-telegram --rust target/release/loom-compile --telegram /path/to/telegram --out /tmp/loom-results
@@ -21,3 +21,8 @@ This checks compilation and diagnostics only. The host module resolver in the co
 The Rust loomc binary currently accepts a source path, -o, --dump, --skip-modules, --profile, --prelude and --library. --profile reads the exported libraries and prelude. For the Telegram comparison pass --modules pointing at the host module directory. Host vocabulary, the remaining commands, validation by decoding, and the Swift engine companion are pending. This executable is not installed.
 
 The batch binary and loomc use the same compilation driver. Add --dump to compare.py to compare the complete Swift and Rust stdout transcripts including compiled instructions. The driver always compares stdout, stderr, status and bytes. With --dump it also reports inputs with an SVG node in the Swift document separately, including those whose first Rust error has another cause. Such differences still fail the comparison.
+
+
+For standalone fixtures use a plain Swift loomc. When comparing with loomc-telegram, add `--host-modules /path/to/telegram/packages/LoomTelegram/Sources/LoomTelegram/Resources/modules` to mirror the modules registered at startup. This leaves the prelude and host libraries unloaded.
+
+The proof binary also accepts `loom-compile OUTPUT PROFILE MODULES --document TRUST` with a trust level of `app`, `user` or `untrusted`. This compares compiler documents before Metal library embedding. The default runner includes embedding. Use the Swift compiler API as the reference for document mode. The CLI reference includes the library.

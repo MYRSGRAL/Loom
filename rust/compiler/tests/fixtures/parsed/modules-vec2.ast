@@ -52,8 +52,8 @@ half 10: 11:9 expected an assignment
 drop 10: ok f03076938e34186b
 half 11: 12:28 expected an expression
 drop 11: ok 4c900c17d0efd24d
-half 12: 13:1 unexpected end of file in action
-drop 12: 13:6 expected an assignment
+half 12: 10:14 expected '}': this { is never closed
+drop 12: 10:14 expected '}': this { is never closed
 half 13: 14:15 expected an expression
 drop 13: ok 1c678b6a2d98f5df
 half 14: 15:17 expected an expression
@@ -72,8 +72,8 @@ half 20: 21:9 expected an assignment
 drop 20: ok cbcb550e57c505af
 half 21: 22:20 expected an expression
 drop 21: ok 3c36435c9d6a58bb
-half 22: 23:1 unexpected end of file in action
-drop 22: 23:6 expected an assignment
+half 22: 20:21 expected '}': this { is never closed
+drop 22: 20:21 expected '}': this { is never closed
 half 23: ok 90bd2ac9e0a075b8
 drop 23: ok 1e04d5b2568eb6b3
 half 24: 25:15 expected ',' or ')'
@@ -82,21 +82,21 @@ half 25: 26:9 expected an assignment
 drop 25: ok f2af72c340d9db27
 half 26: 27:22 expected an expression
 drop 26: ok bd0937a60f8c6b29
-half 27: 28:1 unexpected end of file in action
-drop 27: 28:6 expected an assignment
+half 27: 25:28 expected '}': this { is never closed
+drop 27: 25:28 expected '}': this { is never closed
 half 28: 29:48 expected ']'
 drop 28: ok 8689cb68bd66e80d
 half 29: 30:52 expected ']'
 drop 29: ok 2a7a3a4c4de82930
 half 30: ok 3f775e2a6d52ad69
 drop 30: 33:15 expected identifier
-half 31: 32:26 unexpected end of file in action
+half 31: 31:31 expected '}': this { is never closed
 drop 31: ok 6c3e525f0d63b290
-half 32: 33:26 unexpected end of file in action
+half 32: 31:31 expected '}': this { is never closed
 drop 32: ok eec6a39d12204c68
-half 33: 34:24 unexpected end of file in action
+half 33: 31:31 expected '}': this { is never closed
 drop 33: ok d48b31ff3d6ac24b
-half 34: 35:1 unexpected end of file in action
-drop 34: 35:1 unexpected end of file in action
+half 34: 31:31 expected '}': this { is never closed
+drop 34: 31:31 expected '}': this { is never closed
 half 35: ok 2656eadabe8a4dba
 drop 35: ok 2656eadabe8a4dba

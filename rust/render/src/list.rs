@@ -83,7 +83,7 @@ pub struct Picture {
     pub time: f64,
     pub shape: BoxShape,
     pub image: Frame,
-    pub tint: u32,
+    pub tint: Option<u32>,
     pub opacity: f32,
     pub grows: f32,
 }
@@ -98,10 +98,26 @@ pub struct Glass {
 pub enum Layer {
     Clip(Frame),
     RoundedClip(BoxShape),
+    Mask {
+        bounds: Frame,
+        content: u32,
+    },
+    CrossFade {
+        before: u32,
+        progress: f32,
+    },
     Opacity(f32),
     Transform(Affine),
     Blur(f32),
-    Blend { mode: u32, linear: bool },
+    ContentShadow {
+        offset: [f32; 2],
+        sigma: f32,
+        color: u32,
+    },
+    Blend {
+        mode: u32,
+        linear: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -162,7 +178,7 @@ impl Surface {
     }
 }
 
-fn frame_ok(frame: Frame) -> bool {
+pub(crate) fn frame_ok(frame: Frame) -> bool {
     [
         frame.x,
         frame.y,
@@ -191,9 +207,11 @@ impl DisplayList<'_> {
             return Err(Error::Limit);
         }
         let mut ends = [0; MAX_GROUP_DEPTH];
+        let mut splits = [0; MAX_GROUP_DEPTH];
         let mut depth = 0;
         let mut stop_work = 0usize;
         let mut path_work = 0usize;
+        let mut program_bytes = 0usize;
         for (index, command) in self.commands.iter().enumerate() {
             while depth > 0 && ends[depth - 1] == index {
                 depth -= 1;
@@ -203,20 +221,39 @@ impl DisplayList<'_> {
                     let end = (index + 1)
                         .checked_add(children as usize)
                         .ok_or(Error::Group)?;
-                    let enclosing = depth
-                        .checked_sub(1)
-                        .map_or(self.commands.len(), |d| ends[d]);
+                    let enclosing = depth.checked_sub(1).map_or(self.commands.len(), |d| {
+                        if index < splits[d] {
+                            splits[d]
+                        } else {
+                            ends[d]
+                        }
+                    });
                     if end > enclosing || depth == MAX_GROUP_DEPTH {
                         return Err(Error::Group);
                     }
+                    let layer = *self.layers.get(layer as usize).ok_or(Error::Index)?;
+                    let first = match layer {
+                        Layer::Mask { content, .. } => content,
+                        Layer::CrossFade { before, .. } => before,
+                        _ => 0,
+                    };
+                    if first > children {
+                        return Err(Error::Group);
+                    }
+                    splits[depth] = index + 1 + first as usize;
                     ends[depth] = end;
                     depth += 1;
-                    match *self.layers.get(layer as usize).ok_or(Error::Index)? {
+                    match layer {
+                        Layer::Mask { bounds, .. } => frame_ok(bounds),
+                        Layer::CrossFade { progress, .. } => opacity_ok(progress),
                         Layer::Clip(frame) => frame_ok(frame),
                         Layer::RoundedClip(shape) => shape_ok(shape),
                         Layer::Opacity(value) => opacity_ok(value),
                         Layer::Transform(t) => t.is_finite(),
                         Layer::Blend { mode, .. } => (1..=19).contains(&mode),
+                        Layer::ContentShadow { offset, sigma, .. } => {
+                            offset.iter().all(|v| v.is_finite()) && sigma.is_finite() && sigma >= 0.
+                        }
                         Layer::Blur(sigma) => sigma.is_finite() && sigma >= 0.0,
                     }
                 }
@@ -239,11 +276,7 @@ impl DisplayList<'_> {
                 }
                 Command::Text(i) => {
                     let t = self.text.get(i as usize).ok_or(Error::Index)?;
-                    t.x.is_finite()
-                        && t.baseline.is_finite()
-                        && t.scale.is_finite()
-                        && t.scale > 0.0
-                        && opacity_ok(t.opacity)
+                    t.valid()
                 }
                 Command::Picture(i) => {
                     let p = self.pictures.get(i as usize).ok_or(Error::Index)?;
@@ -267,7 +300,8 @@ impl DisplayList<'_> {
                 }
                 Command::Glass(i) => {
                     let glass = self.glass.get(i as usize).ok_or(Error::Index)?;
-                    if glass.program.count > 64 << 20 {
+                    program_bytes += glass.program.count as usize;
+                    if program_bytes > 64 << 20 {
                         return Err(Error::Limit);
                     }
                     glass.program.slice(self.programs).ok_or(Error::Index)?;
@@ -303,5 +337,15 @@ impl DisplayList<'_> {
             }
         }
         Ok(true)
+    }
+}
+
+impl TextLine {
+    pub fn valid(self) -> bool {
+        self.x.is_finite()
+            && self.baseline.is_finite()
+            && self.scale.is_finite()
+            && self.scale > 0.0
+            && opacity_ok(self.opacity)
     }
 }

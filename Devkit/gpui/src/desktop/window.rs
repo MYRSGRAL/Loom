@@ -1425,6 +1425,18 @@ pub fn loom_host_cut(x: u32, y: u32, width: u32, height: u32) {
 }
 
 #[cfg(feature = "capture")]
+pub(super) fn capture_context() -> gpui::TestAppContext {
+    let loaded = CAPTURE_FONTS.with(|fonts| fonts.get().is_some());
+    let fonts = CAPTURE_FONTS.with(|fonts| fonts.get_or_init(gpui_platform::current_text_system).clone());
+    text::install_platform(fonts.clone());
+    let cx = gpui::TestAppContext::builder().with_text_system(fonts).with_renderer_factory(gpui_platform::current_headless_renderer).build();
+    if !loaded || cfg!(target_os = "macos") {
+        cx.update(load_fonts);
+    }
+    cx
+}
+
+#[cfg(feature = "capture")]
 #[ffi_export]
 pub fn loom_host_capture(
     path: char_p::Ref<'_>,
@@ -1441,13 +1453,7 @@ pub fn loom_host_capture(
     CUT.set(None);
     drag_out::released();
     let result = (|| -> gpui::Result<()> {
-        let loaded = CAPTURE_FONTS.with(|fonts| fonts.get().is_some());
-        let fonts = CAPTURE_FONTS.with(|fonts| fonts.get_or_init(gpui_platform::current_text_system).clone());
-        text::install_platform(fonts.clone());
-        let mut cx = gpui::TestAppContext::builder().with_text_system(fonts).with_renderer_factory(gpui_platform::current_headless_renderer).build();
-        if !loaded || cfg!(target_os = "macos") {
-            cx.update(load_fonts);
-        }
+        let mut cx = capture_context();
         let extent = size(px(width.clamp(16., 8192.)), px(height.clamp(16., 8192.)));
         let window: gpui::AnyWindowHandle = cx.open_headless_window(extent, screen)?.into();
         cx.platform().window(window).unwrap().simulate_scale_factor_change(scale.clamp(1., 4.));

@@ -1,11 +1,20 @@
+mod appearance;
+mod changes;
 mod edits;
+mod locals;
+mod row_facts;
+mod row_inputs;
+pub use row_facts::RowFacts;
 mod rows;
 use crate::identity::{Identities, InstanceId};
 use std::collections::HashMap;
 use std::ops::Range;
 mod pending;
+mod restricted;
+pub use restricted::OpenError;
 mod timers;
 use crate::document::{ActionOp, Document};
+use crate::environment::Environment;
 use crate::host::{Binding, Effect, Hosts, Kind, Subscription};
 use crate::model::*;
 use crate::values::{Arena, Error, Result, Values};
@@ -39,7 +48,7 @@ impl Input<'_> {
         depth: usize,
     ) -> Result<Value> {
         let limit = Error::Limit("input value");
-        if depth > 32 {
+        if depth > crate::values::VALUE_DEPTH {
             return Err(limit);
         }
         *left = left.checked_sub(16).ok_or(limit.clone())?;
@@ -53,13 +62,13 @@ impl Input<'_> {
                     return Err(Error::Limit("input string"));
                 }
                 *left = left.checked_sub(v.len()).ok_or(limit)?;
-                arena.string(v.to_owned())?
+                arena.push_text(v)?
             }
             Self::List(items) => {
                 if items.len() > crate::values::COLLECTION_LIMIT {
                     return Err(limit);
                 }
-                let mut values = Vec::new();
+                let mut values = Vec::with_capacity(items.len());
                 for &item in items {
                     values.push(item.import(constants, arena, left, depth + 1)?);
                 }
@@ -69,18 +78,25 @@ impl Input<'_> {
                 if fields.len() > crate::values::COLLECTION_LIMIT {
                     return Err(limit);
                 }
-                let mut keys = Vec::new();
-                let mut values = Vec::new();
+                let mut values = Vec::with_capacity(fields.len());
                 for &(name, item) in fields {
                     if name.len() > crate::values::STRING_BYTES {
                         return Err(limit);
                     }
                     *left = left.checked_sub(name.len()).ok_or(limit.clone())?;
-                    let Value::String(key) = arena.string(name.to_owned())? else {
+                    values.push(item.import(constants, arena, left, depth + 1)?);
+                }
+                if let Some(shape) =
+                    arena.shared_shape(constants, fields.iter().map(|&(name, _)| Ok(name)))?
+                {
+                    return arena.shaped(shape, &values);
+                }
+                let mut keys = Vec::with_capacity(fields.len());
+                for &(name, _) in fields {
+                    let Value::String(key) = arena.push_text(name)? else {
                         return Err(limit);
                     };
                     keys.push(key);
-                    values.push(item.import(constants, arena, left, depth + 1)?);
                 }
                 arena.record(constants, &keys, &values)?
             }
@@ -89,6 +105,7 @@ impl Input<'_> {
 }
 
 pub enum Event<'a> {
+    Refresh,
     Clock(f64),
     Reply {
         request: u64,
@@ -96,6 +113,7 @@ pub enum Event<'a> {
         answer: std::result::Result<Input<'a>, Input<'a>>,
     },
     Rows(InstanceId, Range<u32>),
+    RowsWith(InstanceId, Range<u32>, &'a [u32]),
     Set(SlotId, Input<'a>),
     Source {
         slot: SlotId,
@@ -103,6 +121,11 @@ pub enum Event<'a> {
         value: Input<'a>,
     },
     Handler(&'a str, &'a [Input<'a>]),
+    ActivateWith {
+        instance: u32,
+        property: u16,
+        arguments: &'a [Input<'a>],
+    },
     Activate {
         instance: u32,
         property: u16,
@@ -131,7 +154,13 @@ pub struct EvaluatedProperty {
 
 #[derive(Default)]
 struct FrameState {
+    views: Vec<appearance::View>,
+    local_plan: Option<locals::Plan>,
+    usage: restricted::StateUsage,
+    written: Vec<SlotId>,
+    watches: Vec<changes::Watch>,
     changed: Option<Vec<u32>>,
+    reused: Vec<Range<u32>>,
     lists: HashMap<InstanceId, rows::List>,
     animation_ms: u32,
     pending: pending::Pending,
@@ -139,7 +168,6 @@ struct FrameState {
     effects: Vec<Effect>,
     subscriptions: Vec<Subscription>,
     dependencies: crate::dependencies::Dependencies,
-    structural: bool,
     arena: Arena,
     slots: Vec<Value>,
     instances: Vec<Instance>,
@@ -150,6 +178,11 @@ struct FrameState {
 }
 
 pub struct Session<'a> {
+    has_appearance: bool,
+    compact_at: usize,
+    projecting: bool,
+    environment_revision: u64,
+    slot_revisions: Vec<u64>,
     document: Document<'a>,
     hosts: Hosts<'a>,
     live_sources: bool,
@@ -160,10 +193,12 @@ pub struct Session<'a> {
 }
 
 struct Turn<'a, 'd> {
+    reuse: Option<rows::Reuse<'a>>,
     ids: Identities,
-    windows: HashMap<InstanceId, Range<u32>>,
+    windows: HashMap<InstanceId, rows::Window>,
     animation_ms: u32,
     action_steps: usize,
+    handler_depth: u8,
     exclusive: Option<(ActionId, Option<crate::identity::InstanceId>)>,
     target: Option<crate::identity::InstanceId>,
     doc: &'a Document<'d>,
@@ -181,7 +216,35 @@ impl Turn<'_, '_> {
         }
     }
 
+    fn capture_fits(&self, locals: &[Value], maximum: usize) -> Result<bool> {
+        let mut remaining = maximum
+            .checked_sub(16)
+            .ok_or(Error::Limit("capture size"))?;
+        for &v in locals {
+            match self.values().charge_state(v, &mut remaining, 1) {
+                Err(Error::Limit(_)) => return Ok(false),
+                other => other?,
+            }
+        }
+        Ok(true)
+    }
+
     fn eval(&mut self, expr: ExprId, locals: &[Value]) -> Result<Value> {
+        self.eval_scope(expr, locals, None)
+    }
+
+    fn eval_scope(
+        &mut self,
+        expr: ExprId,
+        locals: &[Value],
+        scope: Option<TableRange>,
+    ) -> Result<Value> {
+        let locals = match scope {
+            Some(range) => range
+                .slice(&self.state.locals)
+                .ok_or(Error::InvalidReference)?,
+            None => locals,
+        };
         Machine {
             hosts: self.hosts,
             document: self.doc,
@@ -299,7 +362,6 @@ impl Turn<'_, '_> {
             return Err(Error::Limit("element depth"));
         }
         let node = *self.doc.tree.node(index).ok_or(Error::InvalidReference)?;
-        self.state.structural |= matches!(node.kind, 15 | 16 | 28);
         let mut locals = std::borrow::Cow::Borrowed(scope);
         if node.kind == 28 {
             locals.to_mut().resize(node.locals as usize, Value::Null);
@@ -312,6 +374,10 @@ impl Turn<'_, '_> {
             .ok_or(Error::InvalidReference)?;
         let mut condition = Value::Null;
         let mut items = Value::Null;
+        let mut callbacks = props.iter().filter_map(|p| match p.value {
+            PropertyValue::Action(a) if p.key == 277 => Some(a),
+            _ => None,
+        });
         for prop in props {
             self.state.reads.clear();
             self.budget.charge(1)?;
@@ -344,7 +410,23 @@ impl Turn<'_, '_> {
             if prop.key == 39 {
                 items = value;
             }
-            if !self.state.structural {
+            if prop.key == 276
+                && let Some(action) = callbacks.next()
+            {
+                self.state.watches.push(changes::Watch {
+                    instance: id,
+                    property: self.state.properties.len(),
+                    action,
+                    dependency: self.state.reads.iter().copied().min_by_key(|s| s.0),
+                });
+            }
+            let single_local = node.kind == 28
+                && props.len() == 1
+                && node.locals as usize == scope.len()
+                && prop.key == 39;
+            if !single_local && (node.kind == 28 || matches!(prop.key, 39 | 40 | 276 | 290)) {
+                self.state.dependencies.require_rebuild(&self.state.reads);
+            } else {
                 self.state.dependencies.add(
                     id,
                     self.state.properties.len(),
@@ -416,6 +498,16 @@ impl Turn<'_, '_> {
     }
 
     fn ops(&mut self, range: TableRange, locals: &mut Vec<Value>, depth: usize) -> Result<()> {
+        if self.trust == Trust::App || self.budget.in_action() {
+            return self.execute(range, locals, depth);
+        }
+        self.budget.begin_action();
+        let result = self.execute(range, locals, depth);
+        self.budget.end_action();
+        result
+    }
+
+    fn execute(&mut self, range: TableRange, locals: &mut Vec<Value>, depth: usize) -> Result<()> {
         if depth >= 64 {
             return Err(Error::Limit("action depth"));
         }
@@ -490,14 +582,16 @@ impl Turn<'_, '_> {
                 }
                 ActionOp::Emit(name, args) => {
                     let mut args = self.arguments(args, locals)?;
-                    if let Some(h) = self.doc.handlers.iter().find(|h| {
-                        self.doc.constants.string(h.name) == self.doc.constants.string(name)
-                    }) {
-                        if depth >= 8 {
-                            return Err(Error::Limit("event recursion"));
-                        }
+                    if self.handler_depth < 8
+                        && let Some(h) = self.doc.handlers.iter().find(|h| {
+                            self.doc.constants.string(h.name) == self.doc.constants.string(name)
+                        })
+                    {
                         args.resize(h.parameters as usize, Value::Null);
-                        self.action(h.action, &mut args, depth + 1)?;
+                        self.handler_depth += 1;
+                        let result = self.action(h.action, &mut args, depth + 1);
+                        self.handler_depth -= 1;
+                        result?;
                     } else {
                         self.state.effects.push(Effect::Emit { name, args });
                     }
@@ -555,7 +649,7 @@ impl<'a> Session<'a> {
         trust: Trust,
         initial: &[(SlotId, Input<'_>)],
     ) -> Result<Self> {
-        Self::create(document, trust, initial, &[], false)
+        Self::create(document, trust, initial, &[], false, None)
     }
 
     pub fn open_with_host(
@@ -564,7 +658,34 @@ impl<'a> Session<'a> {
         initial: &[(SlotId, Input<'_>)],
         bindings: &[Binding<'a>],
     ) -> Result<Self> {
-        Self::create(document, trust, initial, bindings, true)
+        Self::create(document, trust, initial, bindings, true, None)
+    }
+
+    pub fn open_with_environment(
+        document: Document<'a>,
+        trust: Trust,
+        initial: &[(SlotId, Input<'_>)],
+        bindings: &[Binding<'a>],
+        environment: Environment<'a>,
+    ) -> Result<Self> {
+        Self::create(
+            document,
+            trust,
+            initial,
+            bindings,
+            true,
+            Some(Box::new(environment)),
+        )
+    }
+
+    pub fn refresh_environment(&mut self, environment: Environment<'a>) -> Result<()> {
+        let previous = self.hosts.environment.replace(Box::new(environment));
+        if let Err(e) = self.step(&[Event::Refresh]) {
+            self.hosts.environment = previous;
+            return Err(e);
+        }
+        self.environment_revision = self.revision;
+        Ok(())
     }
 
     fn create(
@@ -573,11 +694,31 @@ impl<'a> Session<'a> {
         initial: &[(SlotId, Input<'_>)],
         bindings: &[Binding<'a>],
         live_sources: bool,
+        environment: Option<Box<Environment<'a>>>,
     ) -> Result<Self> {
-        let hosts = Hosts::resolve(&document, bindings)?;
         if trust != Trust::App {
             return Err(Error::AccessDenied);
         }
+        Self::start(
+            document,
+            trust,
+            initial,
+            bindings,
+            live_sources,
+            environment,
+        )
+    }
+
+    fn start(
+        document: Document<'a>,
+        trust: Trust,
+        initial: &[(SlotId, Input<'_>)],
+        bindings: &[Binding<'a>],
+        live_sources: bool,
+        environment: Option<Box<Environment<'a>>>,
+    ) -> Result<Self> {
+        let mut hosts = Hosts::resolve(&document, bindings)?;
+        hosts.environment = environment;
         if !live_sources
             && document
                 .sources
@@ -590,6 +731,10 @@ impl<'a> Session<'a> {
             slots: document.slots.iter().map(|s| s.initial).collect(),
             ..Default::default()
         };
+        frame.arena.forms = hosts
+            .environment
+            .as_deref()
+            .and_then(|env| env.forms.clone());
         for &(slot, input) in initial {
             let value = input.value(&document.constants, &mut frame.arena)?;
             *frame
@@ -597,11 +742,22 @@ impl<'a> Session<'a> {
                 .get_mut(slot.0 as usize)
                 .ok_or(Error::InvalidReference)? = value;
         }
+        if trust != Trust::App {
+            frame.usage = restricted::StateUsage::admit(
+                Values {
+                    constants: &document.constants,
+                    arena: &frame.arena,
+                },
+                &frame.slots,
+            )?;
+        }
         let mut turn = Turn {
+            reuse: None,
             ids: Identities::new(1),
             windows: HashMap::new(),
             animation_ms: 0,
             action_steps: 0,
+            handler_depth: 0,
             exclusive: None,
             target: None,
             doc: &document,
@@ -614,8 +770,18 @@ impl<'a> Session<'a> {
             turn.sources(None)?;
         }
         turn.build(document.root, None, &[], 0)?;
+        turn.budget.check_time()?;
         let next_identity = turn.ids.next();
         Ok(Self {
+            has_appearance: document
+                .tree
+                .properties
+                .iter()
+                .any(|p| matches!(p.key, 267 | 268)),
+            compact_at: frame.arena.compaction_threshold(),
+            projecting: false,
+            environment_revision: 1,
+            slot_revisions: vec![1; document.slots.len()],
             hosts,
             live_sources,
             next_identity,
@@ -624,6 +790,48 @@ impl<'a> Session<'a> {
             frame,
             revision: 1,
         })
+    }
+
+    pub fn evaluate<T>(
+        &mut self,
+        expr: ExprId,
+        arguments: &[Input<'_>],
+        read: impl FnOnce(Values<'_>, Value) -> Result<T>,
+    ) -> Result<T> {
+        if arguments.len() > 255 {
+            return Err(Error::Limit("expression arguments"));
+        }
+        let mark = self.frame.arena.mark();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut remaining = crate::values::STATE_BYTES;
+            let locals = arguments
+                .iter()
+                .map(|v| {
+                    v.import(
+                        &self.document.constants,
+                        &mut self.frame.arena,
+                        &mut remaining,
+                        1,
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let mut budget = Budget::frame();
+            let value = Machine {
+                hosts: &self.hosts,
+                document: &self.document,
+                arena: &mut self.frame.arena,
+                trust: self.trust,
+                slots: &self.frame.slots,
+                budget: &mut budget,
+                reads: &mut Vec::new(),
+                stack: &mut Vec::new(),
+            }
+            .eval(expr, &locals)?;
+            budget.check_time()?;
+            read(self.values(), value)
+        }));
+        self.frame.arena.rewind(mark);
+        result.unwrap_or(Err(Error::PageFault))
     }
 
     pub fn document(&self) -> &Document<'a> {
@@ -652,6 +860,10 @@ impl<'a> Session<'a> {
         self.frame.changed.as_deref()
     }
 
+    pub fn reused_instances(&self) -> &[Range<u32>] {
+        &self.frame.reused
+    }
+
     pub fn next_deadline(&self) -> Option<f64> {
         self.frame
             .timers
@@ -662,7 +874,7 @@ impl<'a> Session<'a> {
             .min_by(f64::total_cmp)
     }
 
-    fn set_scalar_tree(&mut self, slot: SlotId, input: Input<'_>) -> Result<()> {
+    fn set_scalar_tree(&mut self, slot: SlotId, input: Input<'_>) -> Result<bool> {
         let index = slot.0 as usize;
         let old = *self.frame.slots.get(index).ok_or(Error::InvalidReference)?;
         let revision = self
@@ -670,6 +882,7 @@ impl<'a> Session<'a> {
             .checked_add(1)
             .ok_or(Error::Limit("revision"))?;
         let mark = self.frame.arena.mark();
+        let mut rebuild = false;
         let result = (|| {
             let value = input.value(&self.document.constants, &mut self.frame.arena)?;
             if std::mem::discriminant(&old) == std::mem::discriminant(&value)
@@ -679,10 +892,12 @@ impl<'a> Session<'a> {
             }
             self.frame.slots[index] = value;
             let mut turn = Turn {
+                reuse: None,
                 ids: Identities::new(1),
                 windows: HashMap::new(),
                 animation_ms: 0,
                 action_steps: 0,
+                handler_depth: 0,
                 exclusive: None,
                 target: None,
                 doc: &self.document,
@@ -692,43 +907,89 @@ impl<'a> Session<'a> {
                 budget: Budget::frame(),
             };
             let mut patches = Vec::new();
+            let mut local_update = None;
             for n in 0..turn.state.dependencies.affected(slot).len() {
                 let id = turn.state.dependencies.affected(slot)[n];
                 let consumer = turn.state.dependencies.consumer(id);
                 let property = consumer.property;
+                let owner = consumer.instance;
                 turn.state.reads.clear();
                 let value = match consumer.source {
-                    PropertyValue::Expression(expr) => turn.eval(expr, &[])?,
+                    PropertyValue::Expression(expr) => {
+                        let scope = turn.state.instances[consumer.instance as usize].locals;
+                        turn.eval_scope(expr, &[], Some(scope))?
+                    }
                     PropertyValue::Binding(slot) => {
                         turn.state.reads.push(slot);
                         turn.state.slots[slot.0 as usize]
                     }
                     _ => return Err(Error::InvalidReference),
                 };
+                let prior = turn.state.properties[property];
+                if prior.key == 38
+                    && turn.values().truth(value)? != turn.values().truth(prior.value)?
+                {
+                    rebuild = true;
+                    return Ok(None);
+                }
                 patches.push((id, property, value, turn.state.reads.clone()));
+                if turn.state.instances[owner as usize].kind == 28 && value != prior.value {
+                    if local_update.is_some() {
+                        rebuild = true;
+                        return Ok(None);
+                    }
+                    local_update = locals::Plan::stage(&mut turn, owner, value)?;
+                    if local_update.is_none() {
+                        rebuild = true;
+                        return Ok(None);
+                    }
+                }
             }
-            Ok(Some(patches))
+            turn.budget.check_time()?;
+            Ok(Some((patches, local_update)))
         })();
         match result {
-            Ok(Some(patches)) => {
+            Ok(Some((patches, local_update))) => {
+                self.frame.reused.clear();
                 let changed = self.frame.changed.get_or_insert_with(Vec::new);
                 changed.clear();
+                if let (Some(plan), Some(update)) = (&self.frame.local_plan, local_update) {
+                    plan.apply(
+                        update,
+                        &mut self.frame.locals,
+                        &mut self.frame.properties,
+                        changed,
+                    );
+                }
                 for (id, property, value, reads) in patches {
-                    changed.push(self.frame.dependencies.consumer(id).instance);
+                    if self.frame.properties[property].key != 38
+                        && self.frame.properties[property].value != value
+                    {
+                        changed.push(self.frame.dependencies.consumer(id).instance);
+                    }
                     self.frame.properties[property].value = value;
                     self.frame.dependencies.replace(id, reads);
                 }
                 changed.sort_unstable();
                 changed.dedup();
+                self.slot_revisions[index] = revision;
                 self.revision = revision;
-                Ok(())
+                Ok(true)
             }
             other => {
                 self.frame.slots[index] = old;
                 self.frame.arena.rewind(mark);
-                other.map(|_| ())
+                other.map(|_| !rebuild)
             }
         }
+    }
+
+    pub fn project<T>(&mut self, work: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let prior = std::mem::replace(&mut self.projecting, true);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(self)))
+            .unwrap_or(Err(Error::PageFault));
+        self.projecting = prior;
+        result
     }
 
     pub fn animation_ms(&self) -> u32 {
@@ -738,6 +999,10 @@ impl<'a> Session<'a> {
         &self.frame.effects
     }
     pub fn step(&mut self, events: &[Event<'_>]) -> Result<()> {
+        self.dispatch(events, &[])
+    }
+
+    fn dispatch(&mut self, events: &[Event<'_>], leaving: &[&appearance::View]) -> Result<()> {
         let idle = match events {
             [] => true,
             [Event::Clock(time)] => {
@@ -751,9 +1016,16 @@ impl<'a> Session<'a> {
                     false
                 }
             }
-            [Event::Rows(id, range)] => {
-                self.frame.lists.get(id).is_some_and(|l| l.window == *range)
-            }
+            [Event::RowsWith(id, range, retained)] => self
+                .frame
+                .lists
+                .get(id)
+                .is_some_and(|l| l.window.range == *range && l.window.retained == *retained),
+            [Event::Rows(id, range)] => self
+                .frame
+                .lists
+                .get(id)
+                .is_some_and(|l| l.window.range == *range && l.window.retained.is_empty()),
             [
                 Event::Reply {
                     request, branch, ..
@@ -772,21 +1044,57 @@ impl<'a> Session<'a> {
             _ => false,
         };
         if idle {
-            self.frame.effects.clear();
-            self.frame.animation_ms = 0;
+            if !self.projecting {
+                self.frame.effects.clear();
+                self.frame.animation_ms = 0;
+            }
             return Ok(());
         }
         if let [Event::Set(slot, input)] = events
-            && !self.live_sources
-            && self.frame.effects.is_empty()
-            && !self.frame.structural
-            && self.frame.arena.used_bytes() < crate::values::STATE_BYTES / 4
+            && self.trust == Trust::App
+            && (!self.live_sources || self.document.sources.is_empty())
+            && (self.projecting || self.frame.effects.is_empty())
+            && !self.frame.dependencies.rebuilds(*slot)
+            && self.frame.arena.used_bytes() < self.compact_at
+            && match self.set_scalar_tree(*slot, *input) {
+                Err(Error::Limit("value arena")) => false,
+                result => result?,
+            }
         {
-            self.set_scalar_tree(*slot, *input)?;
-            self.frame.animation_ms = 0;
+            if !self.projecting {
+                self.frame.animation_ms = 0;
+            }
             return Ok(());
         }
+        if self.frame.arena.used_bytes() < self.compact_at
+            && events
+                .iter()
+                .all(|e| matches!(e, Event::Rows(..) | Event::RowsWith(..)))
+        {
+            match self.update_windows(events) {
+                Err(Error::Limit("value arena")) => (),
+                result => return result,
+            }
+        }
         let mut next = FrameState::default();
+        next.arena.forms = self
+            .hosts
+            .environment
+            .as_deref()
+            .and_then(|env| env.forms.clone())
+            .or_else(|| self.frame.arena.forms.clone());
+        if self.projecting {
+            next.animation_ms = self.frame.animation_ms;
+            for effect in self.effects() {
+                next.effects
+                    .push(effect.transfer(self.values(), &mut next.arena)?);
+            }
+        }
+        for view in &self.frame.views {
+            next.views
+                .push(view.transfer(self.values(), &mut next.arena)?);
+        }
+        next.usage = self.frame.usage.clone();
         next.timers = self.frame.timers.transfer(self.values(), &mut next.arena)?;
         next.pending = self
             .frame
@@ -799,6 +1107,7 @@ impl<'a> Session<'a> {
                 .push(self.values().transfer(v, &mut next.arena, 0)?);
         }
         let mut turn = Turn {
+            reuse: None,
             ids: Identities::resume(self.next_identity, self.instances(), self.values())?,
             windows: self
                 .frame
@@ -808,6 +1117,7 @@ impl<'a> Session<'a> {
                 .collect(),
             animation_ms: 0,
             action_steps: 0,
+            handler_depth: 0,
             exclusive: None,
             target: None,
             doc: &self.document,
@@ -816,17 +1126,27 @@ impl<'a> Session<'a> {
             state: &mut next,
             budget: Budget::frame(),
         };
+        for view in leaving {
+            let action = view.leave.ok_or(Error::InvalidReference)?;
+            let mut removed = view.transfer(self.values(), &mut turn.state.arena)?;
+            turn.target = Some(removed.id);
+            turn.action(action, &mut removed.locals, 0)?;
+        }
         for event in events {
             turn.budget.charge(1)?;
             turn.target = None;
             match *event {
-                Event::Rows(id, ref range) => {
+                Event::Rows(id, ref range) | Event::RowsWith(id, ref range, _) => {
                     let list = self.frame.lists.get(&id).ok_or(Error::InvalidReference)?;
-                    if range.start > range.end || range.end > list.count {
-                        return Err(Error::InvalidReference);
-                    }
-                    turn.windows.insert(id, range.clone());
+                    let retained = match *event {
+                        Event::RowsWith(_, _, indices) => indices,
+                        _ => &[],
+                    };
+                    turn.budget.charge(retained.len())?;
+                    let window = rows::Window::checked(list.count, range.clone(), retained)?;
+                    turn.windows.insert(id, window);
                 }
+                Event::Refresh => (),
                 Event::Clock(time) => turn.advance(time)?,
                 Event::Reply {
                     request,
@@ -845,17 +1165,13 @@ impl<'a> Session<'a> {
                         .zip(&self.frame.subscriptions)
                         .any(|(src, s)| src.slot == slot && s.generation == generation);
                     if valid {
-                        turn.state.slots[slot.0 as usize] =
-                            value.value(&self.document.constants, &mut turn.state.arena)?;
+                        let value = value.value(&self.document.constants, &mut turn.state.arena)?;
+                        turn.assign(slot, value)?;
                     }
                 }
                 Event::Set(slot, input) => {
                     let value = input.value(&self.document.constants, &mut turn.state.arena)?;
-                    *turn
-                        .state
-                        .slots
-                        .get_mut(slot.0 as usize)
-                        .ok_or(Error::InvalidReference)? = value;
+                    turn.assign(slot, value)?;
                 }
                 Event::Handler(name, args) => {
                     let Some(h) = self
@@ -874,7 +1190,10 @@ impl<'a> Session<'a> {
                     locals.resize(h.parameters as usize, Value::Null);
                     turn.action(h.action, &mut locals, 0)?;
                 }
-                Event::Activate { instance, property } => {
+                Event::Activate { instance, property }
+                | Event::ActivateWith {
+                    instance, property, ..
+                } => {
                     let instance = self
                         .instances()
                         .get(instance as usize)
@@ -897,21 +1216,48 @@ impl<'a> Session<'a> {
                         .iter()
                         .map(|&v| self.values().transfer(v, &mut turn.state.arena, 0))
                         .collect::<Result<Vec<_>>>()?;
+                    if let Event::ActivateWith { arguments, .. } = event {
+                        let plain_tap = props
+                            .iter()
+                            .any(|p| p.key == 35 && p.action == Some(action))
+                            && !props.iter().any(|p| {
+                                (p.key == 36 && p.action == Some(action))
+                                    || (p.key == 231 && p.value == Value::Bool(true))
+                            });
+                        if !plain_tap {
+                            if arguments.len() > 255usize.saturating_sub(locals.len()) {
+                                return Err(Error::Limit("action locals"));
+                            }
+                            turn.budget.charge(arguments.len())?;
+                            for input in *arguments {
+                                locals.push(
+                                    input.value(&self.document.constants, &mut turn.state.arena)?,
+                                );
+                            }
+                        }
+                    }
                     turn.action(action, &mut locals, 0)?;
                 }
             }
         }
         turn.state.reads.clear();
+        turn.build(self.document.root, None, &[], 0)?;
+        turn.changes(&self.frame, self.values())?;
         if self.live_sources {
             turn.sources(Some((&self.frame.subscriptions, self.values())))?;
         }
-        turn.build(self.document.root, None, &[], 0)?;
-        self.next_identity = turn.ids.next();
-        self.frame = next;
-        self.revision = self
+        let revision = self
             .revision
             .checked_add(1)
             .ok_or(Error::Limit("revision"))?;
+        turn.budget.check_time()?;
+        self.next_identity = turn.ids.next();
+        for slot in next.written.drain(..) {
+            self.slot_revisions[slot.0 as usize] = revision;
+        }
+        self.compact_at = next.arena.compaction_threshold();
+        self.frame = next;
+        self.revision = revision;
         Ok(())
     }
 }

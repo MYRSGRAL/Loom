@@ -2,18 +2,15 @@ use super::field::{FieldError, Grapheme};
 use std::{borrow::Cow, ops::Range};
 
 pub trait Characters {
-    fn non_ascii(&self, text: &str) -> Option<Cow<'_, [Grapheme]>>;
-    fn admitted<'a>(
-        &self,
-        pattern: &str,
-        text: &'a str,
-    ) -> Result<Option<Cow<'a, str>>, FieldError> {
-        if pattern.is_empty() || text.is_empty() {
-            Ok(Some(Cow::Borrowed(text)))
-        } else {
-            Err(FieldError::FilterUnavailable)
-        }
+    fn equal_content(&self, a: (&str, Grapheme), b: (&str, Grapheme)) -> bool {
+        super::caret::same_content(a, b)
     }
+
+    fn dictionary_breaks(&self, _text: &str) -> Cow<'_, [usize]> {
+        Cow::Borrowed(&[])
+    }
+
+    fn non_ascii(&self, text: &str) -> Option<Cow<'_, [Grapheme]>>;
 }
 
 pub struct AsciiCharacters;
@@ -74,6 +71,7 @@ impl<'a> Iterator for Clusters<'a> {
                 bytes: if self.rest.starts_with("\r\n") { 2 } else { 1 },
                 letter: b.is_ascii_alphabetic(),
                 number: b.is_ascii_digit(),
+                decimal: b.is_ascii_digit().then(|| b - b'0'),
                 newline: matches!(b, b'\r' | b'\n' | 11 | 12),
                 whitespace: matches!(b, 9..=13 | 32),
             }
@@ -96,6 +94,8 @@ enum WordKind {
 struct WordCluster {
     start: usize,
     kind: WordKind,
+    word_body: bool,
+    split: bool,
 }
 
 #[derive(Default)]
@@ -145,6 +145,8 @@ impl WordMap {
             self.clusters.push(WordCluster {
                 start: self.units,
                 kind,
+                word_body: g.letter || g.number || s == "_",
+                split: false,
             });
             self.units += s.encode_utf16().count();
             prior = Some((s, g));
@@ -218,3 +220,156 @@ impl WordMap {
         self.unit(i)..self.unit(end)
     }
 }
+
+fn without_spaces(text: &str) -> bool {
+    text.chars().any(|ch| {
+        matches!(ch as u32,
+            0x0e00..=0x0eff | 0x1000..=0x109f | 0x1780..=0x17ff | 0x3040..=0x30ff |
+            0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xf900..=0xfaff | 0x20000..=0x3ffff
+        ) && ch.is_alphabetic()
+    })
+}
+
+impl WordMap {
+    pub fn update_dictionary(
+        &mut self,
+        rules: &impl Characters,
+        text: &str,
+    ) -> Result<(), FieldError> {
+        self.update(rules, text)?;
+        if text.is_ascii() || !without_spaces(text) {
+            return Ok(());
+        }
+        let mut first = 0;
+        let mut chars = text.char_indices().peekable();
+        let mut units = 0;
+        while first < self.clusters.len() {
+            let mut last = first + 1;
+            while last < self.clusters.len()
+                && self.clusters[last].kind == self.clusters[first].kind
+            {
+                last += 1;
+            }
+            let start = self.unit(first);
+            let end = self.unit(last);
+            let byte = chars.peek().map_or(text.len(), |p| p.0);
+            while units < end {
+                units += chars
+                    .next()
+                    .ok_or(FieldError::CharacterBoundaries)?
+                    .1
+                    .len_utf16();
+            }
+            let bytes = byte..chars.peek().map_or(text.len(), |p| p.0);
+            let run = &text[bytes];
+            if last > first + 1 && without_spaces(run) {
+                for &cut in rules.dictionary_breaks(run).iter() {
+                    if cut > 0 && cut < end - start {
+                        let at = start + cut;
+                        let i = self.at(at);
+                        if self.unit(i) == at {
+                            self.clusters[i].split = true;
+                        }
+                    }
+                }
+            }
+            first = last;
+        }
+        Ok(())
+    }
+
+    fn piece(&self, at: usize) -> Range<usize> {
+        let Some(g) = self.clusters.get(at) else {
+            return at..at;
+        };
+        let mut start = at;
+        let mut end = at + 1;
+        while start > 0 && !self.clusters[start].split && self.clusters[start - 1].kind == g.kind {
+            start -= 1
+        }
+        while end < self.clusters.len()
+            && !self.clusters[end].split
+            && self.clusters[end].kind == g.kind
+        {
+            end += 1
+        }
+        start..end
+    }
+
+    pub fn dictionary_word(&self, offset: usize) -> Range<usize> {
+        let run = self.word_at(offset);
+        if run.is_empty() {
+            return run;
+        }
+        let part = self.piece(self.at(offset.min(run.end - 1)));
+        self.unit(part.start)..self.unit(part.end)
+    }
+
+    pub fn double_click(&self, offset: usize) -> Option<Range<usize>> {
+        let word = self.dictionary_word(offset);
+        if !word.contains(&offset) {
+            return None;
+        }
+        let slice = &self.clusters[self.at(word.start)..self.at(word.end)];
+        (slice.iter().any(|c| c.word_body) || slice.iter().all(|c| c.kind == WordKind::Space))
+            .then_some(word)
+    }
+
+    pub fn dictionary_step(
+        &self,
+        edit: &super::field::TextEdit,
+        offset: usize,
+        forward: bool,
+        windows: bool,
+    ) -> usize {
+        if forward && windows {
+            let i = self.at(offset);
+            if i == self.clusters.len() || self.clusters[i].kind == WordKind::Newline {
+                return self.unit(i + 1);
+            }
+            let end = self.dictionary_word(offset).end;
+            let gap = self.word_at(end);
+            if self.clusters[self.at(gap.start)..self.at(gap.end)]
+                .iter()
+                .all(|c| c.kind == WordKind::Space)
+            {
+                return gap.end;
+            }
+            return end;
+        }
+        let snapped = edit.snapped(offset);
+        let edge = self.move_word(snapped, forward);
+        if edge == snapped
+            || !without_spaces(
+                &edit.text()[edit.byte(edge.min(snapped))..edit.byte(edge.max(snapped))],
+            )
+        {
+            return edge;
+        }
+        let run = self.word_at(if forward {
+            edge.saturating_sub(1)
+        } else {
+            edge
+        });
+        let mut first = self.at(run.start);
+        let end = self.at(run.end);
+        let mut found = edge;
+        while first < end {
+            let part = self.piece(first);
+            if self.clusters[part.clone()].iter().any(|c| c.word_body) {
+                if forward && self.unit(part.end) > offset {
+                    return self.unit(part.end);
+                }
+                if !forward && self.unit(part.start) < offset {
+                    found = self.unit(part.start);
+                }
+            }
+            first = part.end;
+        }
+        found
+    }
+}
+
+#[cfg(test)]
+#[path = "dictionary_tests.rs"]
+mod tests;

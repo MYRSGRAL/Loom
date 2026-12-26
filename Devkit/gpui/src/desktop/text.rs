@@ -341,6 +341,8 @@ struct State {
     breaks: Vec<(usize, u32)>,
     features: HashMap<u32, Vec<String>>,
     blocks: HashMap<u32, Rc<Block>>,
+    #[cfg(feature = "runtime-render")]
+    retained: HashMap<u32, batch::Lease>,
     sources: HashMap<u64, Vec<u32>>,
     texts: HashMap<u64, u32>,
     next: u32,

@@ -31,7 +31,7 @@ drop 1: ok f0d87a8a3998d8f2
 half 2: ok cd45f5bd62b1b92e
 drop 2: ok 794918aa1d18f487
 half 3: 4:55 expected ',' or ')'
-drop 3: 9:1 expected identifier
+drop 3: 9:1 unexpected '}': every { is already closed
 half 4: 5:53 expected ',' or ')'
 drop 4: 5:25 expected identifier
 half 5: 6:54 expected an expression
@@ -42,12 +42,12 @@ half 7: 8:47 unterminated string
 drop 7: ok 22cf63c722971433
 half 8: 9:29 expected ',' or ')'
 drop 8: 9:1 expected an expression
-half 9: 10:1 unexpected end of file, expected '}'
-drop 9: 11:38 expected ',' or ')'
+half 9: 4:108 expected '}': this { is never closed
+drop 9: 11:8 component belongs at the top level of the document, outside views, components and actions
 half 10: ok 509ecc0e85212cb0
 drop 10: ok 90d46c5d8a774f33
 half 11: 12:43 expected identifier
-drop 11: 16:1 expected identifier
+drop 11: 16:1 unexpected '}': every { is already closed
 half 12: 13:40 expected ',' or ')'
 drop 12: ok a6d23b8f6d1d5af9
 half 13: 14:54 expected ',' or ')'
@@ -56,97 +56,97 @@ half 14: 15:63 expected ',' or ')'
 drop 14: ok 955c252896001e36
 half 15: 16:52 expected ',' or ')'
 drop 15: 16:1 expected an expression
-half 16: 17:1 unexpected end of file, expected '}'
-drop 16: 18:33 expected ',' or ')'
+half 16: 12:85 expected '}': this { is never closed
+drop 16: 18:8 component belongs at the top level of the document, outside views, components and actions
 half 17: ok 8ff4343a6a2ddc67
 drop 17: ok 2dfa8933b6b8673d
 half 18: 19:42 expected ',' or ')'
-drop 18: 22:1 expected identifier
+drop 18: 22:1 unexpected '}': every { is already closed
 half 19: 20:53 expected ',' or ')'
 drop 19: 20:25 expected identifier
 half 20: 21:53 expected ',' or ')'
 drop 20: ok beccbd32de9b4c9e
 half 21: 22:43 expected an expression
 drop 21: 22:1 expected an expression
-half 22: 23:1 unexpected end of file, expected '}'
-drop 22: 24:33 expected ',' or ')'
+half 22: 19:82 expected '}': this { is never closed
+drop 22: 24:8 component belongs at the top level of the document, outside views, components and actions
 half 23: ok 22d9cf9e605a965
 drop 23: ok 2ab186086d1af7aa
 half 24: 25:42 expected ',' or ')'
-drop 24: 28:1 expected identifier
+drop 24: 28:1 unexpected '}': every { is already closed
 half 25: 26:53 expected ',' or ')'
 drop 25: 26:25 expected identifier
 half 26: 27:50 expected ',' or ']'
 drop 26: ok 4923895d0a68a233
 half 27: 28:60 expected ',' or ']'
 drop 27: 28:1 expected an expression
-half 28: 29:1 unexpected end of file, expected '}'
-drop 28: 30:35 expected ',' or ')'
+half 28: 25:82 expected '}': this { is never closed
+drop 28: 30:8 component belongs at the top level of the document, outside views, components and actions
 half 29: ok 91d9351a1cb4f32c
 drop 29: ok 58e0aa85b9cf4b96
 half 30: 31:43 expected ',' or ')'
-drop 30: 34:1 expected identifier
+drop 30: 34:1 unexpected '}': every { is already closed
 half 31: 32:53 expected ',' or ')'
 drop 31: 32:25 expected identifier
 half 32: 33:53 expected ',' or ']'
 drop 32: ok e68b3619e87ac425
 half 33: 34:53 expected an expression
 drop 33: 34:1 expected an expression
-half 34: 35:1 unexpected end of file, expected '}'
-drop 34: 36:36 expected ',' or ')'
+half 34: 31:84 expected '}': this { is never closed
+drop 34: 36:8 component belongs at the top level of the document, outside views, components and actions
 half 35: ok aa47e57557fff007
 drop 35: ok 5325bcb9cb073a4e
 half 36: 37:41 expected ',' or ')'
-drop 36: 40:1 expected identifier
+drop 36: 40:1 unexpected '}': every { is already closed
 half 37: 38:51 expected ',' or ')'
 drop 37: 38:25 expected identifier
 half 38: 39:49 expected an expression
 drop 38: ok e6da24490c00914a
 half 39: 40:47 expected ',' or ']'
 drop 39: 40:1 expected an expression
-half 40: 41:1 unexpected end of file, expected '}'
-drop 40: 42:34 expected ',' or ')'
+half 40: 37:80 expected '}': this { is never closed
+drop 40: 42:8 component belongs at the top level of the document, outside views, components and actions
 half 41: ok 2fd3f53a8fef2ddd
 drop 41: ok 9d86c0f02f3ca183
 half 42: 43:58 expected identifier
-drop 42: 45:1 expected identifier
+drop 42: 45:1 unexpected '}': every { is already closed
 half 43: 44:54 expected ',' or ')'
 drop 43: 44:21 expected identifier
 half 44: 45:29 expected an expression
 drop 44: 45:1 expected an expression
-half 45: 46:1 unexpected end of file, expected '}'
-drop 45: 47:42 expected ',' or ')'
+half 45: 43:115 expected '}': this { is never closed
+drop 45: 47:8 component belongs at the top level of the document, outside views, components and actions
 half 46: ok b46e1bb838be20ce
 drop 46: ok 62b81daa95c6aace
 half 47: 48:57 unterminated string
-drop 47: 51:1 expected identifier
+drop 47: 51:1 unexpected '}': every { is already closed
 half 48: 49:52 expected ',' or ')'
 drop 48: 49:25 expected identifier
 half 49: 50:58 expected ',' or ']'
 drop 49: ok f060a7944acfde8c
 half 50: 51:57 expected ',' or ')'
 drop 50: 51:1 expected an expression
-half 51: 52:1 unexpected end of file, expected '}'
-drop 51: 53:35 expected ',' or ')'
+half 51: 48:114 expected '}': this { is never closed
+drop 51: 53:8 component belongs at the top level of the document, outside views, components and actions
 half 52: ok 678826d6ac8804ff
 drop 52: ok 640f165f2f5071e9
 half 53: 54:46 expected ',' or ')'
-drop 53: 55:1 expected identifier
+drop 53: 55:1 unexpected '}': every { is already closed
 half 54: 55:47 expected an expression
 drop 54: ok b43b9660878a4605
-half 55: 56:1 unexpected end of file, expected '}'
-drop 55: 57:33 expected ',' or ')'
+half 55: 54:90 expected '}': this { is never closed
+drop 55: 57:8 component belongs at the top level of the document, outside views, components and actions
 half 56: ok 50f8945f17125de5
 drop 56: ok 89025dc05b434c6
 half 57: 58:42 expected ',' or ')'
-drop 57: 61:1 expected identifier
+drop 57: 61:1 unexpected '}': every { is already closed
 half 58: 59:54 expected ',' or ')'
 drop 58: 59:25 expected identifier
 half 59: 60:51 expected an expression
 drop 59: ok c5f6876b9f726b75
 half 60: 61:50 expected ',' or ')'
 drop 60: 61:1 expected an expression
-half 61: 62:1 unexpected end of file, expected '}'
-drop 61: 62:1 unexpected end of file, expected '}'
+half 61: 58:82 expected '}': this { is never closed
+drop 61: 58:82 expected '}': this { is never closed
 half 62: ok 1a4cb3bc1c452f71
 drop 62: ok 1a4cb3bc1c452f71

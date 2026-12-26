@@ -162,6 +162,10 @@ pub struct SwipeSamples {
 }
 
 impl SwipeSamples {
+    pub fn clear(&mut self) {
+        self.samples.clear();
+    }
+
     pub fn translation(&self) -> f64 {
         self.samples.last().map_or(0., |s| s.1)
     }

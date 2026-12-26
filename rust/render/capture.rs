@@ -1,0 +1,138 @@
+use super::{Damage, Error, Input, Presenter, Revision, Surface, media, text};
+use gpui::{
+    AnyWindowHandle, AppContext, Context, IntoElement, Render, Styled, TestAppContext, Window,
+    canvas, px, size,
+};
+use std::{cell::RefCell, rc::Rc};
+
+struct Page(Rc<RefCell<Presenter>>);
+
+impl Render for Page {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let presenter = self.0.clone();
+        canvas(
+            |_, _, _| (),
+            move |_, _, window, app| presenter.borrow_mut().paint(window, app),
+        )
+        .size_full()
+    }
+}
+
+pub struct Capture {
+    context: TestAppContext,
+    handle: Option<AnyWindowHandle>,
+    presenter: Rc<RefCell<Presenter>>,
+    surface: Surface,
+}
+
+impl Capture {
+    pub fn open(width: f32, height: f32, scale: f32) -> Result<Self, Error> {
+        let surface = Surface {
+            width,
+            height,
+            scale,
+            effects: false,
+        };
+        surface.validate()?;
+        let context = crate::desktop::window::capture_context();
+        text::install(Rc::new(gpui::WindowTextSystem::new(
+            context.text_system().clone(),
+        )));
+        Ok(Self {
+            context,
+            handle: None,
+            presenter: Rc::new(RefCell::new(Presenter::default())),
+            surface,
+        })
+    }
+
+    fn first_draw(
+        &mut self,
+        revision: Revision,
+        input: Input<'_>,
+    ) -> Result<AnyWindowHandle, Error> {
+        let presenter = self.presenter.clone();
+        let surface = self.surface;
+        let mut result = Ok(());
+        let handle = self
+            .context
+            .open_headless_window(
+                size(px(surface.width), px(surface.height)),
+                |window, app| {
+                    text::install(window.text_system().clone());
+                    let initial = Surface {
+                        scale: window.scale_factor(),
+                        ..surface
+                    };
+                    result = presenter
+                        .borrow_mut()
+                        .update(initial, revision, input)
+                        .map(|_| ());
+                    app.new(|_| Page(presenter))
+                },
+            )
+            .map_err(|_| Error::Surface)?
+            .into();
+        self.handle = Some(handle);
+        self.context
+            .platform()
+            .window(handle)
+            .ok_or(Error::Surface)?
+            .simulate_scale_factor_change(surface.scale);
+        result?;
+        Ok(handle)
+    }
+
+    pub fn render<'a>(
+        &mut self,
+        revision: Revision,
+        input: impl Into<Input<'a>>,
+    ) -> Result<Option<image::RgbaImage>, Error> {
+        if self.presenter.borrow().last == Some((self.surface, revision)) {
+            return Ok(None);
+        }
+        let input = input.into();
+        let first = self.handle.is_none();
+        let handle = match self.handle {
+            Some(handle) => handle,
+            None => self.first_draw(revision, input)?,
+        };
+        let damage = self
+            .context
+            .update_window(handle, |_, window, app| {
+                text::install(window.text_system().clone());
+                media::sweep(app, window);
+                let damage = self
+                    .presenter
+                    .borrow_mut()
+                    .update(self.surface, revision, input);
+                media::read_asked();
+                damage
+            })
+            .map_err(|_| Error::Surface)??;
+        if !first && damage == Damage::None {
+            return Ok(None);
+        }
+        self.expose().map(Some)
+    }
+
+    pub fn expose(&mut self) -> Result<image::RgbaImage, Error> {
+        let image = self
+            .context
+            .update_window(self.handle.ok_or(Error::Surface)?, |_, window, app| {
+                text::install(window.text_system().clone());
+                window.refresh();
+                window.draw(app).clear(app);
+                window.render_to_image()
+            })
+            .map_err(|_| Error::Surface)?
+            .map_err(|_| Error::Surface)?;
+        let extent = image.size();
+        let mut bytes = image.into_bytes();
+        for p in bytes.chunks_exact_mut(4) {
+            p.swap(0, 2);
+        }
+        image::RgbaImage::from_raw(extent.width.0 as u32, extent.height.0 as u32, bytes)
+            .ok_or(Error::Surface)
+    }
+}

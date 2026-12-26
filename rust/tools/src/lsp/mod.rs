@@ -1,3 +1,4 @@
+mod completion;
 mod diagnostics;
 pub mod frames;
 pub mod names;

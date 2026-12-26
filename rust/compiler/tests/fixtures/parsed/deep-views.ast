@@ -1,15 +1,15 @@
 error 6:1149 nesting deeper than 128 levels
-half 0: 1:170 unexpected end of file, expected '}'
+half 0: 1:161 expected '}': this { is never closed
 drop 0: 5:1149 nesting deeper than 128 levels
-half 1: 2:335 unexpected end of file, expected '}'
+half 1: 2:332 expected '}': this { is never closed
 drop 1: 5:1149 nesting deeper than 128 levels
-half 2: 3:352 unexpected end of file, expected '}'
+half 2: 3:350 expected '}': this { is never closed
 drop 2: 5:1149 nesting deeper than 128 levels
-half 3: 4:357 unexpected end of file, expected '}'
+half 3: 4:350 expected '}': this { is never closed
 drop 3: 5:1149 nesting deeper than 128 levels
-half 4: 5:665 unexpected end of file, expected '}'
+half 4: 5:656 expected '}': this { is never closed
 drop 4: 5:1149 nesting deeper than 128 levels
-half 5: 6:704 unexpected end of file, expected '}'
+half 5: 6:701 expected '}': this { is never closed
 drop 5: 6:1153 nesting deeper than 128 levels
 half 6: 6:1149 nesting deeper than 128 levels
 drop 6: 6:1149 nesting deeper than 128 levels

@@ -13,7 +13,6 @@ mod number;
 mod ops;
 mod prune;
 mod record;
-mod regex;
 mod standard;
 mod value;
 mod view;
@@ -39,11 +38,12 @@ pub mod formatter;
 mod lexer;
 pub mod libraries;
 mod parser;
+pub mod shader;
 pub mod syntax;
 mod text;
 
 pub use codegen::{Compiled, ModuleSource, Prelude, Resolver};
-pub use error::{CompileError, excerpt};
+pub use error::{CompileError, Edit, Fix, excerpt};
 pub use lexer::{Lexer, Token, TokenKind};
 pub use parser::{Parser, parse, syntax_errors};
 pub use text::utf16_column;
@@ -80,9 +80,24 @@ pub fn contract(source: &str, options: &Options) -> Result<contract::Contract, C
 }
 
 pub fn compile(source: &str, options: &Options) -> Result<Compiled, CompileError> {
-    codegen::compile(source, options, false)
+    codegen::compile(source, options, false, None)
 }
 
 pub fn compile_with_performance_checks(source: &str, options: &Options) -> Result<Compiled, CompileError> {
-    codegen::compile(source, options, true)
+    codegen::compile(source, options, true, None)
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ThemeVocabulary {
+    pub colors: std::collections::BTreeSet<String>,
+    pub fonts: std::collections::BTreeSet<String>,
+}
+
+pub fn compile_with_theme(
+    source: &str,
+    options: &Options,
+    theme: &ThemeVocabulary,
+    performance_checks: bool,
+) -> Result<Compiled, CompileError> {
+    codegen::compile(source, options, performance_checks, Some(theme))
 }

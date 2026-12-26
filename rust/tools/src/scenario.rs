@@ -1,5 +1,5 @@
 use crate::{Record, Value, files, fixture, json, protocol::Fields};
-use loom_compiler::{Document, Lexer, Parser, UnaryOp, libraries::Libraries, syntax::Expr};
+use loom_compiler::{Document, Lexer, Parser, libraries::Libraries, syntax::Expr};
 use std::{collections::BTreeMap, fs, path::Path};
 
 #[derive(Clone, Debug, Default)]
@@ -195,7 +195,7 @@ impl Scenario {
         }
         Ok(())
     }
-    fn apply(&mut self, input: &Record) -> Result<(), String> {
+    pub(crate) fn apply(&mut self, input: &Record) -> Result<(), String> {
         for (k, _) in input.iter() {
             if !matches!(
                 k.as_ref(),
@@ -406,37 +406,6 @@ impl Scenarios {
 }
 
 fn constant(expr: &Expr) -> Result<Value, String> {
-    match expr {
-        Expr::Literal(v) => Ok(v.clone()),
-        Expr::EnumCase(key) => Ok(Value::string(key)),
-        Expr::List(args) => Ok(Value::list(
-            args.iter().map(constant).collect::<Result<_, _>>()?,
-        )),
-        Expr::Record(fields) => {
-            let mut r = Record::empty();
-            for (k, v) in fields {
-                r.set(k, constant(v)?)
-            }
-            Ok(Value::Record(r))
-        }
-        Expr::Interpolation(parts) => {
-            let mut s = String::new();
-            for p in parts {
-                s.push_str(&constant(p)?.text())
-            }
-            Ok(Value::string(&s))
-        }
-        Expr::Unary(UnaryOp::Neg, v) => match constant(v)? {
-            Value::Int(i) => Ok(Value::Int(i.wrapping_neg())),
-            Value::Double(n) => Ok(Value::Double(-n)),
-            _ => Err("expected a number".into()),
-        },
-        Expr::Unary(UnaryOp::Not, v) => Ok(Value::Bool(!constant(v)?.is_truthy())),
-        Expr::Ternary(test, a, b) => constant(if constant(test)?.is_truthy() { a } else { b }),
-        Expr::Ident(n, loc) | Expr::Binding(n, loc) | Expr::Call(n, _, loc) => Err(format!(
-            "{}:{}: expected a constant, got {n}",
-            loc.line, loc.column
-        )),
-        _ => Err("expected a constant".into()),
-    }
+    use crate::runner::expression::{Constant, evaluate};
+    evaluate(expr, &Constant)
 }

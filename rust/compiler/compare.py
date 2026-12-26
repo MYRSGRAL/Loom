@@ -80,11 +80,14 @@ def main():
     parser.add_argument("--rust", required=True, type=Path)
     parser.add_argument("--telegram", type=Path)
     parser.add_argument("--out", type=Path)
+    parser.add_argument("--host-modules", type=Path, help="Mirror modules registered by the Swift host without loading its prelude")
     parser.add_argument("--dump", action="store_true")
     parser.add_argument("--generated", action="store_true")
     parser.add_argument("--standalone", action="store_true")
     parser.add_argument("paths", type=Path, nargs="*")
     args = parser.parse_args()
+    if args.host_modules and args.telegram:
+        parser.error("--telegram already supplies the host modules")
     paths = [p.resolve() for p in args.paths] or (screens(args.telegram) if args.telegram else [])
     if args.standalone:
         if args.telegram:
@@ -101,7 +104,7 @@ def main():
         (out / "inputs.json").write_text(json.dumps([str(p) for p in paths]))
         swift, rust = out / "swift", out / "rust"
         reference(args.swift, swift, paths, args.telegram, args.dump)
-        modules = args.telegram / "packages/LoomTelegram/Sources/LoomTelegram/Resources/modules" if args.telegram else "-"
+        modules = args.telegram / "packages/LoomTelegram/Sources/LoomTelegram/Resources/modules" if args.telegram else (args.host_modules or "-")
         command = [args.rust, rust, swift / "profile" if args.telegram else "-", modules]
         env = os.environ.copy()
         env.pop("LOOM_DUMP", None)

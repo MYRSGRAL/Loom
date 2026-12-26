@@ -84,7 +84,7 @@ func "clips" ["s"] (rec [("flap" (? (field (id "s" 80:26@6390) "landed" 80:28@63
 func "feeler" ["b" "seconds"] (call "v.madd" 82:27@6534 [(field (id "b" 82:34@6541) "position" 82:36@6543) (field (id "b" 82:46@6553) "velocity" 82:48@6555) (id "seconds" 82:58@6565)]) 82:6@6513
 func "autopilot" ["cfg" "s" "b" "target" "hit" "landing"] (? (id "rotor" 103:12@7633) (rec [("pitch" (call "v.clamp1" 104:21@7659 [(mul (call "v.dot" 104:30@7668 [(id "to" 104:36@7674) (id "fwdAxis" 104:40@7678)]) (lit double 3fd0000000000000))])) ("roll" (call "v.clamp1" 104:66@7704 [(mul (call "v.dot" 104:75@7713 [(id "to" 104:81@7719) (id "rightAxis" 104:85@7723)]) (lit double 3fd0000000000000))])) ("yaw" (call "v.clamp1" 104:112@7750 [(mul (neg (id "err" 104:122@7760)) (lit int 2))])) ("throttle" (call "v.clamp1" 104:144@7782 [(sub (mul (index (id "to" 104:153@7791) (lit int 1)) (lit double 3fe0000000000000)) (mul (index (field (id "b" 104:167@7805) "velocity" 104:169@7807) (lit int 1)) (lit double 3fe0000000000000)))])) ("flap" (lit int 0)) ("arrived" (id "arrived" 104:211@7849)) ("flare" (lit false))]) (rec [("pitch" (id "pitch" 105:21@7894)) ("roll" (? (id "close" 105:36@7909) (call "v.clamp1" 105:44@7917 [(mul (neg (id "err" 105:54@7927)) (lit double 3fe0000000000000))]) (call "v.clamp1" 105:67@7940 [(mul (neg (id "err" 105:77@7950)) (lit double 3ff8000000000000))]))) ("yaw" (lit int 0)) ("throttle" (? (eq (field (id "cfg" 105:111@7984) "kind" 105:115@7988) (lit str "plane")) (? (id "close" 105:134@8007) (lit double 3fc999999999999a) (lit double 3fe999999999999a)) (lit int 0))) ("flap" (? (id "flap" 105:166@8039) (lit int 1) (lit int 0))) ("arrived" (id "arrived" 105:191@8064)) ("flare" (id "close" 105:209@8082)) ("hover" (? (id "hover" 105:225@8098) (lit int 1) (lit int 0))) ("hoverVelocity" (call "v.scale" 105:257@8130 [(call "v.norm" 105:265@8138 [(id "to" 105:272@8145)]) (call "min" 105:277@8150 [(lit int 3) (mul (id "dist" 105:284@8157) (lit double 3ff8000000000000))])]))])) 84:6@6580
 half 0: ok 5c6eb03252334cc0
-drop 0: ok b7a34460ab41156b
+drop 0: ok 4e526964a138622e
 half 1: ok a5d33b8f8e620465
 drop 1: ok ed4dccd9052c7b0c
 half 2: 3:127 expected an expression
@@ -119,30 +119,30 @@ half 16: ok 12c5890d40f2a133
 drop 16: ok 1d39d78598f3288f
 half 17: ok 9ceafb84c22fede8
 drop 17: 20:17 expected identifier
-half 18: 19:18 unexpected end of file in action
+half 18: 18:32 expected '}': this { is never closed
 drop 18: ok 4262a4911db773db
 half 19: 20:30 expected an expression
 drop 19: ok e8e3b0c9644902cc
 half 20: 21:40 expected ',' or ')'
 drop 20: ok a68a4073b9b3fcc4
-half 21: 22:1 unexpected end of file in action
-drop 21: 23:6 expected an assignment
+half 21: 18:32 expected '}': this { is never closed
+drop 21: 18:32 expected '}': this { is never closed
 half 22: ok d8855f67347694ea
 drop 22: ok a33a7fea3d529dd6
 half 23: 24:23 expected ',' or ')'
-drop 23: 29:1 expected identifier
+drop 23: 29:1 unexpected '}': every { is already closed
 half 24: 25:21 expected identifier
 drop 24: ok 1986abef1896761c
 half 25: 26:32 expected an expression
 drop 25: ok 671b3a16880ce29c
 half 26: 27:42 expected ',' or ')'
 drop 26: ok a7ae0e7fe0620b9a
-half 27: 28:23 unexpected end of file in action
+half 27: 24:45 expected '}': this { is never closed
 drop 27: ok 6a4896eab86271fc
 half 28: 29:21 expected ',' or ')'
 drop 28: ok ab0d075b0e3ac735
-half 29: 30:1 unexpected end of file in action
-drop 29: 31:6 expected an assignment
+half 29: 24:45 expected '}': this { is never closed
+drop 29: 24:45 expected '}': this { is never closed
 half 30: ok 1ad5f085d861472
 drop 30: ok 4fd42d345720d84d
 half 31: 32:32 expected ',' or ')'
@@ -151,7 +151,7 @@ half 32: ok 29be32ff163ec978
 drop 32: ok 107754244e7de669
 half 33: 34:27 expected ',' or ')'
 drop 33: 74:12 expected identifier
-half 34: 35:18 unexpected end of file in action
+half 34: 34:52 expected '}': this { is never closed
 drop 34: ok ce66454256e25f0a
 half 35: 36:9 expected an assignment
 drop 35: ok 51b62f6bf08947af
@@ -159,7 +159,7 @@ half 36: 37:9 expected an assignment
 drop 36: ok 7a4921e46830a79
 half 37: 38:9 expected an assignment
 drop 37: ok df6d8798cb9daace
-half 38: 39:19 unexpected end of file in action
+half 38: 34:52 expected '}': this { is never closed
 drop 38: ok df8bdf400fb70d59
 half 39: 40:9 expected an assignment
 drop 39: ok f29c365cf3c3035
@@ -171,11 +171,11 @@ half 42: 43:50 expected ')'
 drop 42: ok f6fbe24a947759fd
 half 43: 44:46 expected ')'
 drop 43: ok 6790107c4396fe4b
-half 44: 45:23 unexpected end of file in action
+half 44: 34:52 expected '}': this { is never closed
 drop 44: ok 18d7bc160e49d094
 half 45: 46:30 expected ',' or ')'
 drop 45: ok d48489c9151e6591
-half 46: 47:17 unexpected end of file in action
+half 46: 34:52 expected '}': this { is never closed
 drop 46: ok 6a37f3c695b6ab96
 half 47: 48:9 expected an assignment
 drop 47: ok 8becbf564998dfe4
@@ -183,15 +183,15 @@ half 48: 49:19 expected an expression
 drop 48: ok 759a397dcd9bfc7e
 half 49: 50:26 expected an expression
 drop 49: ok f96e0e6b575f9b32
-half 50: 51:71 unexpected end of file in action
+half 50: 34:52 expected '}': this { is never closed
 drop 50: ok 51ef56f0c8e18f5
-half 51: 52:36 unexpected end of file in action
+half 51: 34:52 expected '}': this { is never closed
 drop 51: ok 2f26ae6b8d665fc7
-half 52: 53:23 unexpected end of file in action
+half 52: 34:52 expected '}': this { is never closed
 drop 52: ok 9b25738aec322cd2
 half 53: 54:50 unexpected character '&'
 drop 53: ok ffc2afd67993bc8d
-half 54: 55:27 unexpected end of file in action
+half 54: 34:52 expected '}': this { is never closed
 drop 54: ok 85a948e9ffc39aec
 half 55: 56:51 expected an expression
 drop 55: ok 1156a1a50f896135
@@ -199,7 +199,7 @@ half 56: 57:50 expected an expression
 drop 56: ok cd9a56a68a345327
 half 57: 58:58 expected an expression
 drop 57: ok 80b7647037113121
-half 58: 59:31 unexpected end of file in action
+half 58: 34:52 expected '}': this { is never closed
 drop 58: ok eee9fcefb1ba4023
 half 59: 60:76 expected an expression
 drop 59: ok 93c8aa6f68a85915
@@ -209,13 +209,13 @@ half 61: 62:49 expected ':'
 drop 61: ok d27886d98aad0c08
 half 62: 63:64 expected ':'
 drop 62: ok 54ed870cb6fe4122
-half 63: 64:19 unexpected end of file in action
+half 63: 34:52 expected '}': this { is never closed
 drop 63: ok 8e8f3e6bca35bbe
 half 64: 65:100 expected ',' or ')'
 drop 64: ok 952f4fd25034482c
 half 65: 66:118 expected ')'
 drop 65: ok 91de06a3ec71adcd
-half 66: 67:55 unexpected end of file in action
+half 66: 34:52 expected '}': this { is never closed
 drop 66: ok 18d8fe1ebe4b1399
 half 67: 68:47 expected an expression
 drop 67: ok bc3935f62973593
@@ -237,8 +237,8 @@ half 75: 76:52 expected ',' or ')'
 drop 75: ok ad480b6702122f9d
 half 76: 77:60 unterminated string
 drop 76: 77:1 expected an expression
-half 77: 78:1 unexpected end of file in action
-drop 77: 79:6 expected an assignment
+half 77: 34:52 expected '}': this { is never closed
+drop 77: 34:52 expected '}': this { is never closed
 half 78: ok 169b23f6f691f51e
 drop 78: ok 1eecdc2c94d70be3
 half 79: 80:71 expected ',' or ']'
@@ -251,7 +251,7 @@ half 82: ok 6d4cef0edf2b6ece
 drop 82: ok 44984597bc4721c2
 half 83: 84:25 expected ',' or ')'
 drop 83: 103:9 expected identifier
-half 84: 85:18 unexpected end of file in action
+half 84: 84:49 expected '}': this { is never closed
 drop 84: ok 9649f6b25b84d6a8
 half 85: 86:20 expected an expression
 drop 85: ok 1cf37d920eb169ad
@@ -261,9 +261,9 @@ half 87: 88:41 expected an expression
 drop 87: ok 2cf1ecb2d15e8901
 half 88: 89:29 expected ',' or ')'
 drop 88: ok e9d14e38d4099c55
-half 89: 90:20 unexpected end of file in action
+half 89: 84:49 expected '}': this { is never closed
 drop 89: ok 682a61d85b9c27a5
-half 90: 91:27 unexpected end of file in action
+half 90: 84:49 expected '}': this { is never closed
 drop 90: ok e841c9f8498cd4cd
 half 91: 92:17 expected an expression
 drop 91: ok 8392ad05b1c740d5
@@ -275,7 +275,7 @@ half 94: 95:28 expected an expression
 drop 94: ok 371e540905828da0
 half 95: 96:37 expected an expression
 drop 95: ok 871992a97694e8d9
-half 96: 97:19 unexpected end of file in action
+half 96: 84:49 expected '}': this { is never closed
 drop 96: ok 3ec16b9d550a143
 half 97: 98:56 expected ',' or ')'
 drop 97: ok 20493e01e6ccd231
@@ -283,9 +283,9 @@ half 98: 99:68 expected ':'
 drop 98: ok e4bdbf419e0d84ab
 half 99: 100:33 expected ':'
 drop 99: ok 3065e7c02e19b90c
-half 100: 101:22 unexpected end of file in action
+half 100: 84:49 expected '}': this { is never closed
 drop 100: ok 13c70f901071273d
-half 101: 102:22 unexpected end of file in action
+half 101: 84:49 expected '}': this { is never closed
 drop 101: ok 65f4d7d46a1ebf3a
 half 102: 103:9 expected an assignment
 drop 102: ok f347f44f40079a29
@@ -293,7 +293,7 @@ half 103: 104:118 expected ',' or ']'
 drop 103: 104:9 expected identifier
 half 104: 105:149 expected ')'
 drop 104: 105:1 expected ':'
-half 105: 106:1 unexpected end of file in action
-drop 105: 106:1 unexpected end of file in action
+half 105: 84:49 expected '}': this { is never closed
+drop 105: 84:49 expected '}': this { is never closed
 half 106: ok c7234eef9f608c35
 drop 106: ok c7234eef9f608c35

@@ -13,6 +13,7 @@ struct Section {
 }
 
 pub struct Prelude {
+    pub(super) modules: super::modules::ModuleCache,
     sections: Vec<Section>,
     owners: HashMap<String, usize>,
     references: HashMap<String, Vec<String>>,
@@ -95,7 +96,7 @@ impl Prelude {
             section.dependencies = dependencies.into_iter().collect();
         }
         sections[0].ast(0)?;
-        Ok(Self { sections, owners, references })
+        Ok(Self { sections, owners, references, modules: Default::default() })
     }
 
     pub(super) fn resolve(&self, source: &str, modules: &[String]) -> Result<FileAst> {
@@ -127,6 +128,10 @@ impl Prelude {
         for id in selected {
             let file = self.sections[id].ast(id)?;
             result.components.extend(file.components.clone());
+            for shader in &file.shaders {
+                result.shaders.retain(|other| other.name != shader.name);
+                result.shaders.push(shader.clone());
+            }
             result.types.extend(file.types.clone());
             result.state.extend(file.state.iter().filter(|s| file.constant_names.contains(&s.0)).cloned());
             for function in &file.functions {

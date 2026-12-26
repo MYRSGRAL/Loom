@@ -225,8 +225,18 @@ fn view(v: &View) -> String {
     }
 }
 
-fn labelled(a: &[(Option<String>, Expr)]) -> String {
-    format!("[{}]", a.iter().map(|(l, e)| format!("({} {})", name(l.as_ref()), expr(e))).collect::<Vec<_>>().join(" "))
+fn labelled(a: &[Arg]) -> String {
+    let args = a
+        .iter()
+        .map(|a| {
+            let value = match &a.value {
+                ArgValue::Expr(e) => expr(e),
+                ArgValue::Action(body) => format!("(action {})", block(body)),
+            };
+            format!("({} {value})", name(a.label.as_ref()))
+        })
+        .collect::<Vec<_>>();
+    format!("[{}]", args.join(" "))
 }
 
 fn typed(m: &BTreeMap<String, LoomType>) -> String {

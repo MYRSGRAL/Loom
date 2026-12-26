@@ -60,7 +60,7 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
         }
     }
     let profile = driver::Profile::load(profile, modules, prelude, &libraries)?;
-    let out = profile.document(input, dump, skip)?;
+    let out = profile.document(input, dump, skip, loom_compiler::Trust::App, true)?;
     eprint!("{}", out.stderr);
     if let (Some(path), Some(bytes)) = (output, out.bytes) {
         if path.canonicalize().ok() == Some(fs::canonicalize(input)?) {

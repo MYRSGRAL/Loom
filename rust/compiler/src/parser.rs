@@ -1,3 +1,4 @@
+mod braces;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{BinaryOp, Builtin, EachOp, TimerKind, UnaryOp, Value};
@@ -33,6 +34,33 @@ pub fn parse(source: &str) -> Result<FileAst> {
     Parser::new(tokens, false).file(false)
 }
 
+pub(crate) fn document(source: &str, lints: bool) -> Result<(FileAst, Vec<CompileError>)> {
+    let mut lexer = Lexer::new(source, 0, 1);
+    lexer.collect_warnings = lints;
+    let tokens = lexer.read_tokens(true)?;
+    let comment = lexer.unclosed_comment;
+    let mut warnings = lexer.warnings;
+    let mut parser = Parser::new(tokens, false);
+    parser.collect_warnings = lints;
+    let result = parser.file(false);
+    if let Some(at) = comment {
+        let hidden = match &result {
+            Ok(file) => file.roots.is_empty() && !crate::codegen::is_module(file),
+            Err(e) => parser.found_unclosed_brace || (e.line, e.column) >= (at.line, at.column),
+        };
+        if hidden {
+            return Err(Parser::error_at("unterminated comment", at));
+        }
+        if lints {
+            let mut warning = Parser::error_at("this /* has no */, so the rest of the document is a comment", at);
+            warning.strict = true;
+            warnings.push(warning);
+        }
+    }
+    warnings.append(&mut parser.warnings);
+    Ok((result?, warnings))
+}
+
 pub fn syntax_errors(source: &str, in_prelude: bool) -> Vec<CompileError> {
     let (tokens, errors) = Lexer::new(source, 0, 1).tokens_and_errors();
     let mut parser = Parser::new(tokens, false);
@@ -57,6 +85,9 @@ pub struct Parser {
     errors: Option<Vec<CompileError>>,
     environment_slots: Vec<(String, Location)>,
     return_chain_too_long: bool,
+    pub(crate) found_unclosed_brace: bool,
+    collect_warnings: bool,
+    warnings: Vec<CompileError>,
 }
 
 fn is_named(name: &str) -> bool {
@@ -85,13 +116,20 @@ impl Parser {
             errors: None,
             environment_slots: Vec::new(),
             return_chain_too_long: false,
+            found_unclosed_brace: false,
+            collect_warnings: false,
+            warnings: Vec::new(),
         }
     }
 
-    fn recover(&mut self, error: CompileError, start: usize, depth: usize) -> Result<()> {
+    fn recover(&mut self, mut error: CompileError, start: usize, depth: usize) -> Result<()> {
         let failed = self.p;
         let at_end = self.at_eof();
         let Some(errors) = &mut self.errors else { return Err(error) };
+        if at_end && self.found_unclosed_brace {
+            error.line = self.tokens[failed].loc.line;
+            error.column = self.tokens[failed].loc.column;
+        }
         if !at_end || errors.is_empty() {
             errors.push(error);
         }
@@ -346,9 +384,9 @@ impl Parser {
             self.next();
             let l = self.loc();
             let name = self.ident()?;
-            let args = self.labelled_args()?;
+            let args = self.arg_list()?;
             if f.voxels.iter().any(|v| v.name == name) {
-                return Err(self.error(format!("voxels {name} is declared twice")));
+                return Err(Self::error_at(format!("voxels {name} is declared twice"), l));
             }
             f.voxels.push(Asset { keyword: "voxels".into(), name, args, loc: l });
         } else if let Some(keyword) = self.current_ident().filter(|k| GAME_ASSETS.contains(k)).map(str::to_owned)
@@ -358,7 +396,7 @@ impl Parser {
             self.next();
             let l = self.loc();
             let name = self.ident()?;
-            let args = self.labelled_args()?;
+            let args = self.arg_list()?;
             if f.game_assets.iter().any(|a| a.keyword == keyword && a.name == name) {
                 return Err(self.error(format!("{keyword} {name} is declared twice")));
             }
@@ -427,6 +465,7 @@ impl Parser {
         } else if self.is_ident("shader") && self.peek_ident(1).is_some() {
             let mut l = self.loc();
             self.next();
+            let declaration = self.loc();
             let name = self.ident()?;
             let TokenKind::String(source) = &self.tok().kind else {
                 return Err(self.error(format!("expected \"\"\" Metal source \"\"\" after shader {name}")));
@@ -435,7 +474,7 @@ impl Parser {
             l.line = self.tok().content_line;
             self.next();
             if f.shaders.iter().any(|s| s.name == name) {
-                return Err(self.error(format!("shader {name} is declared twice")));
+                return Err(Self::error_at(format!("shader {name} is declared twice"), declaration));
             }
             f.shaders.push(Shader { name, source, loc: l });
         } else if self.is_ident("component") {
@@ -469,25 +508,18 @@ impl Parser {
                 self.expect(")")?;
             }
             let body = self.view_block()?;
-            f.components
-                .insert(name.clone(), std::rc::Rc::new(Component { name, params, body, param_types: annotations }));
+            f.components.insert(
+                name.clone(),
+                std::rc::Rc::new(Component { name, params, body, param_types: annotations, loc: declaration }),
+            );
         } else {
+            if self.is_symbol("}") {
+                return Err(self.surplus_brace());
+            }
             let root = self.view()?;
             f.roots.push(root);
         }
         Ok(())
-    }
-
-    fn labelled_args(&mut self) -> Result<Vec<(Option<String>, Expr)>> {
-        self.expect("(")?;
-        let mut args = Vec::new();
-        while !self.is_symbol(")") {
-            let label = self.take_label();
-            args.push((label, self.expr()?));
-            self.comma_or(")")?;
-        }
-        self.next();
-        Ok(args)
     }
 
     fn handler(&mut self, f: &mut FileAst, names: &mut BTreeSet<String>, exclusive: bool) -> Result<()> {
@@ -591,6 +623,7 @@ impl Parser {
         l: Location,
     ) -> Result<()> {
         let (saved_p, saved_depth) = (self.p, self.depth);
+        let warnings = self.warnings.len();
         let pure_failure = match self.pure_function_block() {
             Ok((bindings, body)) => {
                 if !bindings.is_empty() {
@@ -603,8 +636,10 @@ impl Parser {
             Err(failure) => failure,
         };
         (self.p, self.depth) = (saved_p, saved_depth);
+        self.warnings.truncate(warnings);
         let (action_body, action_failure) = match self.action_block() {
             Ok(body) => (Some(body), None),
+            Err(failure) if self.found_unclosed_brace => return Err(failure),
             Err(failure) => (None, Some(failure)),
         };
         if let Some(stmts) = action_body {
@@ -762,9 +797,7 @@ impl Parser {
         self.expect("{")?;
         let mut out = Vec::new();
         while !self.is_symbol("}") {
-            if self.at_eof() {
-                return Err(self.error("unexpected end of file, expected '}'"));
-            }
+            self.check_block_continues()?;
             let (start, depth) = (self.p, self.depth);
             match self.view() {
                 Ok(view) => out.push(view),
@@ -956,9 +989,7 @@ impl Parser {
         self.expect("{")?;
         let mut out = Vec::new();
         while !self.is_symbol("}") {
-            if self.at_eof() {
-                return Err(self.error("unexpected end of file in action"));
-            }
+            self.check_block_continues()?;
             let (start, depth) = (self.p, self.depth);
             match self.statement() {
                 Ok(statement) => out.push(statement),
@@ -1066,7 +1097,8 @@ impl Parser {
         if self.is_ident("await") {
             return self.await_statement(l);
         }
-        if self.is_ident("try") {
+        let mutates_variable = ["=", "+=", "-=", "*=", ".", "["].iter().any(|op| self.is_symbol_at(op, 1));
+        if self.is_ident("try") && !mutates_variable {
             return self.try_statement(l);
         }
         if self.is_ident("for") {
@@ -1078,10 +1110,10 @@ impl Parser {
         if self.is_qualified_call(0, true) {
             return self.host_statement(l);
         }
-        if self.is_ident("emit") || self.is_ident("send") {
+        if (self.is_ident("emit") || self.is_ident("send")) && !mutates_variable {
             return self.emit_statement();
         }
-        if self.is_ident("withAnimation") || self.is_ident("animate") {
+        if (self.is_ident("withAnimation") || self.is_ident("animate")) && !mutates_variable {
             return self.animate_statement();
         }
         if (self.is_ident("let") || self.is_ident("var"))
@@ -1305,26 +1337,6 @@ impl Parser {
                     let current = read(&name, &index, &field, l, field_location);
                     return Ok(store(name, index, field, Expr::Call("removeAt".into(), vec![current, e], l), l));
                 }
-                "move" => {
-                    let usage = format!("{target}.move takes from: and to:, as {target}.move(from: from, to: to)");
-                    self.expect("(")?;
-                    let mut ends = Vec::with_capacity(2);
-                    for label in ["from", "to"] {
-                        if !self.is_ident(label) {
-                            return Err(self.error(usage));
-                        }
-                        self.next();
-                        self.expect(":")?;
-                        ends.push(self.expr()?);
-                        if label == "from" {
-                            self.expect(",")?;
-                        }
-                    }
-                    self.expect(")")?;
-                    let current = read(&name, &index, &field, l, field_location);
-                    ends.insert(0, current);
-                    return Ok(store(name, index, field, Expr::Call("#moveAt".into(), ends, l), l));
-                }
                 _ => {
                     return Err(self.error(format!(
                         "unknown mutation .{method}(): {target} takes = value, += value, -= value, *= value, .toggle(), .append(value) or .remove(at: index)"
@@ -1443,22 +1455,23 @@ impl Parser {
             {
                 if self.is_symbol_at("(", 2) && is_named(&f) {
                     self.next();
+                    let call_location = self.loc();
                     self.next();
                     let mut args = vec![e];
-                    self.expect("(")?;
-                    while !self.is_symbol(")") {
-                        self.skip_label();
-                        args.push(self.expr()?);
-                        if self.is_symbol(",") {
-                            self.next();
-                        }
-                    }
-                    self.next();
-                    e = Expr::Call(f, args, self.loc());
+                    args.extend(self.call_args()?);
+                    e = Expr::Call(f, args, call_location);
                 } else {
                     self.next();
                     let field_location = self.loc();
                     self.next();
+                    if self.is_symbol("(") {
+                        return Err(Self::error_at(
+                            format!(
+                                "unknown function {f}: a value takes only functions of the standard library, as in name.upper()"
+                            ),
+                            field_location,
+                        ));
+                    }
                     e = match e {
                         Expr::Ident(name, l)
                             if name == "env" && matches!(f.as_str(), "rtl" | "reduceMotion" | "reduceTransparency") =>
@@ -1693,12 +1706,18 @@ impl Parser {
             } else {
                 let first = self.expr()?;
                 if self.is_symbol(":") {
+                    if !items.is_empty() {
+                        return Err(self.error("record fields cannot mix with list items"));
+                    }
                     self.next();
                     let key = record_key(first, self)?;
                     fields.push((key, self.expr()?));
                 } else {
                     if !spread_parts.is_empty() {
                         return Err(self.error("record spread entries need key: value"));
+                    }
+                    if !fields.is_empty() {
+                        return Err(self.error("record fields cannot mix with list items"));
                     }
                     items.push(first);
                 }
@@ -1799,7 +1818,9 @@ impl Parser {
                 segment += 1;
                 let mut lexer = Lexer::new(&code, start.offset, start.line);
                 lexer.col = start.column;
+                lexer.collect_warnings = self.collect_warnings;
                 let mut sub = Parser::new(lexer.tokens()?, false);
+                sub.collect_warnings = self.collect_warnings;
                 sub.imports = self.imports.clone();
                 sub.module_aliases = self.module_aliases.clone();
                 sub.enum_names = self.enum_names.clone();
@@ -1809,6 +1830,8 @@ impl Parser {
                 if !sub.at_eof() {
                     return Err(sub.error("bad interpolation"));
                 }
+                self.warnings.append(&mut lexer.warnings);
+                self.warnings.append(&mut sub.warnings);
                 self.environment_slots = sub.environment_slots;
                 code.clear();
                 in_code = false;

@@ -6,9 +6,14 @@ use crate::model::{ExprId, SlotId, Trust, Value};
 use crate::operations::binary;
 use crate::values::{Arena, Error, Result, Values};
 
+const CALL_DEPTH: usize = 32;
+const TAIL_DEPTH: usize = 96;
+const DEPTH_UNIT: usize = 128;
+
 pub(crate) struct Budget {
     deadline: Instant,
     work: usize,
+    action_floor: Option<usize>,
     expression: usize,
 }
 
@@ -17,14 +22,37 @@ impl Budget {
         Self {
             deadline: Instant::now() + Duration::from_secs(2),
             work: 4_000_000,
+            action_floor: None,
             expression: 0,
         }
     }
 
+    pub(crate) fn in_action(&self) -> bool {
+        self.action_floor.is_some()
+    }
+
+    pub(crate) fn begin_action(&mut self) {
+        self.action_floor = Some(self.work.saturating_sub(1_000_000));
+    }
+
+    pub(crate) fn end_action(&mut self) {
+        self.action_floor = None;
+    }
+
+    pub(crate) fn check_time(&self) -> Result<()> {
+        if Instant::now() > self.deadline {
+            return Err(Error::Limit("evaluation time"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn charge(&mut self, n: usize) -> Result<()> {
         self.work = self.work.checked_sub(n).ok_or(Error::Limit("frame work"))?;
-        if self.work % 256 < n && Instant::now() > self.deadline {
-            return Err(Error::Limit("evaluation time"));
+        if self.action_floor.is_some_and(|floor| self.work < floor) {
+            return Err(Error::Limit("action work"));
+        }
+        if self.work % 256 < n {
+            self.check_time()?;
         }
         Ok(())
     }
@@ -77,23 +105,166 @@ impl Machine<'_, '_> {
         }
     }
 
-    fn run(&mut self, expr: ExprId, outer: &[Value], depth: usize) -> Result<Value> {
+    fn environment_calls(
+        &mut self,
+        code: &[Instruction],
+        pc: &mut usize,
+        base: usize,
+        locals: &[Value],
+        op: u8,
+        start: usize,
+    ) -> Result<()> {
+        use crate::builtins::batch::{Request, evaluate};
         use Instruction::*;
-        if depth > 32 {
-            return Err(Error::Limit("call depth"));
+        let mut env = self
+            .hosts
+            .environment
+            .as_deref()
+            .ok_or(Error::InvalidReference)?;
+        let mut calls = vec![(op, start..self.stack.len())];
+        while calls.len() < 256 {
+            let mut end = *pc;
+            while matches!(code.get(end), Some(Push(_) | Slot(_) | Local(_))) {
+                end += 1;
+            }
+            let Some(&Call(next, arity)) = code.get(end) else {
+                break;
+            };
+            let argc = end - *pc;
+            if argc != arity as usize
+                || !env.handles(next)
+                || start - base + calls.len() + argc > 256
+            {
+                break;
+            }
+            self.budget.instruction(1 + argc)?;
+            let offset = self.stack.len();
+            for arg in &code[*pc..end] {
+                self.stack.push(match *arg {
+                    Push(value) => value,
+                    Slot(slot) => {
+                        self.reads.push(slot);
+                        *self
+                            .slots
+                            .get(slot.0 as usize)
+                            .ok_or(Error::InvalidReference)?
+                    }
+                    Local(i) => locals.get(i as usize).copied().unwrap_or(Value::Null),
+                    _ => return Err(Error::InvalidReference),
+                });
+            }
+            self.budget
+                .instruction(builtins::cost(self.values(), next, &self.stack[offset..])?)?;
+            calls.push((next, offset..self.stack.len()));
+            *pc = end + 1;
         }
+        let requests: Vec<_> = calls
+            .into_iter()
+            .map(|(opcode, range)| Request {
+                opcode,
+                arguments: &self.stack[range],
+            })
+            .collect();
+        let mut output = Vec::new();
+        evaluate(
+            &self.document.constants,
+            self.arena,
+            &requests,
+            &mut env,
+            &mut output,
+        )?;
+        self.stack.truncate(start);
+        self.stack.extend(output);
+        Ok(())
+    }
+
+    fn text_builtin(&mut self, opcode: u8, arguments: &[Value]) -> Result<Value> {
+        let constants = &self.document.constants;
+        if let Some(mut env) = self
+            .hosts
+            .environment
+            .as_deref()
+            .filter(|e| e.handles(opcode))
+        {
+            let mut out = Vec::new();
+            builtins::batch::evaluate(
+                constants,
+                self.arena,
+                &[builtins::batch::Request { opcode, arguments }],
+                &mut env,
+                &mut out,
+            )?;
+            return out.pop().ok_or(Error::InvalidReference);
+        }
+        crate::builtin_table::call(constants, self.arena, opcode, arguments)
+    }
+
+    fn text_index(
+        &mut self,
+        source: Value,
+        id: crate::model::StringId,
+        index: Value,
+    ) -> Result<Value> {
+        let bytes = self.values().string(id)?.len();
+        self.budget.instruction(bytes >> 5)?;
+        let Some(i) = self
+            .values()
+            .integer(index)
+            .filter(|&i| i >= 0 && i < bytes as i64)
+        else {
+            return Ok(Value::Null);
+        };
+        let part = self.text_builtin(31, &[source, Value::Int(i), Value::Int(i + 1)])?;
+        Ok(match part {
+            Value::String(k) if !self.values().string(k)?.is_empty() => part,
+            _ => Value::Null,
+        })
+    }
+
+    fn literal(&mut self, value: Value) -> Result<Value> {
+        let nodes = self.values().consumed(value)?;
+        self.budget.instruction(nodes >> 4)?;
+        Ok(if nodes > crate::values::VALUE_NODES {
+            Value::Null
+        } else {
+            value
+        })
+    }
+
+    fn value_cost(&self, value: Value, full: bool) -> Result<usize> {
+        let n = match value {
+            Value::List(items) => items.count as usize,
+            Value::Record(id) => self.values().record(id)?.0.len(),
+            Value::String(id) => return Ok(self.values().string(id)?.len() >> 5),
+            Value::Spans(id) => {
+                let v = self.values();
+                let spans = v.spans(id)?;
+                if spans.plain {
+                    usize::from(!v.string(spans.text)?.is_empty())
+                } else {
+                    spans.runs.len()
+                }
+            }
+            _ => 0,
+        };
+        Ok(if full { n } else { n >> 4 })
+    }
+
+    fn run(&mut self, expr: ExprId, outer: &[Value], mut depth: usize) -> Result<Value> {
+        use Instruction::*;
         let doc = self.document;
         let program = &doc.program;
         let range = program
             .expressions
             .get(expr.0 as usize)
             .ok_or(Error::InvalidReference)?;
-        let code = range
+        let mut code = range
             .slice(&program.instructions)
             .ok_or(Error::InvalidReference)?;
         let base = self.stack.len();
         let mut locals = std::borrow::Cow::Borrowed(outer);
         let mut frame = false;
+        let mut returns = 0usize;
         let mut pc = 0;
         while let Some(instr) = code.get(pc) {
             self.budget.instruction(1)?;
@@ -113,8 +284,16 @@ impl Machine<'_, '_> {
                 Local(id) => locals.get(id as usize).copied().unwrap_or(Value::Null),
                 Field(id) => {
                     let v = self.pop(base);
+                    if matches!(v, Value::String(_)) {
+                        self.budget.instruction(self.value_cost(v, false)?)?;
+                    }
                     let field = doc.constants.string(id).ok_or(Error::InvalidReference)?;
-                    self.values().lookup(v, field)?
+                    match (v, field) {
+                        (Value::String(_), "upper") => self.text_builtin(2, &[v])?,
+                        (Value::String(_), "lower") => self.text_builtin(3, &[v])?,
+                        (Value::String(_), "count") => self.text_builtin(0, &[v])?,
+                        _ => self.values().lookup(v, field)?,
+                    }
                 }
                 Index => {
                     let index = self.pop(base);
@@ -130,7 +309,7 @@ impl Machine<'_, '_> {
                                 .unwrap_or(Value::Null)
                         }
                         Value::Record(_) => v.lookup(source, &v.text(index)?)?,
-                        Value::String(_) => return Err(Error::Unsupported("grapheme index")),
+                        Value::String(id) => self.text_index(source, id, index)?,
                         _ => Value::Null,
                     }
                 }
@@ -145,6 +324,14 @@ impl Machine<'_, '_> {
                 Binary(op) => {
                     let b = self.pop(base);
                     let a = self.pop(base);
+                    if (5..=10).contains(&op)
+                        || (op == 0
+                            && !matches!(a, Value::String(_))
+                            && !matches!(b, Value::String(_)))
+                    {
+                        self.budget
+                            .instruction(self.value_cost(a, false)? + self.value_cost(b, false)?)?;
+                    }
                     binary(&doc.constants, self.arena, op, a, b)?
                 }
                 Jump(target) => {
@@ -171,6 +358,15 @@ impl Machine<'_, '_> {
                     let args = &self.stack[start..];
                     self.budget
                         .instruction(builtins::cost(self.values(), op, args)?)?;
+                    if self
+                        .hosts
+                        .environment
+                        .as_ref()
+                        .is_some_and(|env| env.handles(op))
+                    {
+                        self.environment_calls(code, &mut pc, base, &locals, op, start)?;
+                        continue;
+                    }
                     let value = crate::builtin_table::call(&doc.constants, self.arena, op, args)?;
                     self.stack.truncate(start);
                     value
@@ -179,7 +375,8 @@ impl Machine<'_, '_> {
                     let start = base.max(self.stack.len().saturating_sub(n as usize));
                     let args = &self.stack[start..];
                     let value = if matches!(instr, List(_)) {
-                        self.arena.list(args)?
+                        let list = self.arena.list(args)?;
+                        self.literal(list)?
                     } else if let Some(text) = builtins::join(self.values(), args, "")? {
                         self.budget.instruction(text.len() >> 5)?;
                         self.arena.string(text)?
@@ -201,7 +398,7 @@ impl Machine<'_, '_> {
                         args,
                     )?;
                     self.stack.truncate(start);
-                    value
+                    self.literal(value)?
                 }
                 Host(f, n) => {
                     let start = base.max(self.stack.len().saturating_sub(n as usize));
@@ -213,9 +410,46 @@ impl Machine<'_, '_> {
                 }
                 Apply(f, n) => {
                     let start = base.max(self.stack.len().saturating_sub(n as usize));
-                    let args = self.stack[start..].to_vec();
-                    self.stack.truncate(start);
-                    self.run(f, &args, depth + 1)?
+                    let tail = pc == code.len();
+                    if (tail && depth / DEPTH_UNIT >= TAIL_DEPTH)
+                        || (!tail && depth % DEPTH_UNIT >= CALL_DEPTH)
+                    {
+                        self.stack.truncate(start);
+                        Value::Null
+                    } else if tail {
+                        code = program
+                            .expressions
+                            .get(f.0 as usize)
+                            .and_then(|r| r.slice(&program.instructions))
+                            .ok_or(Error::InvalidReference)?;
+                        let args = match &mut locals {
+                            std::borrow::Cow::Borrowed(_) => {
+                                locals = std::borrow::Cow::Owned(Vec::with_capacity(
+                                    self.stack.len() - start,
+                                ));
+                                locals.to_mut()
+                            }
+                            std::borrow::Cow::Owned(v) => v,
+                        };
+                        args.clear();
+                        args.extend_from_slice(&self.stack[start..]);
+                        self.stack.truncate(base);
+                        frame = true;
+                        pc = 0;
+                        if let Some(Frame(size)) = code.first() {
+                            args.resize(args.len().max(*size as usize), Value::Null);
+                            pc = 1;
+                        }
+                        returns += 1;
+                        depth += DEPTH_UNIT;
+                        continue;
+                    } else {
+                        let args = self.stack[start..].to_vec();
+                        self.stack.truncate(start);
+                        let value = self.run(f, &args, depth + 1)?;
+                        self.budget.instruction(1 + self.value_cost(value, true)?)?;
+                        value
+                    }
                 }
                 Each(op, f, offset) => {
                     let initial = if op == 11 {
@@ -224,6 +458,10 @@ impl Machine<'_, '_> {
                         Value::Null
                     };
                     let source = self.pop(base);
+                    if depth % DEPTH_UNIT >= CALL_DEPTH {
+                        self.stack.push(Value::Null);
+                        continue;
+                    }
                     let mut scope = locals.to_vec();
                     scope.resize(offset as usize, Value::Null);
                     self.each(op, f, source, initial, scope, depth + 1)?
@@ -246,6 +484,10 @@ impl Machine<'_, '_> {
         }
         let v = self.pop(base);
         self.stack.truncate(base);
+        if returns > 0 {
+            self.budget
+                .instruction(returns * (1 + self.value_cost(v, true)?))?;
+        }
         Ok(v)
     }
 
@@ -339,14 +581,26 @@ impl Machine<'_, '_> {
         Ok(match op {
             0 | 1 => self.arena.list(&out)?,
             2 | 9..=11 => acc,
-            3 | 12 => builtins::collection::finish_each(
-                &self.document.constants,
-                self.arena,
-                op,
-                source,
-                &out,
-            )?,
-
+            3 | 12 => {
+                if let Some(forms) = self.arena.forms.clone() {
+                    builtins::collection::finish_each_with_forms(
+                        &self.document.constants,
+                        self.arena,
+                        op,
+                        source,
+                        &out,
+                        &forms,
+                    )?
+                } else {
+                    builtins::collection::finish_each(
+                        &self.document.constants,
+                        self.arena,
+                        op,
+                        source,
+                        &out,
+                    )?
+                }
+            }
             4 => Bool(false),
             5 => Bool(true),
             6 => Int(hits),
@@ -354,5 +608,33 @@ impl Machine<'_, '_> {
             8 => Int(-1),
             _ => return Err(Error::Unsupported("collection operation")),
         })
+    }
+}
+
+#[cfg(test)]
+mod limits {
+    use super::*;
+
+    #[test]
+    fn an_action_has_its_own_work_limit_inside_a_frame() {
+        let mut budget = Budget::frame();
+        budget.begin_action();
+        budget.charge(1_000_000).unwrap();
+        assert_eq!(budget.charge(1), Err(Error::Limit("action work")));
+        let mut budget = Budget::frame();
+        for _ in 0..4 {
+            budget.begin_action();
+            budget.charge(1_000_000).unwrap();
+            budget.end_action();
+        }
+        assert_eq!(budget.charge(1), Err(Error::Limit("frame work")));
+    }
+
+    #[test]
+    fn expired_turns_stop_at_the_next_work_checkpoint() {
+        let mut budget = Budget::frame();
+        budget.deadline = Instant::now() - Duration::from_secs(1);
+        assert_eq!(budget.charge(256), Err(Error::Limit("evaluation time")));
+        assert_eq!(budget.check_time(), Err(Error::Limit("evaluation time")));
     }
 }

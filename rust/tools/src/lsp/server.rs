@@ -110,6 +110,7 @@ pub(super) struct Open {
     pub(super) text: Text,
     version: Option<i64>,
     names: OnceCell<Rc<Names>>,
+    pub(super) entries: OnceCell<Vec<Value>>,
 }
 impl Open {
     pub(super) fn new(source: String, version: Option<i64>) -> Self {
@@ -117,6 +118,7 @@ impl Open {
             text: Text::new(source),
             version,
             names: OnceCell::new(),
+            entries: OnceCell::new(),
         }
     }
     pub(super) fn names(&self) -> &Names {
@@ -129,6 +131,7 @@ impl Open {
 pub struct Server {
     pub environment: Environment,
     initialized: bool,
+    completions: Vec<Value>,
     shutdown: bool,
     pub exit: Option<u8>,
     docs: BTreeMap<String, Rc<Open>>,
@@ -255,6 +258,7 @@ impl Server {
                 };
                 let editing = Rc::make_mut(&mut doc);
                 editing.names.take();
+                editing.entries.take();
                 for change in changes {
                     let Some(text) = change.string("text") else {
                         self.suspend(uri, LOST);
@@ -335,8 +339,11 @@ impl Server {
                 self.shutdown = true;
                 Value::Null
             }
-            "completionItem/resolve" => params.clone(),
-            "textDocument/documentSymbol"
+            "completionItem/resolve" => super::completion::resolve(params, &self.completions),
+            "textDocument/completion"
+            | "textDocument/signatureHelp"
+            | "textDocument/hover"
+            | "textDocument/documentSymbol"
             | "textDocument/definition"
             | "textDocument/references" => {
                 let Some(uri) = params.field("textDocument").string("uri") else {
@@ -356,18 +363,36 @@ impl Server {
                         return Some(error(id, -32602, "Expected a position"));
                     };
                     let offset = doc.text.offset(pos);
-                    let nav = super::navigation::Navigation::new(&self.docs, self.prelude.clone());
-                    if method == "textDocument/definition" {
-                        nav.definition(uri, offset)
-                    } else {
-                        nav.references(
-                            uri,
-                            offset,
-                            *params.field("context").field("includeDeclaration")
-                                == Value::Bool(true),
-                        )
+                    let prelude = self.prelude.as_ref().map(|(_, p)| p.as_ref());
+                    match method {
+                        "textDocument/completion" => {
+                            super::completion::complete(doc, prelude, offset, &mut self.completions)
+                        }
+                        "textDocument/signatureHelp" => {
+                            super::completion::signature(doc, prelude, offset)
+                                .unwrap_or(Value::Null)
+                        }
+                        "textDocument/hover" => {
+                            super::completion::hover(doc, prelude, offset).unwrap_or(Value::Null)
+                        }
+                        _ => {
+                            let nav = super::navigation::Navigation::new(
+                                &self.docs,
+                                self.prelude.clone(),
+                            );
+                            if method == "textDocument/definition" {
+                                nav.definition(uri, offset)
+                            } else {
+                                nav.references(
+                                    uri,
+                                    offset,
+                                    *params.field("context").field("includeDeclaration")
+                                        != Value::Bool(false),
+                                )
+                            }
+                            .unwrap_or(Value::Null)
+                        }
                     }
-                    .unwrap_or(Value::Null)
                 }
             }
             "textDocument/formatting" => {

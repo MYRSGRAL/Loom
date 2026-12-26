@@ -1,9 +1,33 @@
 #![forbid(unsafe_code)]
 
-use super::{Fill, Item, Scene, Shape, Stage, corners, finite, layer, rect, soft, stage};
+use super::{
+    Fill, Item, LoomSpeck, Scene, Shape, Stage, corners, finite, layer, rect, soft, stage,
+};
 use crate::desktop::{glass, media, text};
 use gpui::{App, CornerCurve, Edges, Window, px, rgba};
 pub use loom_render::{Frame, TableRange, list::*};
+
+pub use loom_render::runtime::{Bindings, Display, DisplayLayer, Input, Op, RuntimeFrame};
+
+#[cfg(feature = "capture")]
+#[path = "capture.rs"]
+mod capture;
+#[cfg(feature = "capture")]
+pub use capture::Capture;
+
+#[path = "runtime_batch.rs"]
+mod runtime_batch;
+
+use loom_render::clip::RoundedRect;
+
+#[path = "cut.rs"]
+mod cut;
+
+#[path = "rings.rs"]
+mod rings;
+
+#[path = "transform.rs"]
+mod transform;
 
 #[path = "damage.rs"]
 mod damage;
@@ -16,17 +40,18 @@ pub mod resources;
 pub struct Presenter {
     stage: Stage,
     scene: Option<Scene>,
+    blocks: text::batch::Retained,
     last: Option<(Surface, Revision)>,
 }
 
 impl Presenter {
-    pub fn present(
+    pub fn present<'a>(
         &mut self,
         window: &mut Window,
         app: &mut App,
         surface: Surface,
         revision: Revision,
-        list: DisplayList<'_>,
+        list: impl Into<Input<'a>>,
     ) -> Result<Damage, Error> {
         if self.last == Some((surface, revision)) {
             return Ok(Damage::None);
@@ -45,22 +70,26 @@ impl Presenter {
         self.last = None;
     }
 
-    pub fn update(
+    pub fn update<'a>(
         &mut self,
         surface: Surface,
         revision: Revision,
-        list: DisplayList<'_>,
+        list: impl Into<Input<'a>>,
     ) -> Result<Damage, Error> {
         if self.last == Some((surface, revision)) {
             return Ok(Damage::None);
         }
         surface.validate()?;
-        list.validate()?;
+        let list = list.into();
+        let solid_clip = list.validated_solid_clip()?;
         let effects = glass::loom_glass_supported();
         glass::set_window_effects(surface.effects);
         super::swap(&mut self.stage);
         super::begin(rect(0., 0., surface.width, surface.height), surface.scale);
-        let compiled = Batch::new(list, surface.effects).draw(list.commands, 1.);
+        let compiled = match list {
+            Input::Commands(commands) => Batch::new(commands, surface.effects).submit(),
+            Input::Runtime(frame) => runtime_batch::submit(frame, surface.effects, solid_clip),
+        };
         let committed = compiled.map(|()| {
             let next = super::end();
             let same_environment = self.last.is_some_and(|(previous, stamp)| {
@@ -73,6 +102,11 @@ impl Presenter {
                 .as_ref()
                 .filter(|_| same_environment)
                 .map_or(Damage::Full, |old| damage::changed(old, &next, surface));
+            self.blocks
+                .replace(next.items().iter().filter_map(|item| match item.shape {
+                    Shape::Text(handle, ..) => Some(handle),
+                    _ => None,
+                }));
             self.scene = Some(next);
             self.last = Some((surface, revision));
             changed
@@ -97,9 +131,11 @@ impl Presenter {
 
 impl Drop for Presenter {
     fn drop(&mut self) {
-        super::swap(&mut self.stage);
-        drop(self.scene.take());
-        super::swap(&mut self.stage);
+        let _ = super::STAGE.try_with(|_| {
+            super::swap(&mut self.stage);
+            drop(self.scene.take());
+            super::swap(&mut self.stage);
+        });
     }
 }
 
@@ -115,10 +151,42 @@ fn faded(color: u32, opacity: f64) -> u32 {
     color & !255 | alpha
 }
 
+fn solids(clip: Option<Frame>, boxes: impl ExactSizeIterator<Item = (Frame, u32)>) {
+    stage(|s| {
+        let Some(mut area) = s.visible_clip(None) else {
+            return;
+        };
+        if let Some(clip) = clip {
+            let [x, y, w, h] = placement(clip);
+            area = area.intersect(&rect(x, y, w, h));
+            if area.is_empty() {
+                return;
+            }
+        }
+        let mut batch = Vec::with_capacity(boxes.len());
+        for (frame, color) in boxes {
+            let [x, y, w, h] = placement(frame);
+            if rect(x, y, w, h).intersects(&area) {
+                batch.push(LoomSpeck { x, y, w, h, color });
+            }
+        }
+        if !batch.is_empty() {
+            s.frame.specks += batch.len();
+            s.frame.items.push(Item {
+                clip: area,
+                curve: CornerCurve::Circular,
+                shape: Shape::Specks(batch.into_boxed_slice()),
+            });
+        }
+    });
+}
+
 struct Batch<'a> {
     list: DisplayList<'a>,
     effects: bool,
     remaining: usize,
+    clips: [RoundedRect; MAX_GROUP_DEPTH],
+    depth: usize,
 }
 
 impl<'a> Batch<'a> {
@@ -127,10 +195,41 @@ impl<'a> Batch<'a> {
             list,
             effects,
             remaining: MAX_COMMANDS * 2,
+            clips: [RoundedRect::default(); MAX_GROUP_DEPTH],
+            depth: 0,
         }
     }
 
-    fn quad(&self, stage: &mut Stage, q: Quad, opacity: f64) {
+    fn submit(mut self) -> Result<(), Error> {
+        let commands = self.list.commands;
+        if commands.len() >= 32
+            && commands.iter().all(|cmd| {
+                let Command::Quad(i) = *cmd else {
+                    return false;
+                };
+                let q = &self.list.quads[i as usize];
+                q.border == 0.
+                    && q.gradient.is_none()
+                    && q.shape.radii == [0.; 4]
+                    && q.color & 255 == 255
+            })
+        {
+            solids(
+                None,
+                commands.iter().map(|cmd| {
+                    let Command::Quad(i) = *cmd else {
+                        unreachable!()
+                    };
+                    let q = &self.list.quads[i as usize];
+                    (q.shape.frame, q.color)
+                }),
+            );
+            return Ok(());
+        }
+        self.draw(commands, 1.)
+    }
+
+    fn emit(&self, stage: &mut Stage, q: Quad, opacity: f64, shift: [f64; 2]) {
         let [x, y, w, h] = placement(q.shape.frame);
         let bounds = rect(x, y, w, h);
         let Some(clip) = stage.visible_clip(Some(bounds)) else {
@@ -146,11 +245,12 @@ impl<'a> Batch<'a> {
             Some((_, [stop])) => Fill::Solid(color(stop.color)),
             Some((angle, stops)) => {
                 let start = stage.frame.stops.len() as u32;
-                stage.frame.stops.extend(
-                    stops
-                        .iter()
-                        .map(|stop| (finite(stop.at), color(stop.color))),
-                );
+                stage.frame.stops.extend(stops.iter().map(|stop| {
+                    (
+                        finite((shift[0] + f64::from(stop.at) * shift[1]) as f32),
+                        color(stop.color),
+                    )
+                }));
                 Fill::Gradient {
                     angle: finite(angle),
                     start,
@@ -188,10 +288,11 @@ impl<'a> Batch<'a> {
                 stage(|s| {
                     for cmd in &commands[..count] {
                         if let Command::Quad(i) = *cmd {
-                            self.quad(s, self.list.quads[i as usize], opacity);
+                            self.quad(s, self.list.quads[i as usize], opacity)?;
                         }
                     }
-                });
+                    Ok::<_, Error>(())
+                })?;
                 commands = &commands[count..];
                 continue;
             }
@@ -199,104 +300,25 @@ impl<'a> Batch<'a> {
             commands = rest;
             match head {
                 Command::Quad(_) => unreachable!(),
-                Command::Path(i) => self.path(self.list.paths[i as usize], opacity)?,
+                Command::Path(i) => self.path(self.list.paths[i as usize], opacity, 1.)?,
 
                 Command::Group { layer, children } => {
                     let (inside, after) = rest.split_at(children as usize);
-                    self.group(self.list.layers[layer as usize], inside, opacity)?;
+                    self.group(self.list.layers[layer as usize], inside, opacity, None)?;
                     commands = after;
                 }
                 Command::Shadow(i) => {
-                    let s = self.list.shadows[i as usize];
-                    let [x, y, w, h] = placement(s.shape.frame);
-                    let [a, b, c, d] = s.shape.radii;
-                    super::loom_smooth_corners(s.shape.smooth);
-                    super::loom_shadow(
-                        x,
-                        y,
-                        w,
-                        h,
-                        a,
-                        b,
-                        c,
-                        d,
-                        s.offset[0],
-                        s.offset[1],
-                        s.blur,
-                        s.spread,
-                        s.inset,
-                        faded(s.color, opacity),
-                    );
+                    self.shadow(self.list.shadows[i as usize], opacity);
                 }
                 Command::Text(i) => {
                     let t = self.list.text[i as usize];
-                    if text::block(t.block).is_none() {
-                        return Err(Error::Resource);
-                    }
-                    super::loom_text_paint(
-                        t.block,
-                        t.line,
-                        t.x,
-                        t.baseline,
-                        t.scale,
-                        (f64::from(t.opacity) * opacity) as f32,
-                        t.tint.is_some(),
-                        t.tint.unwrap_or(0),
-                    );
+                    self.text(t, opacity)?;
                 }
                 Command::Picture(i) => {
-                    let p = self.list.pictures[i as usize];
-                    let [x, y, w, h] = placement(p.shape.frame);
-                    let [ix, iy, iw, ih] = placement(p.image);
-                    let [a, b, c, d] = p.shape.radii;
-                    super::loom_smooth_corners(p.shape.smooth);
-                    let drawn = media::loom_image_paint(
-                        p.handle,
-                        p.time,
-                        x,
-                        y,
-                        w,
-                        h,
-                        ix,
-                        iy,
-                        iw,
-                        ih,
-                        a,
-                        b,
-                        c,
-                        d,
-                        p.tint,
-                        (f64::from(p.opacity) * opacity) as f32,
-                        p.grows,
-                    );
-                    super::loom_smooth_corners(false);
-                    if !drawn {
-                        return Err(Error::Resource);
-                    }
+                    self.picture(self.list.pictures[i as usize], opacity)?;
                 }
                 Command::GradientPicture(i) => {
-                    let p = self.list.gradients[i as usize];
-                    let steady = |v: f64| ((v * 1_048_576.).round() / 1_048_576. + 0.) as f32;
-                    let radius = p
-                        .radius
-                        .map(|r| r.map(|v| steady(v).max(1. / 1_048_576.)))
-                        .unwrap_or([0.; 2]);
-                    let color_alpha = if p.radius.is_some() { 1. } else { opacity };
-                    let image_alpha = if p.radius.is_some() {
-                        opacity as f32
-                    } else {
-                        1.
-                    };
-                    self.brush(p.gradient, color_alpha)?;
-                    if !super::conic::aligned(
-                        placement(p.shape.frame),
-                        p.center.map(steady),
-                        radius,
-                        p.shape.radii,
-                        image_alpha,
-                    ) {
-                        return Err(Error::Effect);
-                    }
+                    self.gradient_picture(i, loom_render::geometry::Affine::IDENTITY, opacity)?;
                 }
                 Command::Glass(i) => {
                     let g = self.list.glass[i as usize];
@@ -309,10 +331,70 @@ impl<'a> Batch<'a> {
                             return Err(Error::Effect);
                         }
                     } else {
-                        stage(|s| self.quad(s, g.panel, opacity));
+                        stage(|s| self.quad(s, g.panel, opacity))?;
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn text(&self, t: TextLine, opacity: f64) -> Result<(), Error> {
+        if !text::batch::has_line(t.block, t.line) {
+            return Err(Error::Resource);
+        }
+        super::loom_text_paint(
+            t.block,
+            t.line,
+            t.x,
+            t.baseline,
+            t.scale,
+            (f64::from(t.opacity) * opacity) as f32,
+            t.tint.is_some(),
+            t.tint.unwrap_or(0),
+        );
+        Ok(())
+    }
+
+    fn picture(&self, mut p: Picture, opacity: f64) -> Result<(), Error> {
+        if self.depth != 0 {
+            let scale = stage(|s| f64::from(s.scale));
+            p.shape = p.shape.clipped(&self.clips[..self.depth], scale);
+        }
+        if p.shape.frame.width <= 0. || p.shape.frame.height <= 0. {
+            return Ok(());
+        }
+        let unseen = p.tint.is_some_and(|color| color & 255 == 0);
+        let [x, y, w, h] = placement(p.shape.frame);
+        let [ix, iy, iw, ih] = placement(p.image);
+        let [a, b, c, d] = p.shape.radii;
+        super::loom_smooth_corners(p.shape.smooth);
+        let drawn = media::loom_image_paint(
+            p.handle,
+            p.time,
+            x,
+            y,
+            w,
+            h,
+            ix,
+            iy,
+            iw,
+            ih,
+            a,
+            b,
+            c,
+            d,
+            p.tint.unwrap_or(0),
+            if unseen {
+                0.
+            } else {
+                (f64::from(p.opacity) * opacity) as f32
+            },
+            p.grows,
+        );
+        super::loom_smooth_corners(false);
+        if !drawn && !unseen {
+            return Err(Error::Resource);
         }
         Ok(())
     }
@@ -331,7 +413,7 @@ impl<'a> Batch<'a> {
         Ok(())
     }
 
-    fn path(&self, path: Path, opacity: f64) -> Result<(), Error> {
+    fn path(&self, path: Path, opacity: f64, scale: f32) -> Result<(), Error> {
         let t = path.transform;
         let verbs = path.verbs.slice(self.list.verbs).ok_or(Error::Index)?;
         let points = path
@@ -365,7 +447,7 @@ impl<'a> Batch<'a> {
                 dash,
             } => {
                 let dashes = dash.slice(self.list.dashes).ok_or(Error::Index)?;
-                stage(|s| s.dash.extend(dashes.iter().map(|v| v.max(0.01))));
+                stage(|s| s.dash.extend(dashes.iter().map(|v| (v * scale).max(0.01))));
                 super::loom_path_miter(miter);
                 super::loom_path_stroke(color, width, cap, join);
             }
@@ -378,25 +460,111 @@ impl<'a> Batch<'a> {
         Ok(())
     }
 
-    fn group(&mut self, layer: Layer, children: &[Command], opacity: f64) -> Result<(), Error> {
+    fn shadow(&self, s: Shadow, opacity: f64) {
+        let [x, y, w, h] = placement(s.shape.frame);
+        let [a, b, c, d] = s.shape.radii;
+        super::loom_smooth_corners(s.shape.smooth);
+        super::loom_shadow(
+            x,
+            y,
+            w,
+            h,
+            a,
+            b,
+            c,
+            d,
+            s.offset[0],
+            s.offset[1],
+            s.blur,
+            s.spread,
+            s.inset,
+            faded(s.color, opacity),
+        );
+        super::loom_smooth_corners(false);
+    }
+
+    fn group(
+        &mut self,
+        layer: Layer,
+        children: &[Command],
+        opacity: f64,
+        exact: Option<loom_render::geometry::Affine>,
+    ) -> Result<(), Error> {
+        let draw = |batch: &mut Self, items: &[Command], alpha| match exact {
+            Some(t) => batch.exact(t, items, alpha),
+            None => batch.draw(items, alpha),
+        };
         match layer {
             Layer::Opacity(0.) => Ok(()),
-            Layer::Opacity(1.) | Layer::Blur(0.) => self.draw(children, opacity),
+            Layer::Opacity(1.) | Layer::Blur(0.) => draw(self, children, opacity),
             Layer::Opacity(alpha) => {
                 if children.len() > 1 && layer::loom_fade_begin() {
-                    self.draw(children, 1.)?;
+                    draw(self, children, 1.)?;
                     if layer::loom_fade_end((opacity * f64::from(alpha)) as f32) {
                         return Ok(());
                     }
                 }
-                self.draw(children, opacity * f64::from(alpha))
+                draw(self, children, opacity * f64::from(alpha))
             }
             Layer::Blend { mode, linear } => {
                 if !layer::loom_fade_begin() {
                     return Err(Error::Effect);
                 }
-                self.draw(children, 1.)?;
+                draw(self, children, 1.)?;
                 if !layer::loom_mix_end(mode, linear, opacity as f32) {
+                    return Err(Error::Effect);
+                }
+                Ok(())
+            }
+            Layer::Mask { bounds, content } => {
+                let scale = stage(|s| f64::from(s.scale));
+                let area = loom_render::geometry::Edges::frame(bounds).device(scale, false);
+                if !area.positive() {
+                    return Ok(());
+                }
+                let x = ((area.left - 1.) / scale) as f32;
+                let y = ((area.top - 1.) / scale) as f32;
+                let width = ((area.right - area.left + 2.) / scale) as f32;
+                let height = ((area.bottom - area.top + 2.) / scale) as f32;
+                if !super::loom_group_begin(x, y, width, height, false) {
+                    let visible = stage(|s| {
+                        s.clips
+                            .last()
+                            .is_some_and(|clip| clip.intersects(&rect(x, y, width, height)))
+                    });
+                    return if visible { Err(Error::Effect) } else { Ok(()) };
+                }
+                let (body, stencil) = children.split_at(content as usize);
+                draw(self, body, opacity)?;
+                super::loom_group_next();
+                let saved = self.clips;
+                let depth = self.depth;
+                self.depth = 0;
+                draw(self, stencil, 1.)?;
+                self.clips = saved;
+                self.depth = depth;
+                if !super::loom_group_end(0, 1.) {
+                    return Err(Error::Effect);
+                }
+                Ok(())
+            }
+            Layer::CrossFade { before, progress } => {
+                let (old, new) = children.split_at(before as usize);
+                if progress == 0. {
+                    return draw(self, old, opacity);
+                }
+                if progress == 1. {
+                    return draw(self, new, opacity);
+                }
+                if !layer::loom_fade_begin() {
+                    return Err(Error::Effect);
+                }
+                draw(self, old, opacity)?;
+                if !layer::loom_fade_begin() {
+                    return Err(Error::Effect);
+                }
+                draw(self, new, opacity)?;
+                if !layer::loom_cross_end(progress) {
                     return Err(Error::Effect);
                 }
                 Ok(())
@@ -404,16 +572,25 @@ impl<'a> Batch<'a> {
             Layer::Clip(f) => {
                 let [x, y, w, h] = placement(f);
                 super::loom_clip_push(x, y, w, h);
-                self.draw(children, opacity)?;
+                draw(self, children, opacity)?;
                 super::loom_clip_pop();
                 Ok(())
             }
             Layer::RoundedClip(s) => {
-                let [x, y, w, h] = placement(s.frame);
-                let [a, b, c, d] = s.radii;
+                let scale = stage(|stage| f64::from(stage.scale));
+                let clip = RoundedRect::pixels(s, scale);
+                if !clip.rect.positive() {
+                    return Ok(());
+                }
+                let shape = clip.points(scale);
+                let [x, y, w, h] = placement(shape.frame);
+                let [a, b, c, d] = shape.radii;
                 super::loom_clip_push(x, y, w, h);
                 layer::loom_round_begin();
-                self.draw(children, opacity)?;
+                self.clips[self.depth] = clip;
+                self.depth += 1;
+                draw(self, children, opacity)?;
+                self.depth -= 1;
                 layer::loom_round_end(x, y, w, h, a, b, c, d, s.smooth);
                 super::loom_clip_pop();
                 Ok(())
@@ -432,16 +609,24 @@ impl<'a> Batch<'a> {
                     t.ty as f32,
                     opacity as f32,
                 ) {
-                    return Err(Error::Effect);
+                    return self.exact(t, children, opacity);
                 }
+                Ok(())
+            }
+            Layer::ContentShadow {
+                offset,
+                sigma,
+                color,
+            } => {
+                soft::loom_shade_begin();
+                draw(self, children, opacity)?;
+                soft::loom_shade_end(offset[0], offset[1], sigma, color);
                 Ok(())
             }
             Layer::Blur(sigma) => {
                 soft::loom_blur_begin();
-                self.draw(children, opacity)?;
-                if !soft::loom_blur_end(sigma) {
-                    return Err(Error::Effect);
-                }
+                draw(self, children, opacity)?;
+                soft::loom_blur_end(sigma);
                 Ok(())
             }
         }

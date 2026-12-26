@@ -31,6 +31,13 @@ macro_rules! prop_keys {
         }
 
         impl PropKey {
+            fn canonical(name: &str) -> Option<Self> {
+                match name {
+                    $($name => Some(Self::$case),)*
+                    _ => None,
+                }
+            }
+
             pub const ALL: &[PropKey] = &[$(PropKey::$case),*];
 
             pub fn name(self) -> &'static str {
@@ -505,12 +512,8 @@ impl PropKey {
         if let Some(&(_, key)) = PROP_ALIASES.iter().find(|(alias, _)| *alias == name) {
             return Some(key);
         }
-        PropKey::ALL.iter().copied().find(|k| {
-            k.name() == name
-                && !k.is_slot_target()
-                && *k != PropKey::MenuPoint
-                && *k != PropKey::TapPoint
-                && *k != PropKey::AppModifier
+        Self::canonical(name).filter(|k| {
+            !k.is_slot_target() && *k != PropKey::MenuPoint && *k != PropKey::TapPoint && *k != PropKey::AppModifier
         })
     }
 

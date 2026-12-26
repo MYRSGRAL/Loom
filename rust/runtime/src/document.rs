@@ -1,5 +1,6 @@
 use crate::binary::{Constants, DecodeError, DecodeProfile, Reader, Result, StateSlot};
 use crate::model::*;
+pub use loom_vectors::vector::{Limits as VectorLimits, Paint as VectorPaint, Picture};
 
 #[derive(Debug)]
 pub enum Instruction {
@@ -441,7 +442,21 @@ fn validate_tree(tree: &NodeTable, root: NodeId, limit: usize) -> Result<()> {
     Ok(())
 }
 
+impl<'a> Document<'a> {
+    pub fn vectors(&self) -> &[Picture<'a>] {
+        &self.constants.vectors
+    }
+}
+
 pub fn decode(bytes: &[u8], profile: DecodeProfile) -> Result<Document<'_>> {
+    decode_with_vector_limits(bytes, profile, VectorLimits::APP)
+}
+
+pub fn decode_with_vector_limits(
+    bytes: &[u8],
+    profile: DecodeProfile,
+    limits: VectorLimits,
+) -> Result<Document<'_>> {
     let mut r = Reader::new(bytes, profile)?;
     let (title, slots, functions) = r.read_state()?;
     let mut c = Counts {
@@ -484,8 +499,25 @@ pub fn decode(bytes: &[u8], profile: DecodeProfile) -> Result<Document<'_>> {
         }
         meta = Some(value);
     }
-    if r.version >= 5 && r.uint(4096)? != 0 {
-        return Err(r.error("unsupported vector table"));
+    if r.version >= 5 {
+        let count = r.uint(4096)?;
+        let mut nodes = limits.max_nodes;
+        let mut points = limits.max_points;
+        for _ in 0..count {
+            let picture =
+                Picture::read(r.input, &mut r.position, &limits).map_err(|e| DecodeError {
+                    offset: e.offset,
+                    message: e.message.into_owned(),
+                })?;
+            nodes = nodes
+                .checked_sub(picture.nodes.len())
+                .and_then(|n| n.checked_sub(picture.clip_nodes.len()))
+                .ok_or_else(|| r.error("vectors over limit"))?;
+            points = points
+                .checked_sub(picture.point_count())
+                .ok_or_else(|| r.error("vectors over limit"))?;
+            r.constants.vectors.push(picture);
+        }
     }
     if r.version >= 7 && r.position < bytes.len() {
         let count = r.uint(c.actions)?;

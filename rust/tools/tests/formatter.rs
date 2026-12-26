@@ -338,7 +338,7 @@ fn formatting_keeps_multiline_strings_after_an_unexpected_character() {
     ]
     .concat();
     for ending in ["\r\n", "\n"] {
-        let text = format(&source.join(ending), "    ", 1).0.into_owned();
+        let text = format(&source.join(ending), "    ", 1).0;
         assert_eq!(text, expected.join(ending));
         assert_eq!(format(&text, "    ", 1).0, text);
     }

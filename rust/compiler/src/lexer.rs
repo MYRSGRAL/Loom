@@ -46,6 +46,10 @@ pub struct Lexer<'a> {
     pub(crate) col: u32,
     u16: u64,
     one_line_strings: bool,
+    pub(crate) unclosed_comment: Option<Location>,
+    spanning_strings: Vec<Location>,
+    pub(crate) warnings: Vec<CompileError>,
+    pub(crate) collect_warnings: bool,
     comments: Option<Vec<(u64, u64)>>,
 }
 
@@ -67,6 +71,10 @@ impl<'a> Lexer<'a> {
             col: 1,
             u16: offset_base,
             one_line_strings: false,
+            unclosed_comment: None,
+            spanning_strings: Vec::new(),
+            warnings: Vec::new(),
+            collect_warnings: false,
             comments: None,
         }
     }
@@ -96,8 +104,8 @@ impl<'a> Lexer<'a> {
         let mut j = from;
         while j < self.chars.len() {
             match self.at(j) {
-                " " | "\t" => j += 1,
-                ")" | "," | "]" | "}" | ";" | "\n" | "\r\n" => return true,
+                ")" | "," | "]" | "}" | ":" | ";" | "\n" | "\r\n" => return true,
+                c if is_whitespace(c) => j += 1,
                 "/" if j + 1 < self.chars.len() => {
                     if self.is(j + 1, "/") {
                         return true;
@@ -219,9 +227,36 @@ impl<'a> Lexer<'a> {
     }
 
     pub fn tokens(&mut self) -> Result<Vec<Token>, CompileError> {
+        self.read_tokens(false)
+    }
+
+    pub(crate) fn read_tokens(&mut self, document: bool) -> Result<Vec<Token>, CompileError> {
         let mut produced = Vec::with_capacity(self.chars.len() / 3 + 1);
         loop {
-            let token = self.token()?;
+            let token = match self.token() {
+                Ok(token) => token,
+                Err(error) if document && !self.spanning_strings.is_empty() => {
+                    let end = Location { line: self.line, column: self.col, offset: self.u16 };
+                    produced.push(Token::new(TokenKind::Eof, end, end.offset));
+                    let mut parser = crate::Parser::new(produced, false);
+                    if let Err(failure) = parser.file(false)
+                        && !parser.found_unclosed_brace
+                        && (failure.line, failure.column) < (end.line, end.column)
+                    {
+                        if let Some(at) = self
+                            .spanning_strings
+                            .iter()
+                            .rev()
+                            .find(|l| (l.line, l.column) <= (failure.line, failure.column))
+                        {
+                            return Err(self.error("unterminated string".into(), *at));
+                        }
+                        return Err(failure);
+                    }
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            };
             let ended = token.kind == TokenKind::Eof;
             produced.push(token);
             if ended {
@@ -367,6 +402,7 @@ impl<'a> Lexer<'a> {
                 }
                 if d == "\\" && self.i + 1 < self.chars.len() {
                     let n = self.at(self.i + 1);
+                    let escape = (self.line, self.col);
                     self.advance();
                     self.advance();
                     match n {
@@ -385,9 +421,18 @@ impl<'a> Lexer<'a> {
                             s.push_str(CLOSE);
                             self.advance();
                         }
-                        _ => s.push_str(n),
+                        _ => {
+                            if self.collect_warnings && n.len() == 1 && n.as_bytes()[0].is_ascii_alphanumeric() {
+                                let code = n.as_bytes()[0];
+                                self.warnings.push(CompileError::new(format!("\\{n} is not a string escape: the backslash is dropped and the text keeps \"{n}\". For a regular expression write \\\\{n}; for a character by its code use fromCodepoints([{code}])"),escape.0,escape.1));
+                            }
+                            s.push_str(n);
+                        }
                     }
                     continue;
+                }
+                if Self::is_newline(d) && self.spanning_strings.last().is_none_or(|l| l.offset != loc.offset) {
+                    self.spanning_strings.push(loc);
                 }
                 s.push_str(d);
                 self.advance();
@@ -475,11 +520,15 @@ impl<'a> Lexer<'a> {
                 continue;
             }
             if c == "/" && self.is(self.i + 1, "*") {
+                let opening = Location { line: self.line, column: self.col, offset: self.u16 };
                 let start = self.u16;
                 self.advance();
                 self.advance();
                 while self.i + 1 < self.chars.len() && !(self.is(self.i, "*") && self.is(self.i + 1, "/")) {
                     self.advance();
+                }
+                if self.i + 1 >= self.chars.len() {
+                    self.unclosed_comment = Some(opening);
                 }
                 for _ in self.i..self.chars.len().min(self.i + 2) {
                     self.advance();

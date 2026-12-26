@@ -109,14 +109,14 @@ half 17: 18:10 expected an assignment
 drop 17: ok b05dca6df1600afb
 half 18: 19:22 expected ')'
 drop 18: ok c75b3c6811c0a7bb
-half 19: 20:1 unexpected end of file in action
-drop 19: 20:6 expected an assignment
+half 19: 16:13 expected '}': this { is never closed
+drop 19: 16:13 expected '}': this { is never closed
 half 20: ok 1b8fbd2de2615bc
 drop 20: 21:79 expected identifier
 half 21: 22:69 expected an assignment
 drop 21: ok 8a85b2e07ad53a26
-half 22: 23:1 unexpected end of file in action
-drop 22: 24:4 expected an assignment
+half 22: 21:15 expected '}': this { is never closed
+drop 22: 21:15 expected '}': this { is never closed
 half 23: ok 854cdf83cff102c5
 drop 23: ok 1ab5c47a403d67c6
 half 24: 25:8 expected identifier
@@ -125,58 +125,58 @@ half 25: 26:42 expected an assignment
 drop 25: 26:10 expected an assignment
 half 26: 27:21 unterminated string
 drop 26: ok 5494dceb06da2bb4
-half 27: 28:1 unexpected end of file in action
-drop 27: 29:11 expected an assignment
+half 27: 25:14 expected '}': this { is never closed
+drop 27: 25:14 expected '}': this { is never closed
 half 28: ok 13fe535f193b311c
 drop 28: ok 5f54250c65e7e6f6
 half 29: 30:16 expected '{'
-drop 29: 32:1 expected identifier
+drop 29: 32:1 unexpected '}': every { is already closed
 half 30: 31:63 expected ',' or ')'
 drop 30: 31:9 expected identifier
-half 31: 32:37 unexpected end of file, expected '}'
+half 31: 30:31 expected '}': this { is never closed
 drop 31: ok ec36dc9f71d6cb1a
-half 32: 33:1 unexpected end of file, expected '}'
-drop 32: 111:1 unexpected end of file, expected '}'
+half 32: 30:31 expected '}': this { is never closed
+drop 32: 30:31 expected '}': this { is never closed
 half 33: ok 86834240493b49a3
 drop 33: ok 5f57ae9e1787b67e
 half 34: ok 8b75600e0ecd4173
-drop 34: 110:1 expected identifier
+drop 34: 110:1 unexpected '}': every { is already closed
 half 35: 36:13 expected ',' or ')'
-drop 35: 110:1 expected identifier
-half 36: 37:15 unexpected end of file, expected '}'
-drop 36: 110:1 expected identifier
-half 37: 38:61 unexpected end of file, expected '}'
+drop 35: 76:5 unexpected '}': every { is already closed
+half 36: 36:24 expected '}': this { is never closed
+drop 36: 44:9 unexpected '}': every { is already closed
+half 37: 38:20 expected '}': this { is never closed
 drop 37: ok 721c03a83a105e73
 half 38: 39:64 expected an expression
 drop 38: ok 9baa4491589ed8c9
-half 39: 40:25 unexpected end of file, expected '}'
+half 39: 37:28 expected '}': this { is never closed
 drop 39: ok d035a6d1d912432a
-half 40: 41:42 unexpected end of file, expected '}'
+half 40: 37:28 expected '}': this { is never closed
 drop 40: ok 24acda27391e593c
-half 41: 42:79 unexpected end of file, expected '}'
+half 41: 42:32 expected '}': this { is never closed
 drop 41: ok 7c5a941ede9366af
 half 42: 43:32 expected an expression
 drop 42: ok 22f0c02165bc47cf
-half 43: 44:11 unexpected end of file, expected '}'
+half 43: 37:28 expected '}': this { is never closed
 drop 43: ok 10efa8d05e15aaec
 half 44: 45:48 expected identifier
-drop 44: 111:1 unexpected end of file, expected '}'
+drop 44: 37:28 expected '}': this { is never closed
 half 45: 46:20 expected an expression
-drop 45: 110:1 expected identifier
+drop 45: 75:9 unexpected '}': every { is already closed
 half 46: 47:27 expected ',' or ')'
-drop 46: 110:1 expected identifier
+drop 46: 74:13 unexpected '}': every { is already closed
 half 47: 48:29 expected ',' or ')'
-drop 47: 110:1 expected identifier
-half 48: 49:34 unexpected end of file, expected '}'
+drop 47: 51:17 unexpected '}': every { is already closed
+half 48: 48:57 expected '}': this { is never closed
 drop 48: ok 72f466a6c37b81f5
-half 49: 50:64 unexpected end of file, expected '}'
+half 49: 50:33 expected '}': this { is never closed
 drop 49: ok 56b99c12b1cbaa22
 half 50: 51:32 expected identifier
 drop 50: ok 1bfe829beed916a2
-half 51: 52:26 unexpected end of file, expected '}'
-drop 51: 111:1 unexpected end of file, expected '}'
+half 51: 47:53 expected '}': this { is never closed
+drop 51: 48:57 expected '}': this { is never closed
 half 52: 53:29 expected ',' or ')'
-drop 52: 110:1 expected identifier
+drop 52: 55:17 unexpected '}': every { is already closed
 half 53: 54:26 unterminated string
 drop 53: ok 961672cfaedbc5d7
 half 54: 55:26 unterminated string
@@ -187,111 +187,111 @@ half 56: 57:25 expected '('
 drop 56: ok 4fc82b56fca107ca
 half 57: 58:28 expected an assignment
 drop 57: ok bc59299c698f2cc4
-half 58: 59:19 unexpected end of file in action
+half 58: 56:59 expected '}': this { is never closed
 drop 58: ok 3d18c5488602f226
-half 59: 60:42 unexpected end of file in action
+half 59: 56:59 expected '}': this { is never closed
 drop 59: ok 971b0a5a52a77cc8
-half 60: 61:17 unexpected end of file in action
+half 60: 56:59 expected '}': this { is never closed
 drop 60: 61:34 expected identifier
-half 61: 62:18 unexpected end of file, expected '}'
-drop 61: 110:1 expected identifier
-half 62: 63:23 unexpected end of file, expected '}'
-drop 62: 110:1 expected identifier
-half 63: 64:18 unexpected end of file, expected '}'
-drop 63: 110:1 expected identifier
-half 64: 65:25 unexpected end of file, expected '}'
+half 61: 47:53 expected '}': this { is never closed
+drop 61: 73:17 unexpected '}': every { is already closed
+half 62: 62:34 expected '}': this { is never closed
+drop 62: 72:21 unexpected '}': every { is already closed
+half 63: 63:44 expected '}': this { is never closed
+drop 63: 69:25 unexpected '}': every { is already closed
+half 64: 64:35 expected '}': this { is never closed
 drop 64: 68:30 expected identifier
 half 65: 66:40 expected identifier
 drop 65: 68:30 expected identifier
 half 66: 67:89 expected ',' or ')'
 drop 66: ok 38e9799d5f3c476d
-half 67: 68:17 unexpected end of file, expected '}'
-drop 67: 111:1 unexpected end of file, expected '}'
+half 67: 66:79 expected '}': this { is never closed
+drop 67: 66:79 expected '}': this { is never closed
 half 68: 69:55 expected identifier
-drop 68: 111:1 unexpected end of file, expected '}'
-half 69: 70:17 unexpected end of file, expected '}'
+drop 68: 65:48 expected '}': this { is never closed
+half 69: 64:35 expected '}': this { is never closed
 drop 69: ok 257dbb1cee329e29
 half 70: 71:34 unterminated string
 drop 70: ok d7febd929dc7ac81
-half 71: 72:13 unexpected end of file, expected '}'
-drop 71: 111:1 unexpected end of file, expected '}'
-half 72: 73:11 unexpected end of file, expected '}'
-drop 72: 111:1 unexpected end of file, expected '}'
-half 73: 74:9 unexpected end of file, expected '}'
-drop 73: 111:1 unexpected end of file, expected '}'
-half 74: 75:7 unexpected end of file, expected '}'
-drop 74: 111:1 unexpected end of file, expected '}'
-half 75: 76:15 unexpected end of file, expected '}'
-drop 75: 111:1 unexpected end of file, expected '}'
+half 71: 70:32 expected '}': this { is never closed
+drop 71: 70:32 expected '}': this { is never closed
+half 72: 63:44 expected '}': this { is never closed
+drop 72: 63:44 expected '}': this { is never closed
+half 73: 62:34 expected '}': this { is never closed
+drop 73: 62:34 expected '}': this { is never closed
+half 74: 47:53 expected '}': this { is never closed
+drop 74: 47:53 expected '}': this { is never closed
+half 75: 36:24 expected '}': this { is never closed
+drop 75: 46:38 expected '}': this { is never closed
 half 76: 77:19 expected identifier
-drop 76: 111:1 unexpected end of file, expected '}'
+drop 76: 36:24 expected '}': this { is never closed
 half 77: 78:8 expected an expression
-drop 77: 110:1 expected identifier
+drop 77: 80:5 unexpected '}': every { is already closed
 half 78: 79:79 expected ',' or ')'
 drop 78: 79:13 expected identifier
-half 79: 80:34 unexpected end of file, expected '}'
+half 79: 78:14 expected '}': this { is never closed
 drop 79: ok 6d2c45266793e097
-half 80: 81:3 unexpected end of file, expected '}'
-drop 80: 111:1 unexpected end of file, expected '}'
+half 80: 78:14 expected '}': this { is never closed
+drop 80: 78:14 expected '}': this { is never closed
 half 81: 82:9 expected '{'
-drop 81: 110:1 expected identifier
-half 82: 83:9 unexpected end of file, expected '}'
+drop 81: 97:5 unexpected '}': every { is already closed
+half 82: 82:16 expected '}': this { is never closed
 drop 82: 96:10 expected identifier
 half 83: 84:30 expected ',' or ')'
 drop 83: ok adae44dcb61abdfd
 half 84: 85:28 expected an expression
 drop 84: 96:10 expected identifier
-half 85: 86:13 unexpected end of file, expected '}'
+half 85: 85:54 expected '}': this { is never closed
 drop 85: 96:10 expected identifier
 half 86: 87:50 expected identifier
 drop 86: ok 4e6135d27e751ae9
-half 87: 88:15 unexpected end of file, expected '}'
+half 87: 86:24 expected '}': this { is never closed
 drop 87: ok 2a785dc531a12b59
 half 88: 89:26 unterminated string
 drop 88: ok 97e1d55698c8355a
-half 89: 90:15 unexpected end of file, expected '}'
+half 89: 86:24 expected '}': this { is never closed
 drop 89: ok 36bd83b48673787d
-half 90: 91:72 unexpected end of file in action
+half 90: 91:36 expected '}': this { is never closed
 drop 90: ok 796dbb7ccf91b7b7
 half 91: 92:54 expected an expression
 drop 91: ok 2aa414238ca28870
-half 92: 93:9 unexpected end of file, expected '}'
-drop 92: 111:1 unexpected end of file, expected '}'
+half 92: 86:24 expected '}': this { is never closed
+drop 92: 86:24 expected '}': this { is never closed
 half 93: 94:72 unterminated string
 drop 93: ok 5c92c7623e376b82
 half 94: 95:70 unterminated string
 drop 94: ok 9aba2dcbb46b3f9e
 half 95: 96:40 expected an expression
-drop 95: 111:1 unexpected end of file, expected '}'
-half 96: 97:33 unexpected end of file, expected '}'
-drop 96: 111:1 unexpected end of file, expected '}'
-half 97: 98:3 unexpected end of file, expected '}'
-drop 97: 111:1 unexpected end of file, expected '}'
+drop 95: 85:54 expected '}': this { is never closed
+half 96: 82:16 expected '}': this { is never closed
+drop 96: 83:16 expected '}': this { is never closed
+half 97: 82:16 expected '}': this { is never closed
+drop 97: 82:16 expected '}': this { is never closed
 half 98: 99:10 expected '{'
-drop 98: 110:1 expected identifier
-half 99: 100:9 unexpected end of file, expected '}'
+drop 98: 109:5 unexpected '}': every { is already closed
+half 99: 99:19 expected '}': this { is never closed
 drop 99: 108:10 expected identifier
 half 100: 101:30 expected ',' or ')'
 drop 100: ok 829ef75d750ef18c
-half 101: 102:17 unexpected end of file, expected '}'
+half 101: 100:16 expected '}': this { is never closed
 drop 101: 108:10 expected identifier
 half 102: 103:22 unterminated string
 drop 102: ok 7eff2a648fe1d7af
-half 103: 104:19 unexpected end of file, expected '}'
+half 103: 102:33 expected '}': this { is never closed
 drop 103: 108:10 expected identifier
 half 104: 105:71 expected an assignment
 drop 104: ok 2725d66eff7a11b6
 half 105: 106:70 expected an assignment
 drop 105: ok 947d00693c8d8bac
-half 106: 107:9 unexpected end of file, expected '}'
-drop 106: 111:1 unexpected end of file, expected '}'
-half 107: 108:31 unexpected end of file, expected '}'
-drop 107: 111:1 unexpected end of file, expected '}'
-half 108: 109:41 unexpected end of file, expected '}'
-drop 108: 111:1 unexpected end of file, expected '}'
-half 109: 110:3 unexpected end of file, expected '}'
-drop 109: 111:1 unexpected end of file, expected '}'
-half 110: 111:1 unexpected end of file, expected '}'
-drop 110: 111:1 unexpected end of file, expected '}'
+half 106: 104:37 expected '}': this { is never closed
+drop 106: 104:37 expected '}': this { is never closed
+half 107: 100:16 expected '}': this { is never closed
+drop 107: 102:33 expected '}': this { is never closed
+half 108: 99:19 expected '}': this { is never closed
+drop 108: 100:16 expected '}': this { is never closed
+half 109: 99:19 expected '}': this { is never closed
+drop 109: 99:19 expected '}': this { is never closed
+half 110: 35:8 expected '}': this { is never closed
+drop 110: 35:8 expected '}': this { is never closed
 half 111: ok 7800f53508b408c4
 drop 111: ok 7800f53508b408c4

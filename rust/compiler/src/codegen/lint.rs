@@ -10,8 +10,8 @@ const THEME_COLOR_KEYS: [PropKey; 12] = [
     PropKey::BorderColor,
     PropKey::PressColor,
     PropKey::HoverColor,
-    PropKey::HoverBorder,
-    PropKey::PressBorder,
+    PropKey::Ripple,
+    PropKey::CaretColor,
     PropKey::HoverTint,
     PropKey::PressTint,
     PropKey::OffTint,
@@ -48,11 +48,93 @@ fn theme_leaves(e: &Ast, out: &mut Vec<String>) {
     }
 }
 
-fn color_problem(text: &str) -> Option<String> {
-    if text.is_empty() || text == "clear" || text == "none" || ColorRef::parse(text).is_some() {
-        return None;
+fn known_names(name: &str, known: &std::collections::BTreeSet<String>, kind: &str) -> String {
+    let lowered = name.to_lowercase();
+    let limit = 2.max(lowered.chars().count() / 3);
+    let mut scored = Vec::new();
+    for candidate in known {
+        let folded = candidate.to_lowercase();
+        if lowered.chars().count().abs_diff(folded.chars().count()) > limit {
+            continue;
+        }
+        let distance = edit_distance(&lowered, &folded);
+        if distance <= limit {
+            scored.push((distance, candidate));
+        }
     }
-    Some(format!("malformed colour \"{text}\": write a theme token such as .accent, or #rgb, #rrggbb or #rrggbbaa"))
+    scored.sort_unstable();
+    if scored.is_empty() {
+        return format!("; the theme's {kind}: {}", known.iter().map(String::as_str).collect::<Vec<_>>().join(", "));
+    }
+    let near = scored.iter().take(3).map(|(_, name)| format!(".{name}")).collect::<Vec<_>>().join(", ");
+    format!(" (did you mean {near}?)")
+}
+
+fn defines(layer: &Ast, name: &str) -> bool {
+    match layer {
+        Ast::Record(fields) => fields.iter().any(|(key, _)| key == name),
+        Ast::Literal(Value::Record(record)) => record.get(name).is_some(),
+        _ => false,
+    }
+}
+
+impl Codegen<'_> {
+    fn defines_token(&self, name: &str) -> bool {
+        self.file.meta.iter().any(|m| match (m.key.as_str(), &m.value) {
+            ("tokens", layer) => defines(layer, name),
+            ("tokensState", Ast::Literal(Value::String(slot))) => {
+                self.file.state.iter().any(|(s, layer, _)| s == &**slot && defines(layer, name))
+            }
+            _ => false,
+        })
+    }
+
+    fn color_problem(&self, text: &str) -> Option<String> {
+        if matches!(text, "" | "clear" | "none") {
+            return None;
+        }
+        let Some(color) = ColorRef::parse(text) else {
+            return Some(format!(
+                "malformed colour \"{text}\": write a theme token such as .accent, or #rgb, #rrggbb or #rrggbbaa"
+            ));
+        };
+        let theme = self.theme?;
+        let mut pending = vec![&color];
+        while let Some(color) = pending.pop() {
+            match color {
+                ColorRef::Token(name) => {
+                    let base = name.strip_suffix(".darker").or_else(|| name.strip_suffix(".lighter")).unwrap_or(name);
+                    if !matches!(name.as_str(), "none" | "clear")
+                        && !theme.colors.contains(base)
+                        && !self.defines_token(base)
+                    {
+                        return Some(format!(
+                            "unknown colour token .{name}{}",
+                            known_names(base, &theme.colors, "colour tokens")
+                        ));
+                    }
+                }
+                ColorRef::Themed(a, b) | ColorRef::Blend(a, b, ..) => {
+                    pending.push(b);
+                    pending.push(a);
+                }
+                ColorRef::Fixed(base, _) | ColorRef::Alpha(base, _) | ColorRef::Shade(base, _) => pending.push(base),
+                ColorRef::Rgba(_) => {}
+            }
+        }
+        None
+    }
+
+    fn font_problem(&self, name: &str) -> Option<String> {
+        let theme = self.theme?;
+        if name.is_empty() || theme.fonts.contains(name) {
+            return None;
+        }
+        Some(format!(
+            "unknown font style .{name}{}. For a size write .font(size: 15, weight: .semibold)",
+            known_names(name, &theme.fonts, "font styles")
+        ))
+    }
 }
 
 pub(super) fn edit_distance(a: &str, b: &str) -> usize {
@@ -97,8 +179,34 @@ fn may_exit(p: &Prop) -> bool {
 }
 
 impl Codegen<'_> {
+    pub(super) fn lint_pattern(&mut self, name: &str, expr: &Ast, scope: &Scope, loc: Location) {
+        let imported = self.imported_file(scope);
+        if loc.offset >= PRELUDE_BASE && imported.is_none() {
+            return;
+        }
+        let issue = match expr {
+            Ast::Ternary(_, a, b) | Ast::Binary(BinaryOp::Coalesce, a, b) => {
+                self.lint_pattern(name, a, scope, loc);
+                self.lint_pattern(name, b, scope, loc);
+                return;
+            }
+            Ast::Literal(Value::String(s)) => loom_regex::problem(s),
+            Ast::Literal(Value::Int(n)) => loom_regex::problem(&n.to_string()),
+            Ast::EnumCase(s) => loom_regex::problem(s),
+            _ => None,
+        };
+        if let Some(problem) = issue {
+            let message = format!("{name} can't read this pattern and always returns nil: {problem}");
+            if self.linted_input.insert((scope.module(), loc.offset, message.clone())) {
+                let mut warning = error(message, Some(loc));
+                warning.file = imported;
+                self.warnings.push(warning);
+            }
+        }
+    }
+
     pub(super) fn lint_theme(&mut self, key: PropKey, value: &PropValue, e: &Ast, scope: &Scope, loc: Location) {
-        if !self.lints || !THEME_COLOR_KEYS.contains(&key) {
+        if !self.lints || !(THEME_COLOR_KEYS.contains(&key) || key == PropKey::Font && self.theme.is_some()) {
             return;
         }
         let imported = self.imported_file(scope);
@@ -115,7 +223,8 @@ impl Codegen<'_> {
             if self.linted_theme.contains(&site) {
                 continue;
             }
-            let Some(message) = color_problem(&name) else { continue };
+            let message = if key == PropKey::Font { self.font_problem(&name) } else { self.color_problem(&name) };
+            let Some(message) = message else { continue };
             self.linted_theme.insert(site);
             let mut warning = error(message, Some(loc));
             warning.file = imported.clone();

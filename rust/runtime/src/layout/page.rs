@@ -1,21 +1,32 @@
 use super::box_model::Size;
 use super::engine::{Layout, Measurer, TextAnswer};
+use super::geometry::Target;
+use super::legend::Legend;
+use super::shapes;
 use super::style::{Input, LayoutStyle, flag};
-use super::tree::{Kind, NIL, ParentChange, Tree};
+use super::tree::{EMPTY_REVEAL, Kind, NIL, ParentChange, Tree, bit};
+use super::window::{Margins, Pin};
+use crate::hashing::{Map, WordHasher};
+use crate::display::{Paint, Pose, Theme};
 use crate::identity::InstanceId;
 use crate::model::Value;
-use crate::session::{EvaluatedProperty, Instance, Session};
+use crate::session::{EvaluatedProperty, Instance, RowFacts, Session};
 use crate::values::{Error, Result, Values};
-use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const TEXT: u16 = 0;
 const VALUE: u16 = 30;
+const ID: u16 = 48;
 const LINE_LIMIT: u16 = 27;
 const IMAGE: u16 = 29;
 const ELASTIC: u16 = 225;
 const BINDING: u16 = 37;
 const STEPS: u16 = 65;
+const CONTENT_INSETS: u16 = 245;
+const SERIES: u16 = 207;
+const CHART_OPTIONS: u16 = 211;
+const GLASS_WAVE: u16 = 279;
 const SPANS: u16 = 125;
 const MAX_SPANS: usize = 512;
 const PAINT_ONLY: [u64; 5] = [
@@ -45,6 +56,27 @@ fn input<'a>(values: Values<'a>, value: Value) -> Result<Input<'a>> {
     })
 }
 
+pub(super) struct Learned {
+    pub facts: RowFacts,
+    revision: u64,
+    version: u64,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct Rest {
+    revision: u64,
+    edits: [u64; 3],
+    numbers: [u64; 6],
+    flags: [bool; 5],
+}
+
+#[derive(Default)]
+struct Dirty {
+    revision: u64,
+    some: Vec<u32>,
+    all: bool,
+}
+
 #[derive(Clone, Copy)]
 struct Bound {
     identity: InstanceId,
@@ -65,34 +97,72 @@ pub trait TextHost {
 
 pub struct PageLayout {
     pub layout: Layout,
+    pub row_keep: Option<f64>,
+    pub theme: Theme,
+    worn: u64,
+    pub(super) passes: u64,
+    pub(super) rested: Option<Rest>,
+    serial: u64,
+    pub(crate) paints: Vec<Paint>,
+    pub(crate) poses: Map<u32, Pose>,
+    pub(crate) pictures: usize,
     root: u32,
     bound: Vec<Bound>,
     elements: Vec<u32>,
-    by_identity: HashMap<InstanceId, u32>,
+    by_identity: Map<InstanceId, u32>,
     first_child: Vec<u32>,
     next_sibling: Vec<u32>,
     last_child: Vec<u32>,
     children: Vec<u32>,
     removed: Vec<u32>,
+    pub(super) lists: Vec<u32>,
+    pub(super) margins: Margins,
+    pub(super) held: Vec<Pin>,
+    keys: Map<u32, (u64, Vec<u64>)>,
+    pub(super) targets: Vec<Target>,
+    pub(super) facts: Map<InstanceId, Learned>,
+    learned: u64,
+    versions: u64,
+    relearned: bool,
+    dirty: Dirty,
     revision: u64,
-    viewport: Size,
 }
+
+static PAGES: AtomicU64 = AtomicU64::new(1);
 
 impl Default for PageLayout {
     fn default() -> Self {
         Self {
             layout: Layout::default(),
+            row_keep: None,
+            theme: Theme::standard(false),
+            worn: 0,
+            passes: 0,
+            rested: None,
+            serial: PAGES.fetch_add(1, Ordering::Relaxed),
+            paints: Vec::new(),
+            poses: Map::default(),
+            pictures: 0,
             root: NIL,
             bound: Vec::new(),
             elements: Vec::new(),
-            by_identity: HashMap::new(),
+            by_identity: Map::default(),
             first_child: Vec::new(),
             next_sibling: Vec::new(),
             last_child: Vec::new(),
             children: Vec::new(),
             removed: Vec::new(),
+            lists: Vec::new(),
+            margins: Margins::default(),
+            held: Vec::new(),
+            keys: Map::default(),
+            targets: Vec::new(),
+            facts: Map::default(),
+            learned: 0,
+            versions: 0,
+            relearned: false,
+            dirty: Dirty::default(),
             revision: 0,
-            viewport: Size::default(),
         }
     }
 }
@@ -102,24 +172,79 @@ struct Described {
     content: u64,
     value: f64,
     elastic: bool,
+    insets: [f64; 2],
+    paint: Paint,
+    pose: Pose,
+    legend: Option<Legend>,
+    name: u32,
+    target: u32,
 }
 
-fn describe(values: Values<'_>, kind: Kind, props: &[EvaluatedProperty]) -> Result<Described> {
+fn insets(values: Values<'_>, value: Value) -> Result<[f64; 2]> {
+    let mut found = [0.0; 2];
+    if let Value::Record(id) = value {
+        let (keys, fields) = values.record(id)?;
+        for (&key, &field) in keys.iter().zip(fields) {
+            let at = match values.string(key)? {
+                "top" => 0,
+                "bottom" => 1,
+                _ => continue,
+            };
+            let length = input(values, field)?.finite();
+            found[at] = if length.is_nan() { 0.0 } else { length };
+        }
+    }
+    Ok(found)
+}
+
+fn describe(
+    session: &Session<'_>,
+    theme: &mut Theme,
+    kind: Kind,
+    props: &[EvaluatedProperty],
+) -> Result<Described> {
+    let values = session.values();
+    let mut paint = Paint::default();
+    let mut pose = Pose::default();
     let mut style = LayoutStyle::default();
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut hasher = WordHasher::default();
     let mut value = 0.0;
     let mut elastic = false;
+    let mut edges = [0.0; 2];
+    let mut legend = None;
+    let (mut name, mut target) = (NIL, EMPTY_REVEAL);
+    let mut wave = Value::Null;
     for prop in props.iter().filter(|p| p.action.is_none()) {
         let v = input(values, prop.value)?;
+        if Pose::has(prop.key) {
+            pose.apply(prop.key, v);
+        } else {
+            paint.apply(theme, prop.key, v);
+        }
         match prop.key {
             VALUE => value = v.double().unwrap_or(0.0),
             BINDING => {
                 value = v.double().unwrap_or(0.0);
-                if matches!(kind, Kind::Text | Kind::TextField) {
+                if writes_text(kind) {
                     values.text(prop.value)?.hash(&mut hasher);
                 }
             }
             ELASTIC => elastic = v.truthy(),
+            SERIES if kind == Kind::ChartLegend => {
+                hash_value(values, prop.value, &mut hasher, 0)?;
+                legend = Some(shapes::legend(values, prop.value)?);
+            }
+            CHART_OPTIONS if kind == Kind::Chart => {
+                hash_value(values, prop.value, &mut hasher, 0)?;
+                legend = shapes::placeholder(values, prop.value)?;
+            }
+            ID => name = label(&values.text(prop.value)?).unwrap_or(NIL),
+            TEXT if kind == Kind::HScroll => {
+                target = label(&values.text(prop.value)?).unwrap_or(EMPTY_REVEAL);
+                target.hash(&mut hasher);
+            }
+            GLASS_WAVE => wave = prop.value,
+            CONTENT_INSETS => edges = insets(values, prop.value)?,
             38..=40 | 290 => {}
             STEPS if matches!(kind, Kind::Segments | Kind::StepSlider) => {
                 let (count, titled) = steps(values, prop.value)?;
@@ -133,12 +258,42 @@ fn describe(values: Values<'_>, kind: Kind, props: &[EvaluatedProperty]) -> Resu
             }
         }
     }
+    if kind == Kind::Svg {
+        let picture = session.document().vectors().get(paint.vector as usize);
+        style.leaf = picture.map_or_else(Size::default, |p| Size {
+            width: p.width as f64,
+            height: p.height as f64,
+        });
+    }
+    if kind == Kind::GlassWave {
+        let (height, disc) = shapes::wave(values, wave)?;
+        style.leaf.height = height;
+        style.set_flag(flag::DISC, disc);
+    }
+    if kind == Kind::ChartLegend && legend.is_none() {
+        legend = Some(Legend::default());
+    }
     Ok(Described {
         style: style.derived(),
         content: hasher.finish(),
         value,
         elastic,
+        insets: edges,
+        paint,
+        pose,
+        legend,
+        name,
+        target,
     })
+}
+
+fn label(text: &str) -> Option<u32> {
+    if text.is_empty() {
+        return None;
+    }
+    let mut hasher = WordHasher::default();
+    text.hash(&mut hasher);
+    Some((hasher.finish() % EMPTY_REVEAL as u64) as u32)
 }
 
 fn steps(values: Values<'_>, value: Value) -> Result<(usize, bool)> {
@@ -200,7 +355,13 @@ fn hash_value(values: Values<'_>, value: Value, into: &mut impl Hasher, depth: u
     Ok(())
 }
 
-fn plain_text(values: Values<'_>, value: Value) -> Result<String> {
+pub(crate) fn fingerprint(values: Values<'_>, value: Value) -> Result<u64> {
+    let mut hasher = WordHasher::default();
+    hash_value(values, value, &mut hasher, 0)?;
+    Ok(hasher.finish())
+}
+
+pub(crate) fn plain_text(values: Values<'_>, value: Value) -> Result<String> {
     let items = match value {
         Value::Spans(id) => return Ok(values.string(values.spans(id)?.text)?.to_owned()),
         Value::List(range) => values.list(range)?,
@@ -237,7 +398,116 @@ fn last(props: &[EvaluatedProperty], keys: &[u16]) -> Option<Value> {
         .map(|p| p.value)
 }
 
+pub(crate) fn is_field(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::SearchField | Kind::TokenField | Kind::TimePicker | Kind::CodeField | Kind::KeyEntry
+    )
+}
+
+fn writes_text(kind: Kind) -> bool {
+    matches!(kind, Kind::Text | Kind::TextField)
+}
+
+fn content(values: Values<'_>, kind: Kind, props: &[EvaluatedProperty]) -> Result<(String, Value)> {
+    let mut text = String::new();
+    let mut spans = Value::Null;
+    for prop in props.iter().filter(|p| p.action.is_none()) {
+        match prop.key {
+            TEXT => text = values.text(prop.value)?,
+            BINDING if writes_text(kind) || is_field(kind) => text = values.text(prop.value)?,
+            SPANS => {
+                spans = prop.value;
+                text.clear();
+            }
+            _ => {}
+        }
+    }
+    if text.is_empty() && !matches!(spans, Value::Null) {
+        text = plain_text(values, spans)?;
+    }
+    Ok((text, spans))
+}
+
 impl PageLayout {
+    pub fn content(&self, session: &Session<'_>, instance: u32) -> Result<(String, Value)> {
+        let instance = session.instances().get(instance as usize).ok_or(Error::InvalidReference)?;
+        let props = instance.properties.slice(session.properties());
+        let kind = Kind::from_code(instance.kind).unwrap_or(Kind::Group);
+        content(session.values(), kind, props.ok_or(Error::InvalidReference)?)
+    }
+
+    pub fn text_size<H: TextHost>(
+        &self,
+        session: &Session<'_>,
+        host: &mut H,
+        e: u32,
+        width: f64,
+    ) -> Result<Size> {
+        let mut measurer = PageMeasurer {
+            session,
+            bound: &self.bound,
+            host,
+            failure: None,
+        };
+        measurer.answer(e, width).map(|answer| answer.size)
+    }
+
+    pub fn wear(&mut self, theme: Theme, session: &Session<'_>) -> Result<()> {
+        self.theme = theme;
+        self.worn += 1;
+        for index in 0..self.elements.len() {
+            self.refresh(session, index)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn stamp(&self) -> [u64; 5] {
+        let edits = self.layout.tree.scroll_print();
+        [self.serial, self.revision, self.worn, edits, self.passes]
+    }
+
+    pub(super) fn rest(&self, session: &Session<'_>, viewport: Size) -> Rest {
+        let layout = &self.layout;
+        let flags = [
+            layout.fractional_frames,
+            layout.visible_resize_only,
+            layout.visible_reflow_only,
+            layout.right_to_left,
+            layout.holds_hidden_pages,
+        ];
+        let numbers = [
+            layout.scale,
+            layout.interface_scale,
+            layout.resize_margin,
+            self.row_keep.unwrap_or(f64::NEG_INFINITY),
+            viewport.width,
+            viewport.height,
+        ];
+        Rest {
+            revision: session.revision(),
+            edits: [
+                layout.tree.scroll_print(),
+                layout.arrange_count as u64,
+                layout.move_count as u64,
+            ],
+            numbers: numbers.map(f64::to_bits),
+            flags,
+        }
+    }
+
+    pub(super) fn is_calm(&self) -> bool {
+        let layout = &self.layout;
+        self.root != NIL
+            && layout.tree.boundaries.is_empty()
+            && layout.deferred.is_empty()
+            && layout.tree.n(self.root).bits & bit::PENDING == 0
+    }
+
+    pub fn pose(&self, e: u32) -> Pose {
+        self.poses.get(&e).copied().unwrap_or_default()
+    }
+
     pub fn root(&self) -> u32 {
         self.root
     }
@@ -246,31 +516,116 @@ impl PageLayout {
         self.elements.get(instance).copied()
     }
 
+    pub(crate) fn instance_of(&self, element: u32) -> u32 {
+        self.bound[element as usize].instance
+    }
+
+    pub(super) fn identity(&self, element: u32) -> InstanceId {
+        self.bound[element as usize].identity
+    }
+
+    pub fn instance(&self, element: u32) -> Option<u32> {
+        self.bound.get(element as usize).map(|b| b.instance)
+    }
+
+    pub(super) fn note(&mut self, session: &Session<'_>) {
+        let (revision, dirty) = (session.revision(), &mut self.dirty);
+        if dirty.revision == revision {
+            return;
+        }
+        match session.changed() {
+            Some(changed) if dirty.revision + 1 == revision => dirty.some.extend_from_slice(changed),
+            _ => dirty.all = true,
+        }
+        dirty.revision = revision;
+    }
+
+    pub(super) fn learn(&mut self, session: &mut Session<'_>) -> Result<()> {
+        self.note(session);
+        if self.learned == session.revision() {
+            return Ok(());
+        }
+        let lists: Vec<InstanceId> = if self.dirty.all {
+            let instances = session.instances().iter();
+            instances
+                .filter(|i| i.kind == Kind::ForEach as u8)
+                .map(|i| i.identity)
+                .filter(|&id| session.lazy_rows(id).is_some())
+                .collect()
+        } else {
+            self.lists.iter().map(|&e| self.identity(e)).collect()
+        };
+        for &id in &lists {
+            let revision = session.row_facts_revision(id)?;
+            let known = self.facts.get_mut(&id);
+            if known.as_ref().is_some_and(|known| known.revision == revision) {
+                continue;
+            }
+            let facts = session.row_facts(id)?;
+            if let Some(known) = known
+                && known.facts == facts
+            {
+                known.revision = revision;
+                continue;
+            }
+            self.versions += 1;
+            self.relearned = true;
+            let version = self.versions;
+            self.facts.insert(id, Learned { facts, revision, version });
+        }
+        if self.facts.len() > lists.len() {
+            self.facts.retain(|id, _| lists.contains(id));
+        }
+        self.learned = session.revision();
+        Ok(())
+    }
+
+    fn matches(&self, instances: &[Instance]) -> bool {
+        self.elements.len() == instances.len()
+            && self.elements.iter().zip(instances).all(|(&e, i)| {
+                let index = i.row_index.unwrap_or(u32::MAX);
+                self.bound[e as usize].identity == i.identity
+                    && (index == u32::MAX || self.layout.tree.n(e).row == index)
+            })
+    }
+
     pub fn sync(&mut self, session: &Session<'_>) -> Result<()> {
+        self.note(session);
         if self.revision == session.revision() {
             return Ok(());
         }
+        if self.revision == 0 {
+            self.margins = Margins::read(session)?;
+            self.layout.fractional_frames = self.margins.fractional;
+            self.pictures = session.document().vectors().len();
+        }
         let instances = session.instances();
-        let same = self.elements.len() == instances.len()
-            && self
-                .elements
-                .iter()
-                .zip(instances)
-                .all(|(&e, i)| self.bound[e as usize].identity == i.identity);
-        if instances.iter().any(|i| Kind::from_code(i.kind).is_none()) {
+        let all = self.dirty.all;
+        let same = !self.relearned && (!all || self.matches(instances));
+        if all && instances.iter().any(|i| Kind::from_code(i.kind).is_none()) {
             return Err(Error::Unsupported("element kind"));
         }
         self.layout.tree.begin_marks();
         if !same {
             self.adopt(instances);
         }
-        for index in 0..instances.len() {
-            self.refresh(session, index)?;
+        if all {
+            for index in 0..instances.len() {
+                self.refresh(session, index)?;
+            }
+        } else {
+            for at in 0..self.dirty.some.len() {
+                self.refresh(session, self.dirty.some[at] as usize)?;
+            }
         }
         if !same {
-            self.connect(instances);
+            self.connect(session)?;
+            self.find_targets(session)?;
         }
         self.layout.tree.end_marks();
+        self.dirty.some.clear();
+        self.dirty.all = false;
+        self.relearned = false;
         self.revision = session.revision();
         Ok(())
     }
@@ -295,6 +650,7 @@ impl PageLayout {
                     };
                     if e as usize == self.bound.len() {
                         self.bound.push(bound);
+                        self.paints.push(Paint::default());
                     } else {
                         self.bound[e as usize] = bound;
                     }
@@ -323,7 +679,20 @@ impl PageLayout {
             .ok_or(Error::InvalidReference)?;
         let tree = &mut self.layout.tree;
         let kind = tree.n(e).kind;
-        let next = describe(session.values(), kind, props)?;
+        let next = describe(session, &mut self.theme, kind, props)?;
+        self.paints[e as usize] = next.paint;
+        if next.pose != Pose::default() {
+            self.poses.insert(e, next.pose);
+        } else if !self.poses.is_empty() {
+            self.poses.remove(&e);
+        }
+        if let Some(legend) = next.legend {
+            self.layout.legends.insert(e, legend);
+        } else if kind == Kind::Chart {
+            self.layout.legends.remove(&e);
+        }
+        let tree = &mut self.layout.tree;
+        tree.m(e).name = next.name;
         let old = tree.style(e);
         let restyled = *old != next.style;
         let rewritten = self.bound[e as usize].content != next.content;
@@ -340,6 +709,9 @@ impl PageLayout {
             layout |= pager && scroll.value != next.value;
             scroll.value = next.value;
             scroll.elastic = next.elastic;
+            scroll.target = next.target;
+            layout |= [scroll.inset_top, scroll.inset_bottom] != next.insets;
+            [scroll.inset_top, scroll.inset_bottom] = next.insets;
         }
         self.bound[e as usize].content = next.content;
         if layout {
@@ -351,7 +723,9 @@ impl PageLayout {
         Ok(())
     }
 
-    fn connect(&mut self, instances: &[Instance]) {
+    fn connect(&mut self, session: &Session<'_>) -> Result<()> {
+        let instances = session.instances();
+        self.lists.clear();
         let count = instances.len();
         for list in [
             &mut self.first_child,
@@ -386,11 +760,108 @@ impl PageLayout {
                 self.layout.tree.forget_laid(e);
                 self.layout.tree.mark(e, true, ParentChange::None);
             }
+            if instances[index].kind == Kind::ForEach as u8
+                && let Some((count, _)) = session.lazy_rows(instances[index].identity)
+            {
+                self.fill_rows(session, index, count as usize)?;
+            }
         }
         for e in self.removed.drain(..) {
+            self.keys.remove(&e);
+            self.poses.remove(&e);
+            self.layout.legends.remove(&e);
             self.layout.tree.remove(e);
         }
         self.layout.tree.recycle();
+        Ok(())
+    }
+
+    fn fill_rows(&mut self, session: &Session<'_>, index: usize, count: usize) -> Result<()> {
+        let e = self.elements[index];
+        self.lists.push(e);
+        let tree = &mut self.layout.tree;
+        let learned = self.facts.get(&session.instances()[index].identity);
+        let facts = learned.map(|learned| &learned.facts);
+        let version = learned.map_or(0, |learned| learned.version);
+        let hint = |at: usize| {
+            facts.and_then(|f| f.heights.get(at)).map_or(0.0, |&h| super::rows::stored(h))
+        };
+        if !tree.is_lazy(e) {
+            let rows = tree.make_lazy(e);
+            rows.elements = vec![NIL; count];
+            rows.heights = (0..count).map(hint).collect();
+            tree.mark(e, true, ParentChange::None);
+        }
+        let keys = facts.map_or(&[][..], |f| &f.keys);
+        let (laid, known) = self.keys.entry(e).or_default();
+        if tree.rows(e).count() != count || (*laid != version && known != keys) {
+            tree.forget_laid(e);
+            tree.mark(e, true, ParentChange::None);
+            let rows = tree.rows_mut(e);
+            let places: Map<u64, usize> =
+                known.iter().enumerate().rev().map(|(at, &key)| (key, at)).collect();
+            let heights = (0..count).map(|at| {
+                let old = keys.get(at).and_then(|key| places.get(key));
+                old.and_then(|&old| rows.heights.get(old).copied()).unwrap_or_else(|| hint(at))
+            });
+            rows.heights = heights.collect();
+            rows.elements = vec![NIL; count];
+            rows.offsets.clear();
+            rows.valid = false;
+            rows.placed = false;
+            rows.full_grid = false;
+            known.clear();
+            known.extend_from_slice(keys);
+        }
+        *laid = version;
+        let headers = facts.map_or(&[][..], |f| &f.sections);
+        if tree.rows(e).headers != headers {
+            let rows = tree.rows_mut(e);
+            rows.headers = headers.to_vec();
+            rows.request_reflow(0, usize::MAX, true);
+            for at in 0..tree.children(e).len() {
+                let row = tree.children(e)[at];
+                tree.invalidate(row);
+            }
+            tree.mark(e, true, ParentChange::None);
+        }
+        for element in tree.rows_mut(e).elements.iter_mut() {
+            *element = NIL;
+        }
+        let mut child = self.first_child[index];
+        while child != NIL {
+            let row = &session.instances()[child as usize];
+            if let Some(at) = row.row_index {
+                tree.realized(e, at as usize, self.elements[child as usize]);
+            }
+            child = self.next_sibling[child as usize];
+        }
+        Ok(())
+    }
+
+    pub fn scroll_by(&mut self, e: u32, distance: f64) -> bool {
+        let tree = &mut self.layout.tree;
+        let node = tree.n(e);
+        let (kind, width) = (node.kind, node.frame.width);
+        if !distance.is_finite() || !matches!(kind, Kind::Scroll | Kind::HScroll) {
+            return false;
+        }
+        let offset = tree.offset(e);
+        if kind == Kind::HScroll {
+            let furthest = (tree.content(e).width - width).max(0.0);
+            let x = (offset.x + distance).max(0.0).min(furthest);
+            tree.own_scroll(e).offset.x = x;
+            return x != offset.x;
+        }
+        let furthest = tree.max_offset(e);
+        let y = (offset.y + distance).max(0.0).min(furthest);
+        let bottom = tree.anchors_bottom(e);
+        let scroll = tree.own_scroll(e);
+        scroll.offset.y = y;
+        if bottom {
+            scroll.sticks_to_bottom = y >= furthest - 0.5;
+        }
+        y != offset.y
     }
 
     pub fn layout<H: TextHost>(
@@ -410,7 +881,6 @@ impl PageLayout {
             failure: None,
         };
         self.layout.layout(&mut measure, self.root, viewport);
-        self.viewport = viewport;
         match measure.failure {
             Some(error) => Err(error),
             None => Ok(()),
@@ -440,12 +910,8 @@ impl<H: TextHost> PageMeasurer<'_, '_, H> {
         let (instance, props) = self.properties(e);
         let values = self.session.values();
         let line_limit = last(props, &[LINE_LIMIT]).and_then(|v| values.integer(v));
-        let spans = last(props, &[SPANS]).filter(|v| !matches!(v, Value::Null));
-        let text = match (spans, last(props, &[TEXT, BINDING])) {
-            (Some(spans), _) => plain_text(values, spans)?,
-            (None, Some(text)) => values.text(text)?,
-            (None, None) => String::new(),
-        };
+        let kind = Kind::from_code(self.session.instances()[instance as usize].kind);
+        let (text, _) = content(values, kind.unwrap_or(Kind::Group), props)?;
         Ok(self.host.text(
             TextItem {
                 text: &text,

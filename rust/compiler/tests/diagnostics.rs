@@ -52,44 +52,53 @@ fn either_branch_can_be_nil_for_an_optional_type() {
 }
 
 #[test]
-fn a_reorderable_loop_needs_a_key_that_follows_its_item() {
-    let page = |items: &str, key: &str| {
-        format!(
+fn reorderable_keys_do_not_enable_unsupported_mutations() {
+    for (items, key) in [
+        ("[1, 2]", ""),
+        ("[[n: 1], [n: 2]]", ""),
+        ("[]", ""),
+        ("[1, 2]", " key x"),
+        ("[[id: 1], [id: 2]]", ""),
+        ("[[key: 1], [key: 2]]", ""),
+        ("[[n: 1]]", " key x.n"),
+    ] {
+        let source = format!(
             "state xs = {items}\nVStack {{\n    for x in xs{key} {{ Text(\"a\") }}.onMove {{ xs.move(from: from, to: to) }}\n}}"
-        )
-    };
-    for (items, key) in [("[1, 2]", ""), ("[[n: 1], [n: 2]]", ""), ("[]", "")] {
-        let error = compiled(&page(items, key)).err().unwrap();
-        assert!(
-            error.message.starts_with("a for loop with .onMove needs a key that follows its item"),
-            "{}",
-            error.message
         );
-        assert_eq!(error.line, 3);
-    }
-    for (items, key) in
-        [("[1, 2]", " key x"), ("[[id: 1], [id: 2]]", ""), ("[[key: 1], [key: 2]]", ""), ("[[n: 1]]", " key x.n")]
-    {
-        assert!(compiled(&page(items, key)).is_ok(), "{items}{key}");
+        let error = compiled(&source).err().unwrap();
+        assert_eq!(error.message, move_error("xs"));
+        assert_eq!((error.line, error.column), (3, 47 + key.len() as u32));
+        assert!(compiled(&source.replace("xs.move(from: from, to: to)", "emit(\"move\", from, to)")).is_ok());
     }
 }
 
 #[test]
-fn a_hold_to_move_is_not_yet_supported() {
-    let error = compiled("state xs = [1]\nVStack {\n    for x in xs key x { Text(\"a\") }.onMove(hold: true) { }\n}")
-        .err()
-        .unwrap();
-    assert!(error.message.contains("hold"), "{}", error.message);
-    assert!(error.message.contains("supported yet"), "{}", error.message);
+fn a_hold_to_move_accepts_a_value_and_rejects_a_block() {
+    let source = "state xs = [1]\nVStack {\n    for x in xs key x { Text(\"a\") }.onMove(hold: true) { }\n}";
+    assert!(compiled(source).is_ok());
+    let error = compiled(&source.replace("true", "{}")).err().unwrap();
+    assert_eq!(error.message, ".onMove takes only hold: and exclusive:");
+    assert_eq!((error.line, error.column), (3, 37));
+}
+
+fn move_error(target: &str) -> String {
+    format!(
+        "unknown mutation .move(): {target} takes = value, += value, -= value, *= value, .toggle(), .append(value) or .remove(at: index)"
+    )
 }
 
 #[test]
-fn a_move_takes_from_and_to() {
+fn move_is_not_a_state_mutation() {
     for change in ["xs.move(0, 1)", "xs.move(to: 1, from: 0)", "xs.move(from: 0)", "xs.move(from: 0, to: 1, by: 2)"] {
         let error = compiled(&format!("state xs = [1, 2]\non go() {{ {change} }}\nText(\"a\")")).err().unwrap();
-        assert!(!error.message.is_empty(), "{change}");
+        assert_eq!(error.message, move_error("xs"));
+        assert_eq!((error.line, error.column), (2, 18));
     }
-    assert!(compiled("state xs = [[tags: [1, 2]]]\non go(i) { xs[i].tags.move(from: 0, to: 1) }\nText(\"a\")").is_ok());
+    let error = compiled("state xs = [[tags: [1, 2]]]\non go(i) { xs[i].tags.move(from: 0, to: 1) }\nText(\"a\")")
+        .err()
+        .unwrap();
+    assert_eq!(error.message, move_error("xs[…].tags"));
+    assert_eq!((error.line, error.column), (2, 27));
 }
 
 #[test]
@@ -159,4 +168,239 @@ fn host_growing_lists_make_expensive_loop_warning_opt_in() {
     assert_eq!(regular.document.encoded().unwrap(), checked.document.encoded().unwrap());
     assert!(!regular.warnings.iter().any(|w| w.message.contains("builds every row")));
     assert!(checked.warnings.iter().any(|w| w.message.contains("builds every row")));
+}
+
+#[test]
+fn emitter_limits_report_the_offending_argument() {
+    for (arg, message) in [
+        ("rate: 10001", "Emitter3D(rate:) is 0…10000"),
+        ("fields: [1,2,3,4,5]", "Emitter3D takes at most 4 fields, got 5"),
+        ("blend: .bad", "Emitter3D(blend:) is \"additive\" or \"alpha\""),
+        (
+            "sizeCurve: [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]",
+            "Emitter3D(sizeCurve:) takes at most 16 [time, value] keys, got 17",
+        ),
+    ] {
+        let source = format!("Scene3D(camera: [0, 0, 5]) {{ Emitter3D(image: \"x\", {arg}) }}");
+        let error = compiled(&source).err().unwrap();
+        assert_eq!((error.line, error.column), (1, 52));
+        assert_eq!(error.message, message);
+    }
+}
+
+#[test]
+fn shader_calls_match_swift_diagnostics() {
+    for (kind, body, view, expected) in [
+        (
+            "FILL",
+            "return loom_color(u.args[0]);",
+            "MetalView(\"draw\", 2)",
+            "4:1: argument 1 of shader draw is a colour (loom_color(u.args[0])); got a number",
+        ),
+        (
+            "FILL",
+            "return u.args[1];",
+            "Text(\"a\").shader(\"draw\")",
+            "4:11: draw is a LOOM_FILL shader; use it with MetalView(\"draw\")",
+        ),
+        (
+            "COLOR_EFFECT",
+            "return color;",
+            "Text(\"a\").layerEffect(\"draw\")",
+            "4:11: .layerEffect needs a layer shader; draw is a color shader",
+        ),
+        ("FILL", "return u.args[0];", "MetalView(\"draw\", 2, 3)", "4:1: shader draw reads 1 argument but gets 2"),
+        (
+            "INSTANCE",
+            "return u.args[0];",
+            "MetalView(\"draw\", instances: 3, place: \"draw\")",
+            "4:33: place: needs a LOOM_PLACE shader; draw is a instance shader",
+        ),
+        (
+            "PLACE",
+            "return u.args[1];",
+            "MetalView(\"draw\")",
+            "4:1: draw is a LOOM_PLACE shader; name it in place: of an instanced MetalView",
+        ),
+    ] {
+        let source = format!("shader draw \"\"\"\nLOOM_{kind}(draw) {{ {body} }}\n\"\"\"\n{view}\n");
+        assert_eq!(compiled(&source).err().unwrap().to_string(), expected);
+    }
+}
+
+#[test]
+fn document_errors_identify_the_unclosed_token() {
+    for (source, expected) in [
+        ("VStack {\n    HStack {\n Text(\"x\")\n}", "2:12: expected '}': this { is never closed"),
+        ("VStack {\nstate a = 1\n}", "1:8: expected '}': this { is never closed"),
+        (
+            "VStack {\n    state a = 1\n}",
+            "2:5: state belongs at the top level of the document, outside views, components and actions",
+        ),
+        ("Text(\"a\") }", "1:11: unexpected '}': every { is already closed"),
+        ("VStack { /*", "1:10: unterminated comment"),
+        ("Text(\"a\nText(\"b\")", "1:6: unterminated string"),
+    ] {
+        assert_eq!(compiled(source).err().unwrap().to_string(), expected);
+    }
+}
+
+#[test]
+fn warnings_keep_escape_and_trailing_comment_locations() {
+    let libraries = Libraries::standard();
+    let options = Options {
+        trust: loom_compiler::Trust::App,
+        prelude: None,
+        libraries: &libraries,
+        resolver: None,
+        source_id: None,
+        lints: true,
+        pixels: false,
+    };
+    let warnings = compile(r#"Text("\(str("x\q"))")"#, &options).unwrap().warnings;
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(
+        warnings[0].to_string(),
+        r#"1:15: \q is not a string escape: the backslash is dropped and the text keeps "q". For a regular expression write \\q; for a character by its code use fromCodepoints([113])"#
+    );
+    let warnings = compile("Text(\"a\") /*", &options).unwrap().warnings;
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].strict);
+    assert_eq!(warnings[0].to_string(), "1:11: this /* has no */, so the rest of the document is a comment");
+}
+
+#[test]
+fn mixed_records_fail_at_the_first_incompatible_entry() {
+    for (source, column) in [("state a = [1, 2: 3]", 16), ("state a = [k: 1, 2]", 19)] {
+        let error = compiled(source).err().unwrap();
+        assert_eq!(error.message, "record fields cannot mix with list items");
+        assert_eq!((error.line, error.column), (1, column));
+    }
+    assert!(compiled("state a = true ? 1.2% : 2.5%\nText(str(a))").is_ok());
+}
+
+#[test]
+fn only_declarations_can_be_skipped_as_viewless_modules() {
+    let empty = compiled("").err().unwrap();
+    assert!(empty.module_warnings.is_none());
+    let module = compiled("func f() = 1").err().unwrap();
+    assert_eq!(module.module_warnings.as_deref(), Some(&[][..]));
+}
+
+#[test]
+fn argument_errors_and_keyword_subscripts_use_their_own_locations() {
+    for (source, diagnostic) in
+        [("Text(st: 1)", "1:6: unknown argument st"), (r#"Text("a").onTap { emit["a"}"#, "1:27: expected ']'")]
+    {
+        assert_eq!(compiled(source).err().unwrap().to_string(), diagnostic);
+    }
+}
+
+#[test]
+fn a_value_is_not_a_missing_library() {
+    for (source, message) in [
+        (
+            "func f(a) = a.ext(1)\nText(f(2))",
+            "unknown function ext on a: a value takes only functions of the standard library, as in a.upper()",
+        ),
+        ("func ext(x) = x\nstate n = 1\nText(n.ext())", "unknown function ext on n; write ext(n)"),
+        ("Text(text.measure(1))", "add `import text` to use text.measure"),
+    ] {
+        assert_eq!(compiled(source).err().unwrap().message, message);
+    }
+}
+
+fn theme_lints(source: &str) -> Vec<CompileError> {
+    let libraries = Libraries::standard();
+    let theme = loom_compiler::ThemeVocabulary {
+        colors: ["accent", "background", "card", "secondary", "text", "clear"].map(String::from).into(),
+        fonts: ["body", "title", "largeTitle"].map(String::from).into(),
+    };
+    let options = Options {
+        trust: loom_compiler::Trust::App,
+        prelude: None,
+        libraries: &libraries,
+        resolver: None,
+        source_id: None,
+        lints: true,
+        pixels: false,
+    };
+    loom_compiler::compile_with_theme(source, &options, &theme, false).unwrap().warnings
+}
+
+#[test]
+fn unknown_colours_and_font_styles_are_strict() {
+    let found = theme_lints(
+        r#"state on = false
+VStack {
+    Text("a").color(.nonexistentToken).background(on ? .card : .bacground)
+    Text("b").font(.hugeTitle)
+    Text("c", color: .secondry)
+}"#,
+    );
+    assert_eq!(found.iter().map(|w| w.line).collect::<Vec<_>>(), [3, 3, 4, 5]);
+    assert!(found.iter().all(|w| w.strict));
+    assert_eq!(
+        found[0].message,
+        "unknown colour token .nonexistentToken; the theme's colour tokens: accent, background, card, clear, secondary, text"
+    );
+    assert_eq!(found[1].message, "unknown colour token .bacground (did you mean .background?)");
+    assert_eq!(
+        found[2].message,
+        "unknown font style .hugeTitle (did you mean .largeTitle?). For a size write .font(size: 15, weight: .semibold)"
+    );
+    assert_eq!(found[3].message, "unknown colour token .secondry (did you mean .secondary?)");
+}
+
+#[test]
+fn declared_token_layers_extend_the_theme() {
+    assert!(
+        theme_lints(
+            r#"meta tokens = ["listGray": "secondary", "highlight": "background@0.25"]
+Text("Archive").color(.listGray).background(.highlight)"#
+        )
+        .is_empty()
+    );
+    assert!(
+        theme_lints(
+            r#"meta tokensState = "palette"
+state palette = ["listGray": "secondary"]
+Text("Archive").color(.listGray)"#
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        theme_lints(
+            r#"meta tokens = ["listGray": "secondary"]
+Text("Archive").color(.listGrey)"#
+        )
+        .len(),
+        1
+    );
+}
+
+#[test]
+fn invalid_values_and_constants_have_different_severities() {
+    for (modifier, diagnostic, strict) in [
+        (
+            ".padding(.horizontal)",
+            "1:20: .padding needs a number, so .horizontal has no effect; write .padding(horizontal: 16)",
+            true,
+        ),
+        (
+            ".fontWeight(700)",
+            r#"1:23: .fontWeight doesn't know the weight "700" and shows regular text (did you mean bold?)"#,
+            false,
+        ),
+        (
+            ".keyframes(curve: .spring)",
+            r#"1:22: .keyframes doesn't know the curve "spring" and runs with "linear"; it knows linear, easeIn, easeOut, easeInOut, default"#,
+            false,
+        ),
+    ] {
+        let found = theme_lints(&format!(r#"Text("hi"){modifier}"#));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].to_string(), diagnostic);
+        assert_eq!(found[0].strict, strict);
+    }
 }

@@ -62,6 +62,24 @@ impl<'a> Arguments<'a> {
             ))
         }
     }
+    pub fn runtime_environment(&self) -> Result<Configured, String> {
+        let mut configured = self.environment()?;
+        if configured
+            .profile
+            .as_ref()
+            .is_some_and(|p| p.name == "Telegram")
+        {
+            let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+            if let Some(root) = configured
+                .root
+                .as_deref()
+                .or_else(|| cwd.ancestors().find(|p| p.join("Telegram-Mac").is_dir()))
+            {
+                configured.env.strings = crate::runner::strings::telegram(root);
+            }
+        }
+        Ok(configured)
+    }
     pub fn environment(&self) -> Result<Configured, String> {
         let trust = match self.values.get("--trust").copied().unwrap_or("app") {
             "app" => Trust::App,
@@ -76,7 +94,7 @@ impl<'a> Arguments<'a> {
         let mut profile = None;
         let mut prelude = None;
         if let Some(&dir) = self.values.get("--profile") {
-            let p = Profile::load(Path::new(dir)).map_err(|e| format!("{dir}: {e}"))?;
+            let mut p = Profile::load(Path::new(dir)).map_err(|e| format!("{dir}: {e}"))?;
             if let Some(source) = &p.prelude {
                 prelude = Some((p.prelude_path.clone(), source.clone()));
             }
@@ -84,6 +102,7 @@ impl<'a> Arguments<'a> {
             for lib in &p.libraries {
                 env.libraries.declare(lib.clone())
             }
+            env.modules = std::mem::take(&mut p.modules);
             profile = Some(p);
         }
         if let Some(&path) = self.values.get("--prelude") {

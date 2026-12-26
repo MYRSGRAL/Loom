@@ -81,12 +81,19 @@ impl Profile {
         };
         for path in declarations {
             let library = Library::from_json(&read(path, 1 << 20)?).map_err(|e| format!("{}: {e}", path.display()))?;
-            libraries.declare(library);
+            libraries.declare_if_absent(library);
         }
         Ok(Self { libraries, prelude, host })
     }
 
-    pub fn document(&self, input: &str, show_dump: bool, skip_modules: bool) -> ResultOf<Output> {
+    pub fn document(
+        &self,
+        input: &str,
+        show_dump: bool,
+        skip_modules: bool,
+        trust: loom_compiler::Trust,
+        embed: bool,
+    ) -> ResultOf<Output> {
         let path = Path::new(input).canonicalize()?;
         let root = path.parent().ok_or("missing directory")?;
         let source = read(&path, 16 << 20)?;
@@ -95,7 +102,7 @@ impl Profile {
                 return Ok(module.clone());
             }
             if !(name.starts_with("./") || name.starts_with("../")) {
-                return Err(format!("unknown module {name}"));
+                return Err("expected a relative .loom module path or a built-in loom: module".into());
             }
             let base = importer.and_then(|s| Path::new(s).parent()).unwrap_or(root);
             let file = base.join(name).canonicalize().map_err(|e| e.to_string())?;
@@ -105,7 +112,7 @@ impl Profile {
             Ok(ModuleSource { id: file.to_string_lossy().into_owned(), text: read(&file, 1 << 20)? })
         };
         let options = Options {
-            trust: loom_compiler::Trust::App,
+            trust,
             prelude: self.prelude.as_ref(),
             libraries: &self.libraries,
             resolver: Some(&resolve),
@@ -116,11 +123,19 @@ impl Profile {
 
         let mut out = Output::default();
         match compile(&source, &options) {
-            Ok(result) => {
+            Ok(mut result) => {
                 for warning in &result.warnings {
                     out.stderr += &format!("{}:{warning} (warning)\n", warning.file.as_deref().unwrap_or(input));
                 }
-                let doc = &result.document;
+                let doc = &mut result.document;
+                if embed
+                    && trust == loom_compiler::Trust::App
+                    && let Err(e) = loom_compiler::shader::embed_library(doc, input)
+                {
+                    out.status = 1;
+                    out.stderr += &format!("{input}:{e}\n");
+                    return Ok(out);
+                }
                 match doc.encoded() {
                     Ok(bytes) => {
                         if show_dump {
@@ -141,10 +156,16 @@ impl Profile {
                     }
                 }
             }
-            Err(error) if skip_modules && error.message == "no views" && error.line == 0 => {
-                out.stdout = format!("{input}: module\n");
-            }
             Err(error) => {
+                if let Some(warnings) = &error.module_warnings {
+                    for warning in warnings {
+                        out.stderr += &format!("{}:{warning} (warning)\n", warning.file.as_deref().unwrap_or(input));
+                    }
+                    if skip_modules {
+                        out.stdout = format!("{input}: module\n");
+                        return Ok(out);
+                    }
+                }
                 out.status = 1;
                 out.stderr += &format!("{}:{error}\n", error.file.as_deref().unwrap_or(input));
                 if error.file.is_none()

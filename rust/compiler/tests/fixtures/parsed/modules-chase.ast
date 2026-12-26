@@ -17,7 +17,7 @@ func "step" ["cfg" "c" "p" "forward" "velocity" "bank" "landed" "dt"] (? (id "la
 func "pull" ["c" "hit"] (? (eq (id "hit" 21:21@1199) (lit null)) (id "c" 21:34@1212) (rec [("eye" (call "v.madd" 21:46@1224 [(list [(field (id "hit" 21:54@1232) "x" 21:58@1236) (field (id "hit" 21:61@1239) "y" 21:65@1243) (field (id "hit" 21:68@1246) "z" 21:72@1250)]) (call "v.norm" 21:76@1254 [(call "v.sub" 21:83@1261 [(field (id "c" 21:89@1267) "look" 21:91@1269) (list [(field (id "hit" 21:98@1276) "x" 21:102@1280) (field (id "hit" 21:105@1283) "y" 21:109@1287) (field (id "hit" 21:112@1290) "z" 21:116@1294)])])]) (lit double 3fd3333333333333)])) ("look" (field (id "c" 21:136@1314) "look" 21:138@1316)) ("roll" (field (id "c" 21:152@1330) "roll" 21:154@1332)) ("orbit" (field (id "c" 21:169@1347) "orbit" 21:171@1349)) ("mode" (field (id "c" 21:186@1364) "mode" 21:188@1366))])) 21:6@1184
 func "up" ["c"] (call "v.madd" 26:12@1480 [(call "v.scale" 26:19@1487 [(list [(lit int 0) (lit int 1) (lit int 0)]) (call "cos" 26:38@1506 [(field (id "c" 26:42@1510) "roll" 26:44@1512)])]) (id "r" 26:52@1520) (call "sin" 26:55@1523 [(field (id "c" 26:59@1527) "roll" 26:61@1529)])]) 23:6@1378
 half 0: ok 5c6eb03252334cc0
-drop 0: ok 1cb23ccb6e9cf738
+drop 0: ok a7d71f452c94e31c
 half 1: ok a5d33b8f8e620465
 drop 1: ok c6a0afe937ca8b45
 half 2: 3:77 unterminated string
@@ -30,19 +30,19 @@ half 5: ok 2bcdeeec5ff1cd69
 drop 5: ok 11a6b5ea3b52cc09
 half 6: 7:14 expected ',' or ')'
 drop 6: 9:12 expected identifier
-half 7: 8:21 unexpected end of file in action
+half 7: 7:27 expected '}': this { is never closed
 drop 7: ok a5f9e88ed8584588
 half 8: 9:48 expected ',' or ']'
 drop 8: ok e874e0809d9cb43b
 half 9: 10:82 expected an expression
 drop 9: ok 5347e029ad895503
-half 10: 11:1 unexpected end of file in action
-drop 10: 12:6 expected an assignment
+half 10: 7:27 expected '}': this { is never closed
+drop 10: 7:27 expected '}': this { is never closed
 half 11: ok 62ce2169d34d762e
 drop 11: ok 3f057ea86a9e0381
 half 12: 13:30 expected identifier
 drop 12: 17:19 expected identifier
-half 13: 14:23 unexpected end of file in action
+half 13: 13:59 expected '}': this { is never closed
 drop 13: ok 10a921b5ce9d8336
 half 14: 15:37 expected ',' or ')'
 drop 14: ok 6b4877bdb946bb63
@@ -52,8 +52,8 @@ half 16: 17:25 expected an expression
 drop 16: ok 72a7807ec366862
 half 17: 18:127 expected an expression
 drop 17: ok 596b235e5c2546d8
-half 18: 19:1 unexpected end of file in action
-drop 18: 20:6 expected an assignment
+half 18: 13:59 expected '}': this { is never closed
+drop 18: 13:59 expected '}': this { is never closed
 half 19: ok 5480be25bdcde1a2
 drop 19: ok 47c85868c56190dc
 half 20: 21:97 expected an expression
@@ -61,14 +61,14 @@ drop 20: ok a96319b3a1b4d1bc
 half 21: ok e6fb8f2cab4353b6
 drop 21: ok 9b18947e8f00a870
 half 22: ok aa8143d7dccb64fa
-drop 22: 26:1 expected identifier
+drop 22: 26:1 unexpected '}': every { is already closed
 half 23: 24:21 expected ',' or ')'
 drop 23: ok aaff7c1e1b0730ac
 half 24: 25:21 expected ',' or ')'
 drop 24: ok 629c8c5503189d7a
 half 25: 26:34 expected an expression
 drop 25: ok 97a29f89c13275d3
-half 26: 27:1 unexpected end of file in action
-drop 26: 27:1 unexpected end of file in action
+half 26: 23:12 expected '}': this { is never closed
+drop 26: 23:12 expected '}': this { is never closed
 half 27: ok c284529c3a43a65f
 drop 27: ok c284529c3a43a65f

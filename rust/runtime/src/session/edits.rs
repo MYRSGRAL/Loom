@@ -6,10 +6,10 @@ impl Turn<'_, '_> {
     fn write_record(&mut self, id: u32, key: StringId, value: Value) -> Result<Value> {
         let v = self.values();
         let (keys, items) = v.record(id)?;
-        let name = v.string(key)?;
+        let at = v.field_position(keys, v.string(key)?)?;
         let mut keys = keys.to_vec();
         let mut items = items.to_vec();
-        if let Ok(pos) = keys.binary_search_by(|&k| v.string(k).unwrap_or_default().cmp(name)) {
+        if let Some(pos) = at {
             items[pos] = value;
         } else {
             if keys.len() == COLLECTION_LIMIT {
@@ -132,15 +132,13 @@ impl Turn<'_, '_> {
             return Ok(());
         }
         if self.trust != Trust::App {
-            let mut remaining = crate::values::STATE_BYTES;
-            for (i, &v) in self.state.slots.iter().enumerate() {
-                self.values().charge_state(
-                    if i == slot.0 as usize { value } else { v },
-                    &mut remaining,
-                    0,
-                )?;
-            }
+            let values = Values {
+                constants: &self.doc.constants,
+                arena: &self.state.arena,
+            };
+            self.state.usage.replace(values, slot, value)?;
         }
+        self.state.written.push(slot);
         self.state.slots[slot.0 as usize] = value;
         self.state.animation_ms = self.state.animation_ms.max(self.animation_ms);
         Ok(())

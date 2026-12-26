@@ -38,6 +38,7 @@ final class FixedMeasure: TextMeasurer {
 }
 
 final class ProofSurface: LoomViewSurface, LoomSurfaceControls {
+    static var input: ((String, [Value]) -> Void)?
     var controls: LoomSurfaceControls? { self }
     weak var focused: Element?
     var secrets = [String: String]()
@@ -47,10 +48,16 @@ final class ProofSurface: LoomViewSurface, LoomSurfaceControls {
         let frame = LoomFocusTraversal.absoluteFrame(e), target = LoomFocusTraversal.absoluteFrame(owner)
         let x = frame.minX + (local?.x ?? frame.width / 2), y = frame.minY + (local?.y ?? frame.height / 2)
         let args: [Value] = owner.style.menuPoint ? [.double(x - target.minX),.double(y - target.minY),.double(x),.double(y),.int(-1)] : []
+        Self.input?("menu", [.string(e.style.id)] + args)
         session.runtime.perform(action: action, on: owner, arguments: args, directInput: true)
         return true
     }
     func focus(on e: Element) {
+        if focused !== e {
+            Self.input?("focus", [.string(e.style.id), focused.map { .string($0.style.id) } ?? .null])
+        } else {
+            Self.input?("focus", [])
+        }
         if let old = focused, old !== e, let action = old.style.onFocus { session.runtime.perform(action: action, on: old, arguments: [.bool(false),.bool(false),.bool(true)]) }
         if focused !== e, let action = e.style.onFocus { session.runtime.perform(action: action, on: e, arguments: [.bool(true),.bool(true),.bool(true)]) }
         focused = e
@@ -60,8 +67,13 @@ final class ProofSurface: LoomViewSurface, LoomSurfaceControls {
         let name = LoomKeyNames.navigation(chord.keyCode) ?? chord.key
         let flags = chord.modifiers
         let modifiers: Value = .record(["shift": .bool(flags.contains(.shift)), "command": .bool(flags.contains(.command)), "control": .bool(flags.contains(.control)), "option": .bool(flags.contains(.option))])
-        if let e = focused, let id = LoomFocusTraversal.fieldId(e), session.runtime.handle("fieldKey", [.string(name),.string(id),.bool(false)]) { return true }
-        _ = session.runtime.handle("key", [.string(name),modifiers,.bool(false)])
+        if let e = focused, let id = LoomFocusTraversal.fieldId(e), session.runtime.handle("fieldKey", [.string(name),.string(id),.bool(false)]) {
+            Self.input?("handle", [.string("fieldKey"),.string(name),.string(id),.bool(false)])
+            return true
+        }
+        let args: [Value] = [.string(name), modifiers, .bool(false)]
+        let handled = session.runtime.handle("key", args)
+        Self.input?(handled ? "handle" : "observe", [.string("key")] + args)
         return true
     }
     func type(_ text: String, intoSecretField e: Element) -> Bool {
@@ -153,7 +165,7 @@ private struct Reader: LoomAccessibilityReader {
 
 struct Snapshot {
     var calls = 0, events = 0
-    mutating func write(_ screen: LoomTestScreen, step: Int, name: String, theme: LoomTheme, scenePixels: (Element) -> [UInt8]?) {
+    mutating func write(_ screen: LoomTestScreen, step: Int, name: String, theme: LoomTheme, scenePixels: (Element) -> [UInt8]?, framed: Bool = false) {
         var output = ""
         func row(_ path: String, _ property: String, _ data: String) {
             output += "\(step)\t\(path)\t\(property)\t\(data)\n"
@@ -225,6 +237,7 @@ struct Snapshot {
         }
         calls += delta.calls.count
         events += delta.events.count
-        FileHandle.standardOutput.write(Data(output.utf8))
+        if framed { packet(Data(output.utf8), to: .standardOutput) }
+        else { FileHandle.standardOutput.write(Data(output.utf8)) }
     }
 }

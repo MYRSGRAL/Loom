@@ -7,7 +7,7 @@ use loom_runtime::layout::page::{PageLayout, TextHost, TextItem};
 use loom_runtime::model::Trust;
 use loom_runtime::session::Session;
 
-struct Cells;
+pub struct Cells;
 
 impl TextHost for Cells {
     fn text(&mut self, item: TextItem<'_>, max_width: f64) -> TextAnswer {

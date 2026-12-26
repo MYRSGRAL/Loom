@@ -15,79 +15,152 @@ pub(super) fn collect(
     source: &str,
     doc: &Document,
     issues: &mut Vec<Issue>,
+    resolve: loom_compiler::Resolver<'_>,
 ) -> Vec<Option<Site>> {
-    let mut sites = vec![None; doc.nodes.len()];
-    let Ok(ast) = loom_compiler::parse(source) else {
-        return sites;
+    let mut map = SourceMap {
+        doc,
+        sites: vec![None; doc.nodes.len()],
+        issues,
+        components: Default::default(),
+        remaining: doc.nodes.len().saturating_mul(4) + 32,
     };
-    let mut pending = Vec::new();
-    let roots: Vec<_> = ast
-        .roots
-        .iter()
-        .filter(|v| !matches!(v, View::Local(..)))
-        .collect();
-    if roots.len() == 1 {
-        pending.push((roots[0], doc.root, true))
-    } else if let Some(node) = doc.nodes.get(doc.root as usize)
-        && node.children.len() == roots.len()
-    {
-        pending.extend(
-            roots
-                .into_iter()
-                .zip(&node.children)
-                .map(|(v, &i)| (v, i, true)),
-        )
+    let Ok(ast) = loom_compiler::parse(source) else {
+        return map.sites;
+    };
+    for (name, component) in &ast.components {
+        map.components
+            .insert(name.clone(), (file.to_owned(), component.clone()));
     }
-    let filename = file.file_name().unwrap_or_default().to_string_lossy();
-    while let Some((view, index, visible)) = pending.pop() {
-        let Some(node) = doc.nodes.get(index as usize) else {
-            continue;
-        };
-        let View::Call {
-            name,
-            loc,
-            modifiers,
-            children,
-            ..
-        } = view
-        else {
-            continue;
-        };
-        if NodeKind::named(name) != Some(node.kind) || ast.components.contains_key(name) {
-            continue;
+    let mut budget = 4 << 20;
+    for module in &ast.module_imports {
+        if let Ok(input) = resolve(&module.path, file.to_str()) {
+            if input.text.len() > budget {
+                break;
+            }
+            budget -= input.text.len();
+            if let Ok(loaded) = loom_compiler::parse(&input.text) {
+                for (name, component) in loaded.components {
+                    let name = module
+                        .alias
+                        .as_ref()
+                        .map(|a| format!("{a}.{name}"))
+                        .unwrap_or(name);
+                    map.components
+                        .entry(name)
+                        .or_insert_with(|| (input.id.clone().into(), component));
+                }
+            }
         }
-        sites[index as usize] = Some(Site {
-            file: filename.to_string(),
-            line: loc.line,
-            column: loc.column,
-        });
-        if visible
-            && let Some(m) = modifiers.iter().rev().find(|m| m.name == "keyframes")
-            && let Some(issue) = timeline(file, node, m)
-        {
-            issues.push(issue)
-        }
-        if let Some(children) = children {
-            let mut children = children
+    }
+    map.roots(file, &ast.roots, doc.root, true, 0);
+    map.sites
+}
+
+use loom_compiler::syntax::Component;
+use std::{collections::BTreeMap, path::PathBuf, rc::Rc};
+struct SourceMap<'a> {
+    doc: &'a Document,
+    sites: Vec<Option<Site>>,
+    issues: &'a mut Vec<Issue>,
+    components: BTreeMap<String, (PathBuf, Rc<Component>)>,
+    remaining: usize,
+}
+impl SourceMap<'_> {
+    fn roots(&mut self, file: &Path, views: &[View], root: i32, visible: bool, depth: usize) {
+        let Some(node) = self.doc.nodes.get(root as usize) else {
+            return;
+        };
+        if node.kind == NodeKind::Bind
+            || views
                 .iter()
                 .filter(|v| !matches!(v, View::Local(..)))
-                .collect::<Vec<_>>();
-            if children.len() != node.children.len() {
-                continue;
+                .count()
+                > 1
+        {
+            self.group(file, views, &node.children, visible, depth)
+        } else {
+            self.group(file, views, &[root], visible, depth)
+        }
+    }
+    fn group(&mut self, file: &Path, views: &[View], indices: &[i32], visible: bool, depth: usize) {
+        if depth > 192 || self.remaining == 0 {
+            return;
+        }
+        self.remaining -= 1;
+        let mut flattened = Vec::new();
+        let mut pending = indices.iter().rev().copied().collect::<Vec<_>>();
+        while let Some(i) = pending.pop() {
+            let Some(node) = self.doc.nodes.get(i as usize) else {
+                return;
+            };
+            if node.kind == NodeKind::Bind {
+                pending.extend(node.children.iter().rev().copied())
+            } else {
+                flattened.push(i)
             }
-            let visible = visible
-                && !node.props.iter().any(|p| {
-                    matches!(
-                        p.key,
-                        PropKey::Hidden | PropKey::Keyframes | PropKey::Opacity
-                    )
-                });
-            for &idx in node.children.iter().rev() {
-                pending.push((children.pop().unwrap(), idx, visible))
+        }
+        let views = views.iter().filter(|v| !matches!(v, View::Local(..)));
+        if views.clone().count() != flattened.len() {
+            return;
+        }
+        for (view, i) in views.zip(flattened) {
+            let node = &self.doc.nodes[i as usize];
+            match view {
+                View::Conditional(_, yes, no) if node.kind == NodeKind::Conditional => {
+                    for (branch, index) in std::iter::once(yes).chain(no.iter()).zip(&node.children)
+                    {
+                        if let Some(group) = self.doc.nodes.get(*index as usize) {
+                            self.group(file, branch, &group.children, false, depth + 1);
+                        }
+                    }
+                }
+                View::ForEach { body, .. } if node.kind == NodeKind::ForEach => {
+                    self.group(file, body, &node.children, false, depth + 1);
+                }
+                View::Call {
+                    name,
+                    loc,
+                    modifiers,
+                    children,
+                    ..
+                } => {
+                    if let Some((path, component)) = self.components.get(name).cloned() {
+                        self.roots(&path, &component.body, i, false, depth + 1);
+                        continue;
+                    }
+                    if NodeKind::named(name) != Some(node.kind) {
+                        continue;
+                    }
+                    self.sites[i as usize] = Some(Site {
+                        file: file
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned(),
+                        line: loc.line,
+                        column: loc.column,
+                    });
+                    if visible
+                        && let Some(m) = modifiers.iter().rev().find(|m| m.name == "keyframes")
+                        && let Some(issue) = timeline(file, node, m)
+                    {
+                        self.issues.push(issue)
+                    }
+                    if let Some(children) = children {
+                        let visible = visible
+                            && !node.props.iter().any(|p| {
+                                matches!(
+                                    p.key,
+                                    PropKey::Hidden | PropKey::Keyframes | PropKey::Opacity
+                                )
+                            });
+                        self.group(file, children, &node.children, visible, depth + 1);
+                    }
+                }
+                _ => {}
             }
         }
     }
-    sites
 }
 
 fn property(node: &Node, key: PropKey) -> Option<&PropValue> {
@@ -263,4 +336,69 @@ fn timeline(file: &Path, node: &Node, modifier: &Modifier) -> Option<Issue> {
         }]))
     }
     Some(issue)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn conditional_loop_and_imported_component_recover_their_definition_sites() {
+        let source = r#"import "./row.loom"
+state open = true
+state items = [1,2]
+VStack {
+    if open {
+        let title = count(items)
+        Text(title)
+        for item in items key item {
+            Badge(value: item)
+        }
+    } else {
+        Text("Empty")
+    }
+}"#;
+        let module = "component Badge(value) {\n    Text(value)\n}";
+        let resolve = |_: &str, _: Option<&str>| {
+            Ok(loom_compiler::ModuleSource {
+                id: "row.loom".into(),
+                text: module.into(),
+            })
+        };
+        let libraries = loom_compiler::libraries::Libraries::standard();
+        let options = loom_compiler::Options {
+            libraries: &libraries,
+            trust: loom_compiler::Trust::App,
+            prelude: None,
+            resolver: Some(&resolve),
+            source_id: Some("root.loom"),
+            lints: true,
+            pixels: false,
+        };
+        let doc = loom_compiler::compile(source, &options).unwrap().document;
+        let sites = collect(
+            Path::new("root.loom"),
+            source,
+            &doc,
+            &mut Vec::new(),
+            &resolve,
+        );
+        let mut text = doc
+            .nodes
+            .iter()
+            .zip(sites)
+            .filter_map(|(node, site)| {
+                let site = site?;
+                (node.kind == NodeKind::Text).then_some((site.file, site.line, site.column))
+            })
+            .collect::<Vec<_>>();
+        text.sort();
+        assert_eq!(
+            text,
+            [
+                ("root.loom".into(), 7, 9),
+                ("root.loom".into(), 12, 9),
+                ("row.loom".into(), 2, 5)
+            ]
+        );
+    }
 }

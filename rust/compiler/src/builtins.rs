@@ -5,10 +5,6 @@ use crate::host::Host;
 use crate::vm::{self, COLLECTION_LIMIT, STRING_LIMIT, binary, compare, equal, field, sort_order, string, to_int};
 use crate::{BinaryOp, Builtin, ColorRef, Value, standard, text};
 
-const REGEX_PATTERN_LIMIT: usize = 128;
-const REGEX_INPUT_LIMIT: usize = 4_096;
-const REGEX_WORK_LIMIT: usize = 65_536;
-
 pub fn cost(f: Builtin, args: &[Value]) -> i64 {
     use Builtin::*;
     match f {
@@ -21,11 +17,7 @@ pub fn cost(f: Builtin, args: &[Value]) -> i64 {
             else {
                 return 0;
             };
-            if text.len() > REGEX_INPUT_LIMIT || pattern.len() > REGEX_PATTERN_LIMIT {
-                return 0;
-            }
-            let work = (text.len() + 1) * (pattern.len() + 1);
-            if work <= REGEX_WORK_LIMIT { work as i64 } else { 0 }
+            loom_regex::evaluation_cost(text.len(), pattern) as i64
         }
         Count => match args.first() {
             Some(Value::String(s)) => (s.len() >> 5) as i64,
@@ -560,6 +552,17 @@ pub fn call(f: Builtin, args: &[Value]) -> Value {
             Value::Double(unit)
         }
         Color => color(args),
+        Darker | Lighter | Mix | MixColors => {
+            let Some(c) = color_operation(f, args) else {
+                return Value::Null;
+            };
+            let text = c.string();
+            if text.len() <= if f == MixColors { 160 } else { ColorRef::MAX_LENGTH } {
+                Value::string(&text)
+            } else {
+                Value::Null
+            }
+        }
         Hsl => {
             if args.len() < 3 {
                 return Value::Null;
@@ -667,4 +670,27 @@ fn sort(args: &[Value], a0: &Value, a1: &Value) -> Value {
     let mut order: Vec<usize> = (0..l.len()).collect();
     order.sort_by(|&a, &b| sort_order(&keys[a], &keys[b]));
     Value::list(order.into_iter().map(|i| l[i].clone()).collect())
+}
+
+fn color_operation(f: Builtin, args: &[Value]) -> Option<ColorRef> {
+    use crate::color::BlendMode;
+    let operand = |at: usize| match args.get(at)?.as_str()? {
+        "clear" | "none" => Some(ColorRef::Rgba(0)),
+        name => ColorRef::parse(name),
+    };
+    let a = operand(0)?;
+    match f {
+        Builtin::Darker | Builtin::Lighter => {
+            let t = args.get(1).map_or(Some(0.15), Value::as_double)?;
+            a.shaded(if f == Builtin::Darker { 1. - t } else { 1. + t })
+        }
+        Builtin::Mix => {
+            a.blend(operand(1)?, args.get(2).map_or(Some(0.5), Value::as_double)?, BlendMode::Premultiplied)
+        }
+        Builtin::MixColors if matches!(args.len(), 3 | 4) => {
+            let mode = if args.get(3).and_then(Value::as_str) == Some("hsb") { BlendMode::Hsb } else { BlendMode::Rgb };
+            a.blend(operand(1)?, args[2].as_double()?, mode)
+        }
+        _ => None,
+    }
 }

@@ -9,6 +9,7 @@ pub enum EditKind {
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 struct Snapshot {
     text: Arc<str>,
     anchor: usize,
@@ -26,6 +27,7 @@ pub struct Grapheme {
     pub bytes: usize,
     pub letter: bool,
     pub number: bool,
+    pub decimal: Option<u8>,
     pub newline: bool,
     pub whitespace: bool,
 }
@@ -34,7 +36,6 @@ pub struct Grapheme {
 pub enum FieldError {
     CharacterBoundaries,
     InvalidRange,
-    FilterUnavailable,
 }
 
 fn count(chars: &impl Characters, text: &str) -> Result<usize, FieldError> {
@@ -79,6 +80,7 @@ pub fn clean(raw: &str, multiline: bool) -> Cow<'_, str> {
 }
 
 #[derive(Clone)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub struct TextEdit {
     state: Snapshot,
     pub multiline: bool,
@@ -252,6 +254,14 @@ impl TextEdit {
         let range = self.bytes(range);
         let head = &self.text()[..range.start];
         let tail = &self.text()[range.end..];
+        if self.text().is_ascii()
+            && insert.is_ascii()
+            && !self.text().contains('\r')
+            && !insert.contains('\r')
+        {
+            let remaining = self.limit.saturating_sub(head.len() + tail.len());
+            return Ok(&insert[..remaining.min(insert.len())]);
+        }
         if head.encode_utf16().count() + tail.encode_utf16().count() + insert.encode_utf16().count()
             <= self.limit
         {
@@ -314,7 +324,7 @@ impl TextEdit {
             .map(|r| self.snap_range(r))
             .or_else(|| self.marked.clone())
             .unwrap_or_else(|| self.selection());
-        let Some(insert) = chars.admitted(&self.allow, &cleaned)? else {
+        let Some(insert) = super::filter::admitted(chars, &self.allow, &cleaned)? else {
             if (range.is_none() || self.marked.as_ref() == Some(&target))
                 && let Some(origin) = self.origin.take()
             {
@@ -448,7 +458,7 @@ impl TextEdit {
         } else {
             ""
         };
-        let Some(admitted) = chars.admitted(pattern, raw)? else {
+        let Some(admitted) = super::filter::admitted(chars, pattern, raw)? else {
             let restored = if composing {
                 self.restored_region(chars, &range, &draft, &origin.text)?
             } else {
@@ -771,6 +781,17 @@ impl TextEdit {
         offset: usize,
         up: bool,
     ) -> Result<usize, FieldError> {
+        if self.text().is_ascii() {
+            let bytes = self.text().as_bytes();
+            if offset > 0
+                && offset < bytes.len()
+                && bytes[offset - 1] == b'\r'
+                && bytes[offset] == b'\n'
+            {
+                return Ok(if up { offset + 1 } else { offset - 1 });
+            }
+            return Ok(offset.min(bytes.len()));
+        }
         let mut at = 0;
         for (g, _) in Clusters::new(rules, self.text())? {
             if offset == at {
@@ -936,6 +957,7 @@ fn reach_points(
 }
 
 #[derive(Clone)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub struct FieldEditor {
     pub edit: TextEdit,
     pub session: u64,

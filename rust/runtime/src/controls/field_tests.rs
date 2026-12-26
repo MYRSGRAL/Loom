@@ -3,34 +3,53 @@ use FieldInput::*;
 
 struct FixtureCharacters;
 impl Characters for FixtureCharacters {
-    fn admitted<'a>(
-        &self,
-        pattern: &str,
-        text: &'a str,
-    ) -> Result<Option<Cow<'a, str>>, FieldError> {
-        if pattern.is_empty() || text.is_empty() {
-            return Ok(Some(Cow::Borrowed(text)));
-        }
-        assert_eq!(pattern, "[0-9]");
-        let digits: Option<String> = text
-            .chars()
-            .map(|ch| match ch {
-                '𝟚' => Some('2'),
-                '۳' => Some('3'),
-                '４' => Some('4'),
-                c if c.is_ascii_digit() => Some(c),
-                _ => None,
-            })
-            .collect();
-        Ok(digits.map(Cow::Owned))
-    }
     fn non_ascii(&self, text: &str) -> Option<Cow<'_, [Grapheme]>> {
         let mut result = Vec::new();
         let mut remaining = text;
         while !remaining.is_empty() {
             let sample = [
                 "👨‍👩‍👧‍👦",
+                "👨‍👩‍👧",
+                "🇩🇪",
+                "🇫🇷",
+                "🇷🇺",
+                "\u{1100}\u{1161}\u{11a8}",
+                "b\u{301}",
+                "日\u{301}",
+                "न",
+                "म",
+                "स्ते",
+                "क्‍ष",
+                "क्‍",
+                "ক্ষি",
+                "நி",
+                "ที่",
+                "မြ",
+                "န်",
+                "ខ្មែ",
+                "مَّ",
+                "ل",
+                "ا",
+                "م",
+                "ی‌",
+                "שָׁ",
+                "א\u{301}",
+                "\u{1112}\u{1161}\u{11ab}",
+                "a\u{302}\u{301}",
+                "1\u{fe0f}\u{20e3}",
+                "❤️",
                 "🇯🇵",
+                "🇺🇳",
+                "🇧🇷",
+                "🇦🇧",
+                "🇦",
+                "🇧",
+                "🇷",
+                "👋🏽",
+                "💡",
+                "世",
+                "界",
+                "国",
                 "𝟚",
                 "۳",
                 "４",
@@ -43,6 +62,14 @@ impl Characters for FixtureCharacters {
                 "ん",
                 "本",
                 "\u{301}",
+                "o\u{301}",
+                "и\u{306}\u{301}",
+                "и\u{306}",
+                "й",
+                "א",
+                "क्",
+                "ष",
+                "👍🏽\u{301}",
                 "👍🏽",
                 "e\u{301}",
                 "\r\n",
@@ -58,8 +85,28 @@ impl Characters for FixtureCharacters {
             let ch = remaining.chars().next()?;
             let size = if let Some(s) = sample {
                 s.len()
-            } else if ch.is_ascii() {
-                1
+            } else if "’١٢٣٤٬צה״גירפח׳\u{ad}·👨👩👧🇯🇵".contains(ch)
+                || ch.is_ascii()
+                || matches!(
+                    ch,
+                    'ש' | 'ל'
+                        | 'ו'
+                        | 'ם'
+                        | 'т'
+                        | 'р'
+                        | 'и'
+                        | '۲'
+                        | '٫'
+                        | '٤'
+                        | '۵'
+                        | '\u{85}'
+                        | '\u{2028}'
+                        | '\u{2029}'
+                        | '語'
+                        | '\u{200d}'
+                )
+            {
+                ch.len_utf8()
             } else {
                 return None;
             };
@@ -67,7 +114,14 @@ impl Characters for FixtureCharacters {
                 bytes: size,
                 letter: ch.is_alphabetic(),
                 number: ch.is_numeric(),
-                newline: matches!(ch, '\n' | '\r'),
+                decimal: match ch {
+                    '𝟚' | '۲' => Some(2),
+                    '۳' => Some(3),
+                    '４' | '٤' => Some(4),
+                    '۵' => Some(5),
+                    _ => ch.to_digit(10).map(|d| d as u8),
+                },
+                newline: matches!(ch, '\n' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}'),
                 whitespace: ch.is_whitespace(),
             });
             remaining = &remaining[size..];
@@ -1165,3 +1219,24 @@ fn batch_commit_of_over_limit_preedit_is_one_undo_step() {
     apply(&mut field, None, Undo);
     assert_eq!(field.edit.text(), "ab");
 }
+
+#[path = "field_model_tests.rs"]
+mod model;
+
+#[test]
+fn ascii_fast_paths_preserve_crlf_graphemes() {
+    let mut edit = TextEdit::new("a\r\nb", 4, true);
+    assert_eq!(edit.grapheme_boundary(&FixtureCharacters, 2, false), Ok(1));
+    assert_eq!(edit.grapheme_boundary(&FixtureCharacters, 2, true), Ok(3));
+    edit.replace(&FixtureCharacters, "cd", EditKind::Other)
+        .unwrap();
+    assert_eq!(edit.text(), "a\r\nbc");
+    edit.reset("ab");
+    edit.select(1, 1);
+    edit.replace(&FixtureCharacters, "cdef", EditKind::Other)
+        .unwrap();
+    assert_eq!(edit.text(), "acdb");
+}
+
+#[path = "text_edit_tests.rs"]
+mod text_edit;

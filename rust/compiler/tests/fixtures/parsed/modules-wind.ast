@@ -36,8 +36,8 @@ half 11: 12:66 expected ',' or ')'
 drop 11: ok 9139d1fb21682e9d
 half 12: 13:34 expected ')'
 drop 12: ok 895b89cc3183b096
-half 13: 14:1 unexpected end of file in action
-drop 13: 15:6 expected an assignment
+half 13: 11:19 expected '}': this { is never closed
+drop 13: 11:19 expected '}': this { is never closed
 half 14: ok 8914016e9f6b7f3e
 drop 14: ok 99c63c1714a981f0
 half 15: 16:85 expected ',' or ')'

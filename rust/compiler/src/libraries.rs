@@ -133,8 +133,6 @@ pub struct Libraries {
     async_functions: HashMap<String, Function>,
 }
 
-const UI: &str = include_str!("../libraries/ui.json");
-
 const STANDARD: [&str; 13] = [
     include_str!("../libraries/theme.json"),
     include_str!("../libraries/format.json"),
@@ -148,7 +146,7 @@ const STANDARD: [&str; 13] = [
     include_str!("../libraries/journal.json"),
     include_str!("../libraries/scroll.json"),
     include_str!("../libraries/haptic.json"),
-    UI,
+    include_str!("../libraries/effects.json"),
 ];
 
 impl Libraries {
@@ -160,12 +158,13 @@ impl Libraries {
         out
     }
 
-    pub fn declare(&mut self, mut library: Library) {
-        if library.name == "ui" {
-            let engine = Library::from_json(UI).expect("the standard libraries are valid manifests");
-            library.functions.retain(|f| engine.functions.iter().all(|e| e.name != f.name));
-            library.functions.extend(engine.functions);
+    pub fn declare_if_absent(&mut self, library: Library) {
+        if !self.has_library(&library.name) {
+            self.declare(library);
         }
+    }
+
+    pub fn declare(&mut self, library: Library) {
         if let Some(old) = self.libraries.get(&library.name) {
             for f in &old.functions {
                 if f.kind == FunctionKind::Async {
@@ -244,12 +243,21 @@ mod tests {
     }
 
     #[test]
-    fn the_app_s_ui_keeps_the_engine_s_functions() {
+    fn ui_uses_the_host_signatures_and_access_levels() {
         let text = r#"{"name": "ui", "functions": [{"name": "pass", "parameters": ["key"]}, {"name": "menu", "parameters": []}]}"#;
         let mut libraries = Libraries::standard();
+        assert!(!libraries.has_library("ui"));
         libraries.declare(Library::from_json(text).unwrap());
+        let pass = libraries.function_of_kind("ui.pass", FunctionKind::Pure).unwrap();
+        assert_eq!(pass.arity(), 1..=1);
+        assert!(libraries.function("ui.menu").is_some());
+        let host =
+            r#"{"name":"ui","functions":[{"name":"ui.pass","kind":"action","access":"user"},{"name":"ui.menu","kind":"action","access":"user"}]}"#;
+        libraries.declare(Library::from_json(host).unwrap());
+        libraries.declare_if_absent(Library::from_json(text).unwrap());
         let pass = libraries.function_of_kind("ui.pass", FunctionKind::Action).unwrap();
         assert_eq!(pass.arity(), 0..=0);
+        assert_eq!(pass.access, crate::Trust::User);
         assert!(libraries.function("ui.menu").is_some());
     }
 

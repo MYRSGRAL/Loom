@@ -13,6 +13,22 @@ pub enum Damage {
     },
 }
 
+fn differing<'a, T: PartialEq>(before: &'a [T], after: &'a [T]) -> (&'a [T], &'a [T]) {
+    let prefix = before.iter().zip(after).take_while(|(a, b)| a == b).count();
+    let before = &before[prefix..];
+    let after = &after[prefix..];
+    let suffix = before
+        .iter()
+        .rev()
+        .zip(after.iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    (
+        &before[..before.len() - suffix],
+        &after[..after.len() - suffix],
+    )
+}
+
 pub(super) fn changed(old: &Scene, new: &Scene, surface: Surface) -> Damage {
     if old == new {
         return Damage::None;
@@ -23,38 +39,49 @@ pub(super) fn changed(old: &Scene, new: &Scene, surface: Surface) -> Damage {
         || before.iter().chain(after).any(|item| {
             !matches!(
                 item.shape,
-                Shape::Quad(..) | Shape::Shadow(..) | Shape::Image(..) | Shape::Text(..)
+                Shape::Specks(..)
+                    | Shape::Quad(..)
+                    | Shape::Shadow(..)
+                    | Shape::Image(..)
+                    | Shape::Text(..)
             )
         })
     {
         return Damage::Full;
     }
-    let prefix = before.iter().zip(after).take_while(|(a, b)| a == b).count();
-    let before = &before[prefix..];
-    let after = &after[prefix..];
-    let suffix = before
-        .iter()
-        .rev()
-        .zip(after.iter().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
-    let changed = before[..before.len() - suffix]
-        .iter()
-        .chain(&after[..after.len() - suffix]);
+    let (before, after) = differing(before, after);
     let mut region: Option<Bounds<Pixels>> = None;
-    for item in changed {
-        let bounds = match &item.shape {
-            Shape::Quad(bounds, ..) => super::super::as_painted(*bounds, surface.scale),
-            Shape::Image(draw) => draw.bounds,
-            Shape::Shadow(..) => match super::super::layer::drawn(item) {
-                Some(b) => b,
-                None => return Damage::Full,
-            },
-            _ => return Damage::Full,
-        }
-        .intersect(&item.clip);
+    let mut include = |bounds: Bounds<Pixels>, clip| {
+        let bounds = bounds.intersect(&clip);
         if !bounds.is_empty() {
             region = Some(region.map_or(bounds, |r| r.union(&bounds)));
+        }
+    };
+    let painted = |bounds| super::super::as_painted(bounds, surface.scale);
+    if let ([a], [b]) = (before, after)
+        && a.clip == b.clip
+        && let (Shape::Specks(old), Shape::Specks(new)) = (&a.shape, &b.shape)
+    {
+        let (old, new) = differing(old, new);
+        for speck in old.iter().chain(new) {
+            include(painted(speck.bounds()), a.clip);
+        }
+    } else {
+        for item in before.iter().chain(after) {
+            match &item.shape {
+                Shape::Quad(bounds, ..) => include(painted(*bounds), item.clip),
+                Shape::Image(draw) => include(draw.bounds, item.clip),
+                Shape::Shadow(..) => match super::super::layer::drawn(item) {
+                    Some(b) => include(b, item.clip),
+                    None => return Damage::Full,
+                },
+                Shape::Specks(values) => {
+                    for speck in values {
+                        include(painted(speck.bounds()), item.clip);
+                    }
+                }
+                _ => return Damage::Full,
+            }
         }
     }
     let Some(region) = region else {

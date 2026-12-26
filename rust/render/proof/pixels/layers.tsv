@@ -8,3 +8,5 @@ blur 2 1
 quad 16 46 21 15 4 8855eeff 0 00000000
 transform 0.875 0.125 -0.125 0.875 62 42 1
 quad 0 0 25 22 5 44aaccff 1 aaffffff
+shade 0 3 2 000000cc 1
+quad 43 48 12 14 5 ffd044ff 0 00000000

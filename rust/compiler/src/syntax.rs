@@ -110,6 +110,7 @@ pub enum View {
 
 #[derive(Clone, Debug)]
 pub struct Component {
+    pub loc: Location,
     pub name: String,
     pub params: Vec<(String, Option<Expr>)>,
     pub body: Vec<View>,
@@ -176,7 +177,7 @@ pub struct Shader {
 pub struct Asset {
     pub keyword: String,
     pub name: String,
-    pub args: Vec<(Option<String>, Expr)>,
+    pub args: Vec<Arg>,
     pub loc: Location,
 }
 
