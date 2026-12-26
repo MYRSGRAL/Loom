@@ -7,7 +7,13 @@ from pathlib import Path
 from statistics import median
 from typing import TypedDict
 
-WORKLOADS = ("terrain", "terrain-parallel", "particles-collision", "particles-control")
+WORKLOADS = (
+    "terrain",
+    "terrain-parallel",
+    "particles-collision",
+    "particles-control",
+    "particles-obstacles",
+)
 
 
 class Report(TypedDict):
@@ -113,6 +119,10 @@ def main() -> int:
                     )
                 references[workload] = reference
             reports[workload] = report
+        flat = reports.get("particles-collision")
+        obstacles = reports.get("particles-obstacles")
+        if flat and obstacles and flat["result"]["checksum"] == obstacles["result"]["checksum"]:
+            raise ValueError("particles-obstacles: контрольная сумма совпала с плоской сеткой")
     except subprocess.CalledProcessError as error:
         print(f"{error}\n{error.stderr.rstrip()}", file=sys.stderr)
         return 1

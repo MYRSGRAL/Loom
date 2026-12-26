@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use loom_terrain_particles::Error;
-use loom_terrain_particles::particles::{Batch, Card, Frame, Heights, Spec, System};
+use loom_terrain_particles::particles::{Batch, Bounds, Card, Frame, Heights, Spec, System};
 use loom_terrain_particles::terrain::{CHUNK_SIDE, ColorStop, Grid, GridParams, Noise};
 use loom_terrain_particles::tiles::{
     SMOOTH_WORD_COUNT, TileEntry, TileScratch, append_smooth_page,
@@ -40,6 +40,20 @@ const STOPS: [ColorStop; 5] = [
     ColorStop {
         height: 26.0,
         color: 0xffd6_e3e5,
+    },
+];
+const OBSTACLES: [Bounds; 3] = [
+    Bounds {
+        lo: [-6.0, -0.5, -12.0],
+        hi: [-2.0, 2.5, 6.0],
+    },
+    Bounds {
+        lo: [-3.0, 0.5, -3.0],
+        hi: [1.5, 3.75, 4.0],
+    },
+    Bounds {
+        lo: [2.0, -3.0, 0.0],
+        hi: [12.0, 1.125, 6.0],
     },
 ];
 
@@ -298,11 +312,16 @@ fn benchmark(
         return Ok((times, output.summarize(), threads));
     }
     let count: usize = if small { 128 } else { 20_000 };
-    let collide = workload == "particles-collision";
+    let collide = matches!(workload, "particles-collision" | "particles-obstacles");
     let mut heights = None;
     if collide {
+        let obstacles: &[Bounds] = if workload == "particles-obstacles" {
+            &OBSTACLES
+        } else {
+            &[]
+        };
         let mut ground = Heights::default();
-        ground.rebuild([0.0; 2], CELL, |_, _| None, &[])?;
+        ground.rebuild([0.0; 2], CELL, |_, _| None, obstacles)?;
         heights = Some(ground);
     }
     let systems = [particle_system(count, heights.as_ref())?];
@@ -311,11 +330,7 @@ fn benchmark(
         eye: [0.0, 9.0, 18.0],
         ..Frame::default()
     };
-    let batch = Batch::new(
-        &systems,
-        &frame,
-        heights.as_ref().map(|ground| ground.samples().as_slice()),
-    )?;
+    let height_samples = heights.as_ref().map(|ground| ground.samples().as_slice());
     let cards_per_particle = if collide { 4 } else { 1 };
     let mut cards = Vec::with_capacity(count * cards_per_particle);
     let mut lanes: Vec<_> = (0..threads)
@@ -323,7 +338,12 @@ fn benchmark(
         .map(|_| Vec::with_capacity(count.div_ceil(threads) * cards_per_particle))
         .collect();
     let times = measure(warmup, samples, || {
-        step_particles(black_box(&batch), &mut cards, &mut lanes)?;
+        let batch = Batch::new(
+            black_box(systems.as_slice()),
+            black_box(&frame),
+            black_box(height_samples),
+        )?;
+        step_particles(&batch, &mut cards, &mut lanes)?;
         black_box(&cards);
         Ok(())
     })?;
@@ -348,7 +368,11 @@ fn main() -> ExitCode {
     };
     if !matches!(
         workload.as_str(),
-        "terrain" | "terrain-parallel" | "particles-collision" | "particles-control"
+        "terrain"
+            | "terrain-parallel"
+            | "particles-collision"
+            | "particles-control"
+            | "particles-obstacles"
     ) {
         return usage();
     }
@@ -371,7 +395,7 @@ fn main() -> ExitCode {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "Использование: bench <terrain|terrain-parallel|particles-collision|particles-control> <warmup> <samples>"
+        "Использование: bench <terrain|terrain-parallel|particles-collision|particles-control|particles-obstacles> <warmup> <samples>"
     );
     eprintln!(
         "LOOM_BENCH_THREADS задаёт лимит потоков Rust: 1, 2 или 4. По умолчанию 4 для terrain-parallel, 1 для остальных."

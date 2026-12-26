@@ -1,7 +1,7 @@
 import Dispatch
 import Foundation
 @testable import Loom3D
-import LoomCore
+@testable import LoomCore
 
 private let terrainPageSize = 16
 private let terrainParallelBuilders = 4
@@ -11,6 +11,7 @@ private enum Workload: String, CaseIterable {
     case terrainParallel = "terrain-parallel"
     case collision = "particles-collision"
     case control = "particles-control"
+    case obstacles = "particles-obstacles"
 }
 
 private struct Result: Encodable {
@@ -154,11 +155,27 @@ private func buildTerrain(_ input: TerrainGrid, parallel: Bool) -> TerrainOutput
     return TerrainOutput(heights: heights, pages: (0..<pageCount).map(page))
 }
 
-private func particleFlight(collide: Bool, count: Int) -> ParticleFlight3D {
+private func particleFlight(collide: Bool, obstacles: Bool, count: Int) -> ParticleFlight3D {
     let heights: ParticleHeights3D?
     if collide {
+        let scene = Scene3DModel()
+        if obstacles {
+            let boxes: [(F3, F3)] = [
+                (F3(-6, -0.5, -12), F3(-2, 2.5, 6)),
+                (F3(-3, 0.5, -3), F3(1.5, 3.75, 4)),
+                (F3(2, -3, 0), F3(12, 1.125, 6)),
+            ]
+            scene.nodes = boxes.map { lo, hi in
+                let node = Node3D(Element(node: 0, kind: .rect, scope: .empty))
+                node.kind = .mesh
+                node.hasBounds = true
+                node.lo = lo
+                node.hi = hi
+                return node
+            }
+        }
         let ground = ParticleHeights3D()
-        ground.rebuild(scene: Scene3DModel(), center: .zero, cell: 0.75)
+        ground.rebuild(scene: scene, center: .zero, cell: 0.75)
         heights = ground
     } else {
         heights = nil
@@ -262,9 +279,9 @@ private enum Bench {
             let threads = parallel ? min(terrainParallelBuilders, terrainPageCount(grid.chunksX * grid.chunksZ)) : 1
             measurement = measure(warmup, count, threads: threads, run: { buildTerrain(grid, parallel: parallel) },
                                   summarize: { $0.summarize(size: size) })
-        case .collision, .control:
-            let collide = workload == .collision
-            let flight = particleFlight(collide: collide, count: small ? 128 : 20_000)
+        case .collision, .control, .obstacles:
+            let collide = workload != .control
+            let flight = particleFlight(collide: collide, obstacles: workload == .obstacles, count: small ? 128 : 20_000)
             var cards: [ParticleCard3D] = []
             cards.reserveCapacity(flight.count * (1 + flight.splashes))
             measurement = measure(warmup, count, prepare: { cards.removeAll(keepingCapacity: true) }, run: {
