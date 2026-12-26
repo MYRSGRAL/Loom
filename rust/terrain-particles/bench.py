@@ -120,6 +120,8 @@ def main() -> int:
                 references[workload] = reference
             reports[workload] = report
         flat = reports.get("particles-collision")
+        if args.workload == "particles-obstacles":
+            flat = run(binary, "particles-collision", 0, 1)
         obstacles = reports.get("particles-obstacles")
         if flat and obstacles and flat["result"]["checksum"] == obstacles["result"]["checksum"]:
             raise ValueError("particles-obstacles: контрольная сумма совпала с плоской сеткой")

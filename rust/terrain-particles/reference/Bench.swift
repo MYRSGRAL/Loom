@@ -155,7 +155,7 @@ private func buildTerrain(_ input: TerrainGrid, parallel: Bool) -> TerrainOutput
     return TerrainOutput(heights: heights, pages: (0..<pageCount).map(page))
 }
 
-private func particleFlight(collide: Bool, obstacles: Bool, count: Int) -> ParticleFlight3D {
+private func prepareParticles(collide: Bool, obstacles: Bool, count: Int) -> (ParticlesGPU, ParticleHeights3D?, Int) {
     let heights: ParticleHeights3D?
     if collide {
         let scene = Scene3DModel()
@@ -206,12 +206,14 @@ private func particleFlight(collide: Bool, obstacles: Bool, count: Int) -> Parti
     spec.splashSize = 0.09
     spec.splashLife = 0.35
     let system = ParticlesGPU(spec, count: spec.count, centre: F3(0, 7, 0), windVelocity: F3(1.25, 0, -0.5), heights: heights)
-    return ParticleFlight3D(system, heights: heights, time: 4096 + 37.25, eye: F3(0, 9, 18),
-                            right: F3(1, 0, 0), up: F3(0, 1, 0))
+    let capacity = count * (1 + (spec.hasSplashes ? spec.splashCount : 0))
+    return (system, heights, capacity)
 }
 
 @inline(never)
-private func stepParticles(_ flight: ParticleFlight3D, into cards: inout [ParticleCard3D]) {
+private func stepParticles(_ system: ParticlesGPU, heights: ParticleHeights3D?, into cards: inout [ParticleCard3D]) {
+    let flight = ParticleFlight3D(system, heights: heights, time: 4096 + 37.25, eye: F3(0, 9, 18),
+                                  right: F3(1, 0, 0), up: F3(0, 1, 0))
     for index in 0..<flight.count {
         flight.forEachCard(index) { cards.append($0) }
     }
@@ -281,11 +283,12 @@ private enum Bench {
                                   summarize: { $0.summarize(size: size) })
         case .collision, .control, .obstacles:
             let collide = workload != .control
-            let flight = particleFlight(collide: collide, obstacles: workload == .obstacles, count: small ? 128 : 20_000)
+            let (system, heights, capacity) = prepareParticles(collide: collide, obstacles: workload == .obstacles,
+                                                               count: small ? 128 : 20_000)
             var cards: [ParticleCard3D] = []
-            cards.reserveCapacity(flight.count * (1 + flight.splashes))
+            cards.reserveCapacity(capacity)
             measurement = measure(warmup, count, prepare: { cards.removeAll(keepingCapacity: true) }, run: {
-                stepParticles(flight, into: &cards)
+                stepParticles(system, heights: heights, into: &cards)
                 return cards
             }, summarize: { summarizeParticles($0, collide: collide) })
         }
