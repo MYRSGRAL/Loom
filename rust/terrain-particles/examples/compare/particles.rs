@@ -76,6 +76,7 @@ fn write_grid_edges(writer: &mut CompareWriter<impl Write>) -> io::Result<()> {
         ([7.0, 0.0, inside.next_down()], [8.0, 5.0, far]),
         ([-25.0, 0.0, 2.0], [-far, 6.0, 3.0]),
         ([-25.0, 0.0, 5.0], [(-far).next_up(), 7.0, 6.0]),
+        ([0.75, 0.0, 0.25], [0.25, 9.0, 0.75]),
     ]
     .map(|(lo, hi)| Bounds { lo, hi });
     let mut heights = Heights::default();
@@ -92,6 +93,7 @@ fn write_grid_edges(writer: &mut CompareWriter<impl Write>) -> io::Result<()> {
         [7.5, inside],
         [-far, 2.5],
         [-far, 5.5],
+        [0.5, 0.5],
     ];
     let sampled = probes
         .into_iter()

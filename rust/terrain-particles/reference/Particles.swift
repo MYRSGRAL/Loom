@@ -63,13 +63,14 @@ private func particleGridEdges(_ writer: inout CompareWriter) throws {
         particleObstacle(F3(7, 0, inside.nextDown), F3(8, 5, far)),
         particleObstacle(F3(-25, 0, 2), F3(-far, 6, 3)),
         particleObstacle(F3(-25, 0, 5), F3((-far).nextUp, 7, 6)),
+        particleObstacle(F3(0.75, 0, 0.25), F3(0.25, 9, 0.75)),
     ]
     let heights = ParticleHeights3D()
     heights.rebuild(scene: scene, center: .zero, cell: 1)
     try writer.floats("grid-edges.origin", [heights.origin.x, heights.origin.y])
     try writer.floats("grid-edges.cell", [heights.cell])
     try writer.floats("grid-edges.samples", heights.heights)
-    let probes: [(Float, Float)] = [(inside, -3.5), (inside, -0.5), (4.5, inside), (7.5, inside), (-far, 2.5), (-far, 5.5)]
+    let probes: [(Float, Float)] = [(inside, -3.5), (inside, -0.5), (4.5, inside), (7.5, inside), (-far, 2.5), (-far, 5.5), (0.5, 0.5)]
     try writer.floats("grid-edges.sampled", probes.map { heights.height($0.0, $0.1) })
 }
 

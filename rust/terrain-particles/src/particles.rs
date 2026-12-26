@@ -159,10 +159,7 @@ impl Heights {
             }
         }
         for &Bounds { lo, hi } in obstacles {
-            if !valid_coordinates(lo)
-                || !valid_coordinates(hi)
-                || (0..3).any(|axis| lo[axis] > hi[axis])
-            {
+            if !valid_coordinates(lo) || !valid_coordinates(hi) || lo[1] > hi[1] {
                 continue;
             }
             if hi[1] - lo[1] >= 30.0
@@ -1298,6 +1295,35 @@ mod tests {
         assert_eq!(heights.height(-far, 2.5)?, 0.0);
         assert_eq!(heights.height(-far, 5.5)?, 7.0);
         assert_eq!(Grid::centered([0.125, -0.125], 0.5)?.origin, [-12.0, -12.5]);
+        Ok(())
+    }
+
+    #[test]
+    fn obstacle_bounds_check_horizontal_order_after_rounding() -> Result<(), Error> {
+        let obstacles = [
+            Bounds {
+                lo: [0.75, 0.0, 0.25],
+                hi: [0.25, 9.0, 0.75],
+            },
+            Bounds {
+                lo: [2.25, 0.0, 0.75],
+                hi: [2.75, 8.0, 0.25],
+            },
+            Bounds {
+                lo: [4.25, 5.0, 0.25],
+                hi: [4.75, 4.0, 0.75],
+            },
+            Bounds {
+                lo: [-MAX_COORDINATE.next_up(), 0.0, 2.25],
+                hi: [0.75, 7.0, 2.75],
+            },
+        ];
+        let mut heights = Heights::default();
+        heights.rebuild([0.0; 2], 1.0, |_, _| None, &obstacles)?;
+        assert_eq!(heights.height(0.5, 0.5)?, 9.0);
+        assert_eq!(heights.height(2.5, 0.5)?, 8.0);
+        assert_eq!(heights.height(4.5, 0.5)?, 0.0);
+        assert_eq!(heights.height(0.5, 2.5)?, 0.0);
         Ok(())
     }
 
