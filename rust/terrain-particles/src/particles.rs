@@ -1,6 +1,6 @@
 use crate::Error;
 use crate::rig_math::{Vec3, add, cross, length, scale, sub};
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 
 pub const MAX_PARTICLES: usize = 20_000;
 pub const MAX_SYSTEMS: usize = 48;
@@ -48,6 +48,12 @@ impl Grid {
 
     fn cell_coordinate(self, coordinate: f32, axis: usize) -> f32 {
         ((coordinate - self.origin[axis]) / self.cell).floor()
+    }
+
+    fn obstacle_range(self, lo: f32, hi: f32, axis: usize) -> Option<RangeInclusive<usize>> {
+        let first = self.cell_coordinate(lo, axis).max(0.0);
+        let last = self.cell_coordinate(hi, axis).min((HEIGHT_SIDE - 1) as f32);
+        (first <= last).then_some(first as usize..=last as usize)
     }
 
     fn height(self, samples: &[f32; HEIGHT_COUNT], x: f32, z: f32) -> f32 {
@@ -157,7 +163,7 @@ impl Heights {
                 || !valid_coordinates(hi)
                 || (0..3).any(|axis| lo[axis] > hi[axis])
             {
-                return Err(Error::InvalidData);
+                continue;
             }
             if hi[1] - lo[1] >= 30.0
                 || lo[1] >= 6.0
@@ -168,8 +174,12 @@ impl Heights {
             {
                 continue;
             }
-            let x = grid.index(lo[0], 0)..=grid.index(hi[0], 0);
-            let z = grid.index(lo[2], 1)..=grid.index(hi[2], 1);
+            let (Some(x), Some(z)) = (
+                grid.obstacle_range(lo[0], hi[0], 0),
+                grid.obstacle_range(lo[2], hi[2], 1),
+            ) else {
+                continue;
+            };
             for row in &mut rows[z] {
                 for height in &mut row[x.clone()] {
                     if *height < hi[1] {
@@ -1197,6 +1207,160 @@ mod tests {
         assert!(!heights.update([0.0; 2], 24.0, 1.1, |_, _| Some(2.0), &[])?);
         assert_eq!(heights.grid().origin, [-24.0; 2]);
         assert_eq!(heights.height(0.0, 0.0)?, 1.0);
+        Ok(())
+    }
+
+    #[test]
+    fn rebuild_skips_invalid_obstacles_and_keeps_surface_samples() -> Result<(), Error> {
+        let obstacles = [
+            Bounds {
+                lo: [-6.0, 0.0, 0.0],
+                hi: [-5.0, 2.0, 1.0],
+            },
+            Bounds {
+                lo: [f32::NAN, 0.0, 0.0],
+                hi: [1.0, 9.0, 1.0],
+            },
+            Bounds {
+                lo: [1.0, 0.0, 0.0],
+                hi: [0.0, 9.0, 1.0],
+            },
+            Bounds {
+                lo: [5.0, 0.0, 0.0],
+                hi: [6.0, 3.0, 1.0],
+            },
+        ];
+        let mut heights = Heights::default();
+        assert!(heights.update([0.0; 2], 24.0, 1.0, |_, _| Some(1.0), &obstacles)?);
+        assert_eq!(heights.height(-5.5, 0.5)?, 2.0);
+        assert_eq!(heights.height(0.5, 0.5)?, 1.0);
+        assert_eq!(heights.height(5.5, 0.5)?, 3.0);
+        let original = heights.grid();
+        for (center, cell) in [
+            ([f32::NAN, 0.0], 1.0),
+            ([0.0; 2], 0.0),
+            ([0.0; 2], f32::INFINITY),
+        ] {
+            assert_eq!(
+                heights.rebuild(center, cell, |_, _| Some(8.0), &[]),
+                Err(Error::InvalidData)
+            );
+        }
+        assert_eq!(heights.grid(), original);
+        assert!(!heights.update([0.0; 2], 24.0, 1.1, |_, _| Some(8.0), &[])?);
+        assert_eq!(heights.height(5.5, 0.5)?, 3.0);
+        Ok(())
+    }
+
+    #[test]
+    fn obstacle_bounds_preserve_strict_overlap_and_rounded_far_edge() -> Result<(), Error> {
+        let far = 24.0_f32;
+        let inside = far.next_down();
+        let obstacles = [
+            Bounds {
+                lo: [inside, 0.0, -4.0],
+                hi: [far, 2.0, -3.0],
+            },
+            Bounds {
+                lo: [inside.next_down(), 0.0, -1.0],
+                hi: [far, 3.0, 0.0],
+            },
+            Bounds {
+                lo: [4.0, 0.0, inside],
+                hi: [5.0, 4.0, far],
+            },
+            Bounds {
+                lo: [7.0, 0.0, inside.next_down()],
+                hi: [8.0, 5.0, far],
+            },
+            Bounds {
+                lo: [-25.0, 0.0, 2.0],
+                hi: [-far, 6.0, 3.0],
+            },
+            Bounds {
+                lo: [-25.0, 0.0, 5.0],
+                hi: [(-far).next_up(), 7.0, 6.0],
+            },
+        ];
+        let mut heights = Heights::default();
+        heights.rebuild([0.0; 2], 1.0, |_, _| None, &obstacles)?;
+        assert_eq!(
+            heights.grid(),
+            Grid {
+                origin: [-far; 2],
+                cell: 1.0
+            }
+        );
+        assert_eq!(heights.height(inside, -3.5)?, 0.0);
+        assert_eq!(heights.height(inside, -0.5)?, 3.0);
+        assert_eq!(heights.height(4.5, inside)?, 0.0);
+        assert_eq!(heights.height(7.5, inside)?, 5.0);
+        assert_eq!(heights.height(-far, 2.5)?, 0.0);
+        assert_eq!(heights.height(-far, 5.5)?, 7.0);
+        assert_eq!(Grid::centered([0.125, -0.125], 0.5)?.origin, [-12.0, -12.5]);
+        Ok(())
+    }
+
+    #[test]
+    fn age_boundaries_keep_cards_until_life_and_splash_end() -> Result<(), Error> {
+        let mut spec = Spec {
+            count: 1,
+            seed: 0,
+            area: [0.1; 3],
+            life: [1.0; 2],
+            cycle: [2.0; 2],
+            ..Spec::default()
+        };
+        let centre = [0.0, 7.0, 0.0];
+        let mut cards = Vec::new();
+        let mut check =
+            |systems: &[System], heights: Option<&[f32]>, age, expected_codes: &[u8]| {
+                let frame = Frame {
+                    time: f64::from(age) - 2.0 * f64::from(random(hash(0, 0), 3)),
+                    ..Frame::default()
+                };
+                let batch = Batch::new(systems, &frame, heights)?;
+                let state = batch.state(0)?;
+                assert_eq!(state.age, age);
+                assert_eq!(state.landing, heights.map(|_| 0.875));
+                batch.step_range(0..1, &mut cards)?;
+                assert!(
+                    cards
+                        .iter()
+                        .map(|card| card.code)
+                        .eq(expected_codes.iter().copied())
+                );
+                Ok(())
+            };
+        let systems = [System::prepare(&spec, centre, [0.0; 3], None)?];
+        let life = 1.0_f32;
+        for (age, codes) in [
+            (life.next_down(), &b"*"[..]),
+            (life, b"*"),
+            (life.next_up(), b""),
+        ] {
+            check(&systems, None, age, codes)?;
+        }
+
+        spec.collide = true;
+        spec.velocity_low = [0.0, -8.0, 0.0];
+        spec.velocity_high = spec.velocity_low;
+        spec.splash_glyphs = b".";
+        spec.splash_count = 1;
+        spec.splash_life = 0.125;
+        let grid = Grid::centered([0.0; 2], 1.0)?;
+        let ground = [0.0; HEIGHT_COUNT];
+        let systems = [System::prepare(&spec, centre, [0.0; 3], Some(grid))?];
+        let landing = 0.875_f32;
+        for (age, codes) in [
+            (landing.next_down(), &b"*"[..]),
+            (landing, b"*."),
+            (landing.next_up(), b"."),
+            (life, b"."),
+            (life.next_up(), b""),
+        ] {
+            check(&systems, Some(&ground), age, codes)?;
+        }
         Ok(())
     }
 

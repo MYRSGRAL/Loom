@@ -58,6 +58,97 @@ pub(super) fn write(
             20_000,
         )?;
     }
+    write_grid_edges(writer)?;
+    write_age_edges(writer, &flat)
+}
+
+fn write_grid_edges(writer: &mut CompareWriter<impl Write>) -> io::Result<()> {
+    let far = 24.0_f32;
+    let inside = far.next_down();
+    let obstacles = [
+        ([-6.0, 0.0, 0.0], [-5.0, 2.0, 1.0]),
+        ([f32::NAN, 0.0, 0.0], [1.0, 9.0, 1.0]),
+        ([1.0, 0.0, 0.0], [0.0, 9.0, 1.0]),
+        ([5.0, 0.0, 0.0], [6.0, 3.0, 1.0]),
+        ([inside, 0.0, -4.0], [far, 2.0, -3.0]),
+        ([inside.next_down(), 0.0, -1.0], [far, 3.0, 0.0]),
+        ([4.0, 0.0, inside], [5.0, 4.0, far]),
+        ([7.0, 0.0, inside.next_down()], [8.0, 5.0, far]),
+        ([-25.0, 0.0, 2.0], [-far, 6.0, 3.0]),
+        ([-25.0, 0.0, 5.0], [(-far).next_up(), 7.0, 6.0]),
+    ]
+    .map(|(lo, hi)| Bounds { lo, hi });
+    let mut heights = Heights::default();
+    heights
+        .rebuild([0.0; 2], 1.0, |_, _| None, &obstacles)
+        .map_err(io::Error::other)?;
+    writer.floats("grid-edges.origin", heights.grid().origin)?;
+    writer.floats("grid-edges.cell", [heights.grid().cell])?;
+    writer.floats("grid-edges.samples", heights.samples().iter().copied())?;
+    let probes = [
+        [inside, -3.5],
+        [inside, -0.5],
+        [4.5, inside],
+        [7.5, inside],
+        [-far, 2.5],
+        [-far, 5.5],
+    ];
+    let sampled = probes
+        .into_iter()
+        .map(|[x, z]| heights.height(x, z))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(io::Error::other)?;
+    writer.floats("grid-edges.sampled", sampled)
+}
+
+fn write_age_edges(writer: &mut CompareWriter<impl Write>, flat: &Heights) -> io::Result<()> {
+    let life = 1.0_f32;
+    let mut spec = Spec {
+        count: 1,
+        seed: 0,
+        area: [0.1; 3],
+        life: [life; 2],
+        cycle: [2.0; 2],
+        ..Spec::default()
+    };
+    let phase_offset = 9_182_653.0 / 8_388_608.0;
+    for (name, age) in [
+        ("age-before-life-end", life.next_down()),
+        ("age-at-life-end", life),
+        ("age-after-life-end", life.next_up()),
+    ] {
+        write_case(
+            writer,
+            name,
+            &[spec],
+            None,
+            f64::from(age) - phase_offset,
+            1,
+        )?;
+    }
+    spec.collide = true;
+    spec.velocity_low = [0.0, -8.0, 0.0];
+    spec.velocity_high = spec.velocity_low;
+    spec.splash_glyphs = b".";
+    spec.splash_count = 1;
+    spec.splash_life = 0.125;
+    let landing = 0.875_f32;
+    for (name, age) in [
+        ("age-before-landing", landing.next_down()),
+        ("age-at-landing", landing),
+        ("age-after-landing", landing.next_up()),
+        ("age-at-splash-end", life),
+        ("age-after-splash-end", life.next_up()),
+    ] {
+        write_case(
+            writer,
+            name,
+            &[spec],
+            Some(flat),
+            f64::from(age) - phase_offset,
+            1,
+        )?;
+    }
     Ok(())
 }
 

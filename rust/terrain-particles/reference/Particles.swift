@@ -36,6 +36,75 @@ func writeParticles(_ writer: inout CompareWriter, _ rng: inout CompareRNG) thro
         let time = Double(rng.unitFloat()) * 14000 - 4096
         try particleCase(&writer, "random-\(trial)", specs, heightMaps[trial % 3], time, 20000)
     }
+    try particleGridEdges(&writer)
+    try particleAgeEdges(&writer, flat)
+}
+
+private func particleObstacle(_ lo: F3, _ hi: F3) -> Node3D {
+    let node = Node3D(Element(node: 0, kind: .rect, scope: .empty))
+    node.kind = .mesh
+    node.hasBounds = true
+    node.lo = lo
+    node.hi = hi
+    return node
+}
+
+private func particleGridEdges(_ writer: inout CompareWriter) throws {
+    let far: Float = 24, inside = far.nextDown
+    let scene = Scene3DModel()
+    scene.nodes = [
+        particleObstacle(F3(-6, 0, 0), F3(-5, 2, 1)),
+        particleObstacle(F3(.nan, 0, 0), F3(1, 9, 1)),
+        particleObstacle(F3(1, 0, 0), F3(0, 9, 1)),
+        particleObstacle(F3(5, 0, 0), F3(6, 3, 1)),
+        particleObstacle(F3(inside, 0, -4), F3(far, 2, -3)),
+        particleObstacle(F3(inside.nextDown, 0, -1), F3(far, 3, 0)),
+        particleObstacle(F3(4, 0, inside), F3(5, 4, far)),
+        particleObstacle(F3(7, 0, inside.nextDown), F3(8, 5, far)),
+        particleObstacle(F3(-25, 0, 2), F3(-far, 6, 3)),
+        particleObstacle(F3(-25, 0, 5), F3((-far).nextUp, 7, 6)),
+    ]
+    let heights = ParticleHeights3D()
+    heights.rebuild(scene: scene, center: .zero, cell: 1)
+    try writer.floats("grid-edges.origin", [heights.origin.x, heights.origin.y])
+    try writer.floats("grid-edges.cell", [heights.cell])
+    try writer.floats("grid-edges.samples", heights.heights)
+    let probes: [(Float, Float)] = [(inside, -3.5), (inside, -0.5), (4.5, inside), (7.5, inside), (-far, 2.5), (-far, 5.5)]
+    try writer.floats("grid-edges.sampled", probes.map { heights.height($0.0, $0.1) })
+}
+
+private func particleAgeEdges(_ writer: inout CompareWriter, _ flat: ParticleHeights3D) throws {
+    let life: Float = 1
+    var spec = ParticlesSpec3D(nil)
+    spec.count = 1
+    spec.seed = 0
+    spec.area = F3(repeating: 0.1)
+    spec.life = SIMD2(repeating: life)
+    spec.cycle = SIMD2(repeating: 2)
+    let phaseOffset = 2 * Double(ParticleFlight3D.random(ParticleFlight3D.hash(0, spec.seed), 3))
+    for (name, age) in [
+        ("age-before-life-end", life.nextDown),
+        ("age-at-life-end", life),
+        ("age-after-life-end", life.nextUp),
+    ] {
+        try particleCase(&writer, name, [spec], nil, Double(age) - phaseOffset, 1)
+    }
+    spec.collide = true
+    spec.velocityLow = F3(0, -8, 0)
+    spec.velocityHigh = spec.velocityLow
+    spec.splashGlyphs = Array(".".utf8)
+    spec.splashCount = 1
+    spec.splashLife = 0.125
+    let landing: Float = 0.875
+    for (name, age) in [
+        ("age-before-landing", landing.nextDown),
+        ("age-at-landing", landing),
+        ("age-after-landing", landing.nextUp),
+        ("age-at-splash-end", life),
+        ("age-after-splash-end", life.nextUp),
+    ] {
+        try particleCase(&writer, name, [spec], flat, Double(age) - phaseOffset, 1)
+    }
 }
 
 private func particleHeights(_ writer: inout CompareWriter, relief: Bool) throws -> ParticleHeights3D {
@@ -61,14 +130,7 @@ private func particleHeights(_ writer: inout CompareWriter, relief: Bool) throws
             (F3(-1, 0, 1), F3(3, 30, 4)),
             (F3(28, -1, 10), F3(30, 5, 14)),
         ]
-        scene.nodes = boxes.map { lo, hi in
-            let node = Node3D(Element(node: 0, kind: .rect, scope: .empty))
-            node.kind = .mesh
-            node.hasBounds = true
-            node.lo = lo
-            node.hi = hi
-            return node
-        }
+        scene.nodes = boxes.map { particleObstacle($0.0, $0.1) }
     }
     let heights = ParticleHeights3D()
     let update: [(Double, SIMD2<Float>, Float)] = [
