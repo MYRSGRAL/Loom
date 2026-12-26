@@ -330,6 +330,14 @@ mod tests {
     }
 
     #[test]
+    fn signed_zero_ties_keep_first_for_min_and_second_for_max() {
+        for (first, second) in [(-0.0_f64, 0.0), (0.0, -0.0)] {
+            assert_eq!(min(first, second).to_bits(), first.to_bits());
+            assert_eq!(max(first, second).to_bits(), second.to_bits());
+        }
+    }
+
+    #[test]
     fn times_keep_signed_zero_duplicates_and_skip_non_finite() {
         let mut times = [-0.0, f64::NAN, 0.75, 0.5, f64::INFINITY, 2.0];
         normalized_times(&mut times);
