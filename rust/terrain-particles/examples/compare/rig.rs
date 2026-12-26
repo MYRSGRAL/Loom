@@ -339,6 +339,18 @@ fn write_frames(
                 [leg.offset, leg.normal[0], leg.normal[1], leg.normal[2]],
             )?;
         }
+        if case == "ordinary-pose" {
+            let footsteps: Vec<_> = rig
+                .legs()
+                .filter_map(|leg| leg.landed)
+                .filter(|_| rig.locomotion().moving() && dt > 0.0)
+                .flatten()
+                .collect();
+            if i == 6 && footsteps.is_empty() {
+                return Err(io::Error::other("нет приземления после подъёма на кадре 6"));
+            }
+            writer.floats(&format!("{name}.footsteps"), footsteps)?;
+        }
         for (j, (root, links)) in rig.springs().enumerate() {
             writer.floats(&format!("{name}.spring.{j}.root"), root)?;
             writer.floats(

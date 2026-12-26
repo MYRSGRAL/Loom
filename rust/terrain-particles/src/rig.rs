@@ -1433,6 +1433,101 @@ mod tests {
     }
 
     #[test]
+    fn rebinds_new_skeleton_and_resets_only_pose_history() -> Result<(), Error> {
+        let pose = |translation| LocalPose {
+            translation,
+            ..LocalPose::default()
+        };
+        let before = [
+            pose([0.0, 1.0, 0.0]),
+            pose([0.0, -0.5, 0.0]),
+            pose([0.0, -0.5, 0.0]),
+        ];
+        let spring = Spring::default();
+        let mut rig = Rig::new(
+            &[None, Some(0), Some(1)],
+            &before,
+            Binding {
+                feet: &[2],
+                pelvis: Some(0),
+                look_joints: &[1],
+                chains: &[ChainBinding {
+                    joints: &[0, 1],
+                    spring,
+                }],
+                ..Binding::default()
+            },
+        )?;
+        for x in [0.0, 0.0625, 0.125] {
+            rig.step_locomotion(Some(Locomotion::default()), unmanaged_frame(x, 1.0 / 60.0))?;
+        }
+        rig.apply(
+            &before,
+            PoseFrame {
+                dt: 0.01,
+                foot_ik: Some(FootIk::default()),
+                look: Some(LookAt::default()),
+                look_target: Some([1.0, 1.0, 2.0]),
+                ..PoseFrame::default()
+            },
+            Some(&mut |_| {
+                Some(GroundHit {
+                    height: 0.25,
+                    normal: UP,
+                })
+            }),
+        )?;
+        let velocity = rig.locomotion().velocity();
+        assert!(rig.locomotion().moving());
+        assert_eq!(rig.pelvis_offset(), 0.25);
+        assert_eq!(rig.look().weight, 1.0);
+        assert!(rig.spring_clock() > 0.0);
+
+        let after = [
+            before[1],
+            before[2],
+            pose([1.0, 1.0, 0.0]),
+            pose([4.0, 5.0, 6.0]),
+        ];
+        rig.rebind(
+            &[Some(2), Some(0), None, None],
+            &after,
+            Binding {
+                feet: &[1],
+                pelvis: Some(2),
+                look_joints: &[0],
+                chains: &[ChainBinding {
+                    joints: &[2, 0],
+                    spring,
+                }],
+                ..Binding::default()
+            },
+        )?;
+        assert_eq!(translation(rig.global_pose()[1]), [1.0, 0.0, 0.0]);
+        assert_eq!(translation(rig.global_pose()[3]), [4.0, 5.0, 6.0]);
+        assert_eq!(rig.locomotion().velocity(), velocity);
+        assert!(rig.locomotion().moving());
+        assert_eq!(rig.pelvis_offset(), 0.0);
+        assert_eq!(rig.legs().next().map(|leg| leg.offset), Some(0.0));
+        assert_eq!(rig.spring_clock(), 0.0);
+        assert_eq!(rig.springs().next().map(|(_, links)| links.len()), Some(0));
+
+        rig.apply(
+            &after,
+            PoseFrame {
+                look: Some(LookAt::default()),
+                ..PoseFrame::default()
+            },
+            None,
+        )?;
+        assert_eq!(rig.look().weight, 0.0);
+        let (root, links) = rig.springs().next().ok_or(Error::InvalidData)?;
+        assert_eq!(root, [1.0, 1.0, 0.0]);
+        assert_eq!(links.first().map(|link| link.tail), Some([1.0, 0.5, 0.0]));
+        Ok(())
+    }
+
+    #[test]
     fn locomotion_recovers_from_overflowing_velocity_sample() -> Result<(), Error> {
         let config = Some(Locomotion::default());
         let mut state = LocomotionState::default();

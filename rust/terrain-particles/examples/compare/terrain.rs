@@ -128,15 +128,16 @@ impl Case<'_> {
             ([ox, oz], 0.125, 4096.0, false),
             ([0.0, 0.0], 0.0, 0.625, false),
             ([100_000.0, -100_000.0], 1.5, 1.25, false),
-        ];
-        for (index, (center, radius, amount, transformed)) in strokes.into_iter().enumerate() {
+        ]
+        .into_iter()
+        .map(|(center, radius, amount, transformed)| {
             let [x, z] = center;
             let (scale_x, scale_y, scale_z, shift_x, shift_z) = if transformed {
                 (2.0, 0.5, 0.25, 0.25, 0.5)
             } else {
                 (1.0, 1.0, 1.0, 0.0, 0.0)
             };
-            let brush = Brush {
+            Brush {
                 center,
                 radius,
                 amount,
@@ -151,7 +152,34 @@ impl Case<'_> {
                 ],
                 world_x: [scale_x, 0.0, 0.0, shift_x],
                 world_z: [0.0, 0.0, scale_z, shift_z],
-            };
+            }
+        });
+        let seam_strokes = (self.name == "seams")
+            .then_some([
+                Brush {
+                    center: [0.0, -0.25],
+                    radius: 2.25,
+                    amount: 0.375,
+                    scale_y: 0.5,
+                    local_min: [-1.5, -4.0],
+                    local_max: [0.75, 5.0],
+                    world_x: [0.0, 0.0, -0.5, 0.25],
+                    world_z: [2.0, 0.0, 0.0, 0.5],
+                },
+                Brush {
+                    center: [4.8125, 11.375],
+                    radius: 1.125,
+                    amount: -0.625,
+                    scale_y: 2.0,
+                    local_min: [-2.0625, 9.75],
+                    local_max: [1.3125, 12.0],
+                    world_x: [1.0, 0.0, 0.5, -0.25],
+                    world_z: [0.0, 0.0, 1.0, 0.5],
+                },
+            ])
+            .into_iter()
+            .flatten();
+        for (index, brush) in strokes.chain(seam_strokes).enumerate() {
             sculpt(self.params, &mut self.heights, brush, &mut dirty).map_err(io::Error::other)?;
             let name = format!("{}.sculpt-{index}", self.name);
             writer.words(

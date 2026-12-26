@@ -71,7 +71,7 @@ private func writeRigFrames(_ writer: inout CompareWriter, _ rng: inout CompareR
     ))
     let player = AnimationPlayer3D(asset: asset)
     var spec = RigSpec(
-        footIK: RigFootIK(feet: ["j1", "j2"], weight: 0.75, tilt: 12),
+        footIK: RigFootIK(feet: ["j1", "j2"], weight: 0.75, tilt: 12, dust: scenario == "ordinary-pose" ? 0xFFFF_FFFF : nil),
         lookAt: RigLookAt(joints: ["j0", "j5"], eyes: ["j9"], limits: SIMD2(25, 12)),
         springs: [
             RigSpring(joints: ["j12", "j13", "j14"], sceneWind: true),
@@ -146,6 +146,15 @@ private func writeRigFrames(_ writer: inout CompareWriter, _ rng: inout CompareR
         for (j, leg) in rig.legs.enumerated() {
             try writer.word("\(name).foot.\(j).contact", leg.contact ? 1 : 0)
             try writer.floats("\(name).foot.\(j).plane", [leg.offset] + rigFloats(leg.normal))
+        }
+        if scenario == "ordinary-pose" {
+            let events = player.pendingEvents.filter { $0.name == "footstep" }
+            guard events.count == rig.footsteps.count, i != 6 || !rig.footsteps.isEmpty else {
+                throw RigStateFieldError(name: "\(name).footsteps")
+            }
+            try writer.floats("\(name).footsteps", rig.footsteps.flatMap(rigFloats))
+            rig.footsteps.removeAll(keepingCapacity: true)
+            player.pendingEvents.removeAll(keepingCapacity: true)
         }
         for (j, chain) in rig.chains.enumerated() {
             try writer.floats("\(name).spring.\(j).root", rigFloats(chain.rootWorld))

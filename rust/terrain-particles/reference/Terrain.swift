@@ -62,20 +62,29 @@ private func terrainCase(_ writer: inout CompareWriter, _ name: String, _ input:
         try terrainEntry(&writer, "\(label).packed", entry)
         try writer.words("\(label).words", entry.terrainWords ?? words)
     }
-    let strokes: [(Float, Float, Float, Float, Bool)] = [
-        (0, 0, 1.5, 0.03125, false),
-        (0.125, 0, 2.5, -0.75, false),
-        (1, -0.25, 2.25, 1.25, true),
-        (grid.originX, grid.originZ, 0.125, 4096, false),
-        (0, 0, 0, 0.625, false),
-        (100_000, -100_000, 1.5, 1.25, false)
-    ]
     let scaled = M4(columns: (
         SIMD4(2, 0, 0, 0), SIMD4(0, 0.5, 0, 0), SIMD4(0, 0, 0.25, 0), SIMD4(0.25, 0, 0.5, 1)
     ))
-    for (index, (x, z, radius, amount, transformed)) in strokes.enumerated() {
-        let dirty = grid.sculpt(x: x, z: z, radius: radius, amount: amount,
-                                transform: transformed ? scaled : M3D.identity).sorted()
+    var strokes: [(Float, Float, Float, Float, M4)] = [
+        (0, 0, 1.5, 0.03125, M3D.identity),
+        (0.125, 0, 2.5, -0.75, M3D.identity),
+        (1, -0.25, 2.25, 1.25, scaled),
+        (grid.originX, grid.originZ, 0.125, 4096, M3D.identity),
+        (0, 0, 0, 0.625, M3D.identity),
+        (100_000, -100_000, 1.5, 1.25, M3D.identity)
+    ]
+    if name == "seams" {
+        let rotated = M4(columns: (
+            SIMD4(0, 0, 2, 0), SIMD4(0, 0.5, 0, 0), SIMD4(-0.5, 0, 0, 0), SIMD4(0.25, 0, 0.5, 1)
+        ))
+        let sheared = M4(columns: (
+            SIMD4(1, 0, 0, 0), SIMD4(0, 2, 0, 0), SIMD4(0.5, 0, 1, 0), SIMD4(-0.25, 0, 0.5, 1)
+        ))
+        strokes.append((0, -0.25, 2.25, 0.375, rotated))
+        strokes.append((4.8125, 11.375, 1.125, -0.625, sheared))
+    }
+    for (index, (x, z, radius, amount, transform)) in strokes.enumerated() {
+        let dirty = grid.sculpt(x: x, z: z, radius: radius, amount: amount, transform: transform).sorted()
         let label = "\(name).sculpt-\(index)"
         try writer.words("\(label).dirty", dirty.lazy.map(UInt32.init))
         try writer.floats("\(label).heights", comparisonHeights(grid))
