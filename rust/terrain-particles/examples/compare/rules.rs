@@ -211,7 +211,7 @@ pub(super) fn write(
                 )?;
                 writer.floats(
                     &format!("{name}.rate.float.{index}"),
-                    [rules::rate_scale(value as f32, limit as f32)],
+                    [rules::rate_scale_f32(value as f32, limit as f32)],
                 )?;
             }
         }

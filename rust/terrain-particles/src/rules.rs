@@ -79,7 +79,7 @@ impl CellRates {
     }
 }
 
-pub fn rate_scale<T>(live: T, limit: T) -> T
+fn rate_scale_for<T>(live: T, limit: T) -> T
 where
     T: PartialOrd + Div<Output = T> + From<u8>,
 {
@@ -88,6 +88,14 @@ where
     } else {
         T::from(1)
     }
+}
+
+pub fn rate_scale(live: f64, limit: f64) -> f64 {
+    rate_scale_for(live, limit)
+}
+
+pub fn rate_scale_f32(live: f32, limit: f32) -> f32 {
+    rate_scale_for(live, limit)
 }
 
 pub fn cell_rate_scale(
@@ -109,7 +117,7 @@ pub fn cell_rate_scale_f32(
     let live = cells.iter().fold(0.0, |live, cell| {
         live + cell.birth_rate as f32 * max(span(cell) as f32, SHORTEST_LIFE as f32)
     });
-    rate_scale(live, limit)
+    rate_scale_f32(live, limit)
 }
 
 pub fn configure_cells(
@@ -173,7 +181,7 @@ pub fn normalized_times(times: &mut [f64]) {
     }
 }
 
-pub fn sample_segment<T>(
+fn sample_segment_for<T>(
     count: usize,
     progress: T,
     mut time: impl FnMut(usize) -> T,
@@ -202,12 +210,28 @@ where
     Some((last, last, zero))
 }
 
+pub fn sample_segment(
+    count: usize,
+    progress: f64,
+    time: impl FnMut(usize) -> f64,
+) -> Option<(usize, usize, f64)> {
+    sample_segment_for(count, progress, time)
+}
+
+pub fn sample_segment_f32(
+    count: usize,
+    progress: f32,
+    time: impl FnMut(usize) -> f32,
+) -> Option<(usize, usize, f32)> {
+    sample_segment_for(count, progress, time)
+}
+
 pub fn segment(times: &[f64], progress: f64) -> Option<(usize, usize, f64)> {
     sample_segment(times.len(), progress, |index| times[index])
 }
 
 pub fn segment_f32(times: &[f32], progress: f32) -> Option<(usize, usize, f32)> {
-    sample_segment(times.len(), progress, |index| times[index])
+    sample_segment_f32(times.len(), progress, |index| times[index])
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -326,6 +350,26 @@ mod tests {
         assert_eq!(segment(&[0.0, 0.25, 0.25, 1.0], 0.25), Some((0, 1, 1.0)));
         assert_eq!(segment(&[f64::NAN, 1.0], 0.5), Some((0, 1, 1.0)));
         assert_eq!(segment_f32(&[0.0, 0.9], 0.7), Some((0, 1, 0.7_f32 / 0.9)));
+    }
+
+    #[test]
+    fn callback_segments_produce_fractional_progress_in_both_precisions() {
+        assert_eq!(
+            sample_segment(2, 5.0, |index| [0.0, 10.0][index]),
+            Some((0, 1, 0.5))
+        );
+        assert_eq!(
+            sample_segment_f32(2, 5.0, |index| [0.0, 10.0][index]),
+            Some((0, 1, 0.5))
+        );
+    }
+
+    #[test]
+    fn rate_scales_produce_fractional_results_in_both_precisions() {
+        assert_eq!(rate_scale(10.0, 5.0), 0.5);
+        assert_eq!(rate_scale_f32(10.0, 5.0), 0.5);
+        assert_eq!(rate_scale(0.0, -1.0), f64::NEG_INFINITY);
+        assert_eq!(rate_scale_f32(0.0, -1.0), f32::NEG_INFINITY);
     }
 
     #[test]
