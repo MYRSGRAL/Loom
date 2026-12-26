@@ -453,10 +453,33 @@ pub struct ParticleState {
     pub velocity_at_age: Vec3,
 }
 
+#[derive(Clone, Copy)]
+struct HeightSamples<'a> {
+    samples: &'a [f32; HEIGHT_COUNT],
+    min: f32,
+    max: f32,
+}
+
+impl<'a> HeightSamples<'a> {
+    fn new(samples: &'a [f32]) -> Result<Self, Error> {
+        let samples: &[f32; HEIGHT_COUNT] =
+            samples.try_into().map_err(|_| Error::InvalidDimensions)?;
+        let (mut min, mut max) = (MAX_COORDINATE, -MAX_COORDINATE);
+        for &height in samples {
+            if !(-MAX_COORDINATE..=MAX_COORDINATE).contains(&height) {
+                return Err(Error::InvalidData);
+            }
+            min = min.min(height);
+            max = max.max(height);
+        }
+        Ok(Self { samples, min, max })
+    }
+}
+
 pub struct Batch<'a> {
     systems: &'a [System],
     frame: Frame,
-    heights: Option<&'a [f32; HEIGHT_COUNT]>,
+    heights: Option<HeightSamples<'a>>,
     clock: f32,
     wraps: f32,
     count: usize,
@@ -481,16 +504,7 @@ impl<'a> Batch<'a> {
         {
             return Err(Error::InvalidData);
         }
-        let heights = heights
-            .map(|samples| {
-                let samples: &[f32; HEIGHT_COUNT] =
-                    samples.try_into().map_err(|_| Error::InvalidDimensions)?;
-                if !samples.iter().all(|height| height.abs() <= MAX_COORDINATE) {
-                    return Err(Error::InvalidData);
-                }
-                Ok(samples)
-            })
-            .transpose()?;
+        let heights = heights.map(HeightSamples::new).transpose()?;
         let count = systems
             .iter()
             .map(|system| system.count)
@@ -604,11 +618,23 @@ struct Particle {
 
 struct Flight<'a> {
     system: &'a System,
-    heights: Option<(Grid, &'a [f32; HEIGHT_COUNT])>,
+    heights: Option<(Grid, HeightSamples<'a>)>,
     frame: &'a Frame,
     clock: f32,
     wraps: f32,
     settled: Option<Vec3>,
+}
+
+struct Motion {
+    linear: Vec3,
+    response: Vec3,
+    response_factor: f32,
+}
+
+impl Motion {
+    fn coordinate(&self, start: f32, age: f32, axis: usize) -> f32 {
+        (start + self.linear[axis] * age) + self.response[axis] * self.response_factor
+    }
 }
 
 impl<'a> Flight<'a> {
@@ -661,34 +687,54 @@ impl<'a> Flight<'a> {
         }
     }
 
-    fn position(&self, particle: &Particle, age: f32) -> Vec3 {
+    fn motion(&self, particle: &Particle, age: f32) -> Motion {
         let s = self.system;
-        let mut place = particle.start;
         if let Some(settled) = self.settled {
-            let reach = (1.0 - (-s.drag * age).exp()) / s.drag;
-            place = add(place, scale(settled, age));
-            place = add(place, scale(sub(particle.velocity, settled), reach));
+            Motion {
+                linear: settled,
+                response: sub(particle.velocity, settled),
+                response_factor: (1.0 - (-s.drag * age).exp()) / s.drag,
+            }
         } else {
-            place = add(place, scale(particle.velocity, age));
-            place = add(place, scale(s.gravity, 0.5 * age * age));
-        }
-        if s.wander > 0.0 {
-            let phase = particle.phase;
-            let swing = [
-                (age * 1.7 + phase).sin(),
-                (age * 1.3 + phase * 1.9).sin() * 0.6,
-                (age * 1.1 + phase * 2.7).sin(),
-            ];
-            place = add(place, scale(swing, s.wander));
-        }
-        if s.span > 0.0 {
-            for axis in [0, 2] {
-                let centre = s.centre[axis];
-                place[axis] =
-                    centre + (fract((place[axis] - centre) / s.span + 0.5) - 0.5) * s.span;
+            Motion {
+                linear: particle.velocity,
+                response: s.gravity,
+                response_factor: 0.5 * age * age,
             }
         }
-        place
+    }
+
+    fn position(&self, particle: &Particle, age: f32) -> Vec3 {
+        let motion = self.motion(particle, age);
+        let y = self.vertical_position(particle, &motion, age);
+        let [x, z] = self.horizontal_position(particle, &motion, age);
+        [x, y, z]
+    }
+
+    fn vertical_position(&self, particle: &Particle, motion: &Motion, age: f32) -> f32 {
+        let y = motion.coordinate(particle.start[1], age, 1);
+        let wander = self.system.wander;
+        if wander > 0.0 {
+            y + ((age * 1.3 + particle.phase * 1.9).sin() * 0.6) * wander
+        } else {
+            y
+        }
+    }
+
+    fn horizontal_position(&self, particle: &Particle, motion: &Motion, age: f32) -> [f32; 2] {
+        let s = self.system;
+        let mut x = motion.coordinate(particle.start[0], age, 0);
+        let mut z = motion.coordinate(particle.start[2], age, 2);
+        if s.wander > 0.0 {
+            let phase = particle.phase;
+            x += (age * 1.7 + phase).sin() * s.wander;
+            z += (age * 1.1 + phase * 2.7).sin() * s.wander;
+        }
+        if s.span > 0.0 {
+            x = wrap(x, s.centre[0], s.span);
+            z = wrap(z, s.centre[2], s.span);
+        }
+        [x, z]
     }
 
     fn velocity(&self, particle: &Particle, age: f32) -> Vec3 {
@@ -707,15 +753,22 @@ impl<'a> Flight<'a> {
 
     fn landing(&self, particle: &Particle) -> Option<f32> {
         let (grid, heights) = self.heights?;
-        let end = self.position(particle, particle.life);
-        if end[1] >= grid.height(heights, end[0], end[2]) {
+        let below_ground = |age| {
+            let motion = self.motion(particle, age);
+            let y = self.vertical_position(particle, &motion, age);
+            y < heights.min
+                || (y < heights.max && {
+                    let [x, z] = self.horizontal_position(particle, &motion, age);
+                    y < grid.height(heights.samples, x, z)
+                })
+        };
+        if !below_ground(particle.life) {
             return None;
         }
         let (mut low, mut high) = (0.0, particle.life);
         for _ in 0..BISECTIONS {
             let middle = (low + high) * 0.5;
-            let [x, y, z] = self.position(particle, middle);
-            if y < grid.height(heights, x, z) {
+            if below_ground(middle) {
                 high = middle;
             } else {
                 low = middle;
@@ -790,7 +843,7 @@ impl<'a> Flight<'a> {
         } else {
             0.0
         };
-        let height = grid.height(heights, x, z) + 0.02 + spread * 0.04;
+        let height = grid.height(heights.samples, x, z) + 0.02 + spread * 0.04;
         let size = s.splash_size * (0.6 + 0.6 * spread);
         let color = scale(s.color_start, 1.0 - spread * 0.6);
         for piece in 0..s.splash_count {
@@ -875,6 +928,10 @@ fn random(hash: u32, salt: u32) -> f32 {
 
 fn fract(value: f32) -> f32 {
     (value - value.floor()).min(MAX_FRACTION)
+}
+
+fn wrap(position: f32, centre: f32, span: f32) -> f32 {
+    centre + (fract((position - centre) / span + 0.5) - 0.5) * span
 }
 
 fn mix([low, high]: [f32; 2], fraction: f32) -> f32 {
@@ -988,6 +1045,104 @@ mod tests {
         step(&systems, &frame, None, &mut cards)?;
         assert_eq!(cards.len(), 1);
         assert!(cards[0].centre[1] < 1.0 && cards[0].is_narrow);
+        Ok(())
+    }
+
+    #[test]
+    fn landing_requires_strictly_crossing_the_sampled_height() -> Result<(), Error> {
+        let grid = Grid::centered([0.0; 2], 1.0)?;
+        let spec = Spec {
+            collide: true,
+            ..Spec::default()
+        };
+        let systems = [System::prepare(&spec, [0.0; 3], [0.0; 3], Some(grid))?];
+        let mut ground = [1.0; HEIGHT_COUNT];
+        let mut varied_ground = ground;
+        varied_ground[0] = 0.0;
+        varied_ground[HEIGHT_COUNT - 1] = 2.0;
+        for samples in [&ground, &varied_ground] {
+            let batch = Batch::new(&systems, &Frame::default(), Some(samples))?;
+            let flight = Flight::new(&batch, &systems[0]);
+            let mut particle = Particle {
+                hash: 0,
+                life: 1.0,
+                age: 0.0,
+                start: [0.0, 2.0, 0.0],
+                velocity: [0.0, -1.0, 0.0],
+                phase: 0.0,
+            };
+            assert_eq!(flight.landing(&particle), None);
+            particle.life = 2.0;
+            assert_eq!(
+                flight.landing(&particle),
+                Some(1.0 + 2.0 / (1 << BISECTIONS) as f32)
+            );
+        }
+        for invalid in [f32::NAN, f32::NEG_INFINITY, MAX_COORDINATE.next_up()] {
+            ground[HEIGHT_COUNT - 1] = invalid;
+            assert!(matches!(
+                Batch::new(&systems, &Frame::default(), Some(&ground)),
+                Err(Error::InvalidData)
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn height_bounds_keep_landing_bits_with_drag_and_wander() -> Result<(), Error> {
+        let flat = [1.5; HEIGHT_COUNT];
+        let relief: [f32; HEIGHT_COUNT] = std::array::from_fn(|index| {
+            (index % HEIGHT_SIDE) as f32 * 0.125 - (index / HEIGHT_SIDE) as f32 * 0.0625
+        });
+        let grid = Grid::centered([0.375, -0.625], 0.75)?;
+        for drag in [0.0, 0.001, 0.0011, 0.35, 20.0] {
+            for wander in [0.0, 0.2, 10.0] {
+                let spec = Spec {
+                    count: 32,
+                    seed: 0x5326_a80d,
+                    follow_camera: true,
+                    velocity_low: [-4.0, -8.0, -1.0],
+                    velocity_high: [8.0, -1.0, 4.0],
+                    gravity: [-0.5, -4.0, 0.25],
+                    life: [0.2, 3.0],
+                    drag,
+                    wander,
+                    collide: true,
+                    ..Spec::default()
+                };
+                let systems = [System::prepare(
+                    &spec,
+                    [1.0, 2.0, -1.0],
+                    [0.0; 3],
+                    Some(grid),
+                )?];
+                for samples in [&flat, &relief] {
+                    let batch = Batch::new(&systems, &Frame::default(), Some(samples))?;
+                    let flight = Flight::new(&batch, &systems[0]);
+                    for index in 0..spec.count {
+                        let (hash, life, age) = flight.timing(index);
+                        let particle = flight.spawn(hash, life, age);
+                        let below = |age| {
+                            let [x, y, z] = flight.position(&particle, age);
+                            y < grid.height(samples, x, z)
+                        };
+                        let expected = below(life).then(|| {
+                            let (mut low, mut high) = (0.0, life);
+                            for _ in 0..BISECTIONS {
+                                let middle = (low + high) * 0.5;
+                                if below(middle) {
+                                    high = middle;
+                                } else {
+                                    low = middle;
+                                }
+                            }
+                            high.to_bits()
+                        });
+                        assert_eq!(flight.landing(&particle).map(f32::to_bits), expected);
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
