@@ -206,6 +206,24 @@ struct RgbStop {
     rgb: [f32; 3],
 }
 
+pub(crate) struct ColorBand {
+    low: f32,
+    high: f32,
+    rgb: [f32; 3],
+    ramp: Option<(f32, [f32; 3])>,
+}
+
+impl Default for ColorBand {
+    fn default() -> Self {
+        Self {
+            low: f32::INFINITY,
+            high: f32::NEG_INFINITY,
+            rgb: [1.0; 3],
+            ramp: None,
+        }
+    }
+}
+
 pub struct Grid<'a> {
     pub(crate) width: usize,
     pub(crate) depth: usize,
@@ -237,9 +255,9 @@ impl<'a> Grid<'a> {
                 .stops
                 .windows(2)
                 .any(|pair| pair[0].height >= pair[1].height)
-            || heights
-                .iter()
-                .any(|height| !(-MAX_ELEVATION..=MAX_ELEVATION).contains(height))
+            || !heights.iter().fold(true, |valid, height| {
+                valid & (height.abs() <= MAX_ELEVATION)
+            })
         {
             return Err(Error::InvalidData);
         }
@@ -301,20 +319,68 @@ impl<'a> Grid<'a> {
     }
 
     pub fn color(&self, height: f32, up: f32) -> u32 {
+        self.shade(height, up, &self.color_band(height))
+    }
+
+    pub(crate) fn smooth_colors(
+        &self,
+        mut heights: &[f32],
+        mut ups: &[f32],
+        mut colors: &mut [u32],
+        band: &mut ColorBand,
+    ) {
+        while let Some(&height) = heights.first() {
+            if !(height > band.low && height <= band.high) {
+                *band = self.color_band(height);
+            }
+            let length = heights[1..]
+                .iter()
+                .position(|&height| !(height > band.low && height <= band.high))
+                .map_or(heights.len(), |end| end + 1);
+            let (heights_run, remaining) = heights.split_at(length);
+            heights = remaining;
+            let (ups_run, remaining) = ups.split_at(length);
+            ups = remaining;
+            let (colors_run, remaining) = colors.split_at_mut(length);
+            colors = remaining;
+            for ((color, &height), &up) in colors_run.iter_mut().zip(heights_run).zip(ups_run) {
+                *color = self.shade(height, up, band);
+            }
+        }
+    }
+
+    fn color_band(&self, height: f32) -> ColorBand {
         let stops = &self.stops[..self.stop_count];
-        let mut color = [1.0; 3];
-        if let Some(first) = stops.first() {
-            color = first.rgb;
-            if height > first.height {
-                let next = stops[1..].partition_point(|stop| height > stop.height) + 1;
-                let below = stops[next - 1];
-                color = below.rgb;
-                if let Some(above) = stops.get(next) {
-                    let fraction = (height - below.height) / (above.height - below.height);
-                    for (axis, component) in color.iter_mut().enumerate() {
-                        *component += (above.rgb[axis] - *component) * fraction;
-                    }
-                }
+        let next = stops.partition_point(|stop| height > stop.height);
+        let Some(below) = next.checked_sub(1).map(|index| &stops[index]) else {
+            return ColorBand {
+                low: f32::NEG_INFINITY,
+                high: stops.first().map_or(f32::INFINITY, |stop| stop.height),
+                rgb: stops.first().map_or([1.0; 3], |stop| stop.rgb),
+                ramp: None,
+            };
+        };
+        let above = stops.get(next);
+        ColorBand {
+            low: below.height,
+            high: above.map_or(f32::INFINITY, |stop| stop.height),
+            rgb: below.rgb,
+            ramp: above.map(|above| {
+                (
+                    above.height - below.height,
+                    std::array::from_fn(|i| above.rgb[i] - below.rgb[i]),
+                )
+            }),
+        }
+    }
+
+    #[inline]
+    fn shade(&self, height: f32, up: f32, band: &ColorBand) -> u32 {
+        let mut color = band.rgb;
+        if let Some((span, delta)) = band.ramp {
+            let fraction = (height - band.low) / span;
+            for (component, delta) in color.iter_mut().zip(delta) {
+                *component += delta * fraction;
             }
         }
         if let Some(steep) = self.steep {
@@ -323,7 +389,7 @@ impl<'a> Grid<'a> {
                 *component += (steep - *component) * blend;
             }
         }
-        let [r, g, b] = color.map(|value| (value.clamp(0.0, 1.0) * 255.0 + 0.5) as u32);
+        let [r, g, b] = color.map(|value| (value.clamp(0.0, 1.0) * 255.0 + 0.5) as i32 as u32);
         0xff00_0000 | r | g << 8 | b << 16
     }
 

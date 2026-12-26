@@ -1,4 +1,4 @@
-use crate::terrain::{CHUNK_SIDE, Grid, normalize};
+use crate::terrain::{CHUNK_SIDE, ColorBand, Grid, normalize};
 use crate::{Error, Mesh, Vertex};
 use std::collections::HashMap;
 use std::ops::Range;
@@ -216,9 +216,8 @@ impl<'a> Tile<'a> {
         Ok(())
     }
 
-    fn smooth_vertices(&self, halo: &[f32], mut visit: impl FnMut(Vertex)) {
+    fn horizontal_spacing(&self) -> [f32; SIDE] {
         let grid = self.grid;
-        let stride = self.x.len() + 3;
         let cell = grid.cell;
         let mut dx = [cell * 2.0; SIDE];
         if self.x.start == 0 {
@@ -227,6 +226,14 @@ impl<'a> Tile<'a> {
         if self.x.end == grid.width {
             dx[self.x.len()] = cell;
         }
+        dx
+    }
+
+    fn smooth_vertices(&self, halo: &[f32], mut visit: impl FnMut(Vertex)) {
+        let grid = self.grid;
+        let stride = self.x.len() + 3;
+        let cell = grid.cell;
+        let dx = self.horizontal_spacing();
         for (z, j) in (self.z.start..=self.z.end).enumerate() {
             let dz = if j == 0 || j == grid.depth {
                 cell
@@ -281,17 +288,47 @@ impl<'a> Tile<'a> {
         let grid = self.grid;
         words.extend((self.x.start..=self.x.end).map(|i| grid.point(i, 0.0, 0)[0].to_bits()));
         words.extend((self.z.start..=self.z.end).map(|j| grid.point(0, 0.0, j)[2].to_bits()));
+        let width = self.x.len() + 1;
+        let stride = width + 2;
+        let cell = grid.cell;
+        let dx = self.horizontal_spacing();
+        let mut normals = [0; SIDE];
+        let mut ups = [0.0; SIDE];
+        let mut colors = [0; SIDE];
+        let mut band = ColorBand::default();
         let (mut low, mut high) = (f32::INFINITY, f32::NEG_INFINITY);
         let mut first = None;
-        self.smooth_vertices(&scratch.halo, |vertex| {
-            let height = vertex.position[1];
-            (low, high) = terrain_range(low, high, height);
-            if let Some(first) = first.take() {
-                append_pair(words, first, vertex);
+        for (z, j) in (self.z.start..=self.z.end).enumerate() {
+            let dz = if j == 0 || j == grid.depth {
+                cell
             } else {
-                first = Some(vertex);
+                cell * 2.0
+            };
+            let back = &scratch.halo[z * stride + 1..][..width];
+            let row = &scratch.halo[(z + 1) * stride..][..stride];
+            let front = &scratch.halo[(z + 2) * stride + 1..][..width];
+            for (((normal, up), (&left, &right)), ((&back, &front), &dx)) in normals
+                .iter_mut()
+                .zip(ups.iter_mut())
+                .zip(row.iter().zip(&row[2..]))
+                .zip(back.iter().zip(front).zip(&dx))
+            {
+                let [nx, ny, nz] = normalize([(left - right) / dx, 1.0, (back - front) / dz]);
+                *normal = normal_byte(nx) | normal_byte(ny) << 8 | normal_byte(nz) << 16;
+                *up = ny;
             }
-        });
+            let heights = &row[1..width + 1];
+            grid.smooth_colors(heights, &ups[..width], &mut colors[..width], &mut band);
+            for ((&height, &normal), &color) in heights.iter().zip(&normals).zip(&colors) {
+                (low, high) = terrain_range(low, high, height);
+                let vertex = [height.to_bits(), normal, color];
+                if let Some(first) = first.take() {
+                    append_pair(words, first, vertex);
+                } else {
+                    first = Some(vertex);
+                }
+            }
+        }
         if let Some(last) = first {
             append_pair(words, last, last);
         }
@@ -624,15 +661,25 @@ fn terrain_range(low: f32, high: f32, height: f32) -> (f32, f32) {
     )
 }
 
-fn append_pair(words: &mut Vec<u32>, a: Vertex, b: Vertex) {
-    let ay = a.position[1].to_bits();
-    let by = b.position[1].to_bits();
+#[inline]
+fn normal_byte(side: f32) -> u32 {
+    const F32_INTEGER_ROUNDING_BIAS: f32 = 8_388_608.0;
+    let value = side.clamp(-1.0, 1.0) * 127.0;
+    let magnitude = value.abs();
+    let shifted = magnitude + F32_INTEGER_ROUNDING_BIAS;
+    let fraction = magnitude - (shifted - F32_INTEGER_ROUNDING_BIAS);
+    let rounded = shifted.to_bits() + u32::from(fraction == 0.5);
+    let sign = ((value.to_bits() as i32) >> 31) as u32;
+    (rounded ^ sign).wrapping_sub(sign) & 255
+}
+
+fn append_pair(words: &mut Vec<u32>, [ay, an, ac]: [u32; 3], [by, bn, bc]: [u32; 3]) {
     words.extend([
         ay,
-        a.normal | a.color << 24,
-        (a.color >> 8 & 0xffff) | by << 16,
-        by >> 16 | b.normal << 16,
-        b.normal >> 16 | b.color << 8,
+        an | ac << 24,
+        (ac >> 8 & 0xffff) | by << 16,
+        by >> 16 | bn << 16,
+        bn >> 16 | bc << 8,
     ]);
 }
 
@@ -764,10 +811,10 @@ fn merge_rows(
 mod tests {
     use super::{
         AO_WORD, BlockEntry, Grid, SIDE, SMOOTH_WORD_COUNT, Tile, TileEntry, TileScratch,
-        append_smooth_page,
+        append_smooth_page, normal_byte,
     };
-    use crate::terrain::{Brush, GridParams, sculpt};
-    use crate::{Error, Mesh};
+    use crate::terrain::{Brush, ColorStop, GridParams, sculpt};
+    use crate::{Error, Mesh, Vertex};
 
     fn params(width: usize, depth: usize, blocks: bool) -> GridParams<'static> {
         GridParams {
@@ -876,6 +923,88 @@ mod tests {
         } else {
             [ab >> 16 | b << 16, b >> 16 | (bc & 255) << 16, bc >> 8]
         }
+    }
+
+    #[test]
+    fn terrain_normal_bytes_match_mesh_around_signed_rounding_boundaries() {
+        let verify = |value| {
+            assert_eq!(
+                normal_byte(value),
+                Vertex::pack_normal([value, 0.0, 0.0]),
+                "{value:?}"
+            );
+        };
+        for value in [-1.0, -0.0, 0.0, 1.0] {
+            verify(value);
+        }
+        for integer in -127..127 {
+            let boundary = (integer as f32 + 0.5) / 127.0;
+            let mut value = boundary;
+            for _ in 0..4 {
+                value = value.next_down();
+            }
+            for _ in 0..9 {
+                verify(value);
+                value = value.next_up();
+            }
+        }
+    }
+
+    #[test]
+    fn terrain_packed_rows_match_mesh_across_partial_tiles_and_color_stops() -> Result<(), Error> {
+        let stops = [
+            ColorStop {
+                height: -2.0,
+                color: 0xff09_c102,
+            },
+            ColorStop {
+                height: 0.0,
+                color: 0xffe6_30a4,
+            },
+            ColorStop {
+                height: 3.0,
+                color: 0xff10_3370,
+            },
+        ];
+        let mut samples = vec![-5.0, -0.0, 0.0, 4.0];
+        for stop in stops {
+            samples.extend([stop.height.next_down(), stop.height, stop.height.next_up()]);
+        }
+        let mut scratch = TileScratch::default();
+        let mut mesh = Mesh::default();
+        let mut words = Vec::new();
+        for (width, depth) in [(1, 37), (37, 1), (32, 32), (35, 39)] {
+            let heights: Vec<_> = (0..(width + 1) * (depth + 1))
+                .map(|index| samples[index % samples.len()])
+                .collect();
+            let params = GridParams {
+                cell: 0.01,
+                stops: &stops,
+                steep: Some(0xff60_6b79),
+                ..params(width, depth, false)
+            };
+            let grid = Grid::new(params, &heights)?;
+            for chunk in 0..grid.chunk_count() {
+                let tile = Tile::new(&grid, chunk)?;
+                tile.mesh(&mut scratch, &mut mesh)?;
+                words.clear();
+                let entry = tile.append_smooth(&mut scratch, &mut words)?;
+                let header = tile.x.len() + tile.z.len() + 2;
+                assert_eq!(entry.lo.map(f32::to_bits), mesh.lo.map(f32::to_bits));
+                assert_eq!(entry.hi.map(f32::to_bits), mesh.hi.map(f32::to_bits));
+                for (index, vertex) in mesh.vertices.iter().enumerate() {
+                    assert_eq!(
+                        unpack(&words[header..], index),
+                        [
+                            vertex.position[1].to_bits(),
+                            vertex.normal,
+                            vertex.color & 0x00ff_ffff
+                        ]
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]
