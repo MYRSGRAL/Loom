@@ -166,6 +166,21 @@ final class TerrainMeshTests: XCTestCase {
         for j in 0...32 { XCTAssertEqual(left.vertices[j * 33 + 32], right.vertices[j * 33]) }
     }
 
+    func testAppendingPackedTilesPreservesExistingWordsAndMatchesPage() throws {
+        let grid = TerrainGrid(LoomRecord(["size": .list([.int(64), .int(32)]),
+            "height": .record(LoomRecord(["case": .string("noise"), "seed": .int(93)]))]), trust: .app)
+        let heights = try XCTUnwrap(grid.samples?.heights)
+        var appended: [UInt32] = [101, 201]
+        let first = TerrainTile(grid, chunk: 1).appendSmooth(to: &appended)
+        let second = TerrainTile(grid, chunk: 0).appendSmooth(to: &appended)
+        let page = TerrainTile.smoothPage(grid, [1, 0], heights: heights)
+        let words = try XCTUnwrap(page.first?.entry.terrainPage?.terrainWords)
+        XCTAssertEqual(appended, [101, 201] + words)
+        XCTAssertEqual(page.map { $0.entry.vertexOffset }, [0, UInt32(TerrainTile.smoothWordCount)])
+        XCTAssertEqual(page.map { $0.entry.lo }, [first.lo, second.lo])
+        XCTAssertEqual(page.map { $0.entry.hi }, [first.hi, second.hi])
+    }
+
     func testSmoothTileHaloClampsAtEveryEdgeOfThinTerrain() {
         for (width, depth) in [(1, 37), (37, 1)] {
             let terrain = TerrainGrid(LoomRecord([

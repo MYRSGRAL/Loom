@@ -1,4 +1,4 @@
-import Foundation
+import LoomBridge
 import LoomSIMD
 
 struct ParticleCard3D {
@@ -10,25 +10,123 @@ struct ParticleCard3D {
     var isNarrow: Bool
 }
 
+extension Array where Element == UInt32 {
+    @inline(__always)
+    func particleVector(_ offset: Int) -> F3 {
+        F3(Float(bitPattern: self[offset]), Float(bitPattern: self[offset + 1]), Float(bitPattern: self[offset + 2]))
+    }
+
+    mutating func appendParticleVector(_ vector: F3) {
+        append(vector.x.bitPattern)
+        append(vector.y.bitPattern)
+        append(vector.z.bitPattern)
+    }
+
+    mutating func appendParticleTime(_ time: Double) {
+        append(UInt32(truncatingIfNeeded: time.bitPattern))
+        append(UInt32(time.bitPattern >> 32))
+    }
+
+    fileprivate mutating func appendParticleFrame(time: Double, eye: F3, right: F3, up: F3) {
+        appendParticleTime(time)
+        appendParticleVector(eye)
+        appendParticleVector(right)
+        appendParticleVector(up)
+    }
+
+    fileprivate mutating func appendParticleSystem(_ system: ParticlesGPU) {
+        func floats(_ v: F4) { integers(SIMD4(v.x.bitPattern, v.y.bitPattern, v.z.bitPattern, v.w.bitPattern)) }
+        func integers(_ v: SIMD4<UInt32>) {
+            append(v.x)
+            append(v.y)
+            append(v.z)
+            append(v.w)
+        }
+        floats(system.box)
+        floats(system.boxSize)
+        floats(system.velocityLow)
+        floats(system.velocityHigh)
+        floats(system.accel)
+        floats(system.life)
+        floats(system.size)
+        floats(system.colorStart)
+        floats(system.colorEnd)
+        floats(system.spin)
+        floats(system.grid)
+        floats(system.wind)
+        integers(system.codes)
+        integers(system.splashCodes)
+        integers(system.counts)
+    }
+}
+
+final class ParticleStep3D {
+    fileprivate static let cardWords = 13
+    private var input: [UInt32] = []
+    private var output: [UInt32] = []
+    private var remaining = 0
+    private var systems = 0
+    private var cards = 0
+    private var splashCards = 0
+
+    var bytes: Int { (input.capacity + output.capacity) * MemoryLayout<UInt32>.stride }
+
+    func begin(time: Double, eye: F3, right: F3, up: F3) {
+        input.removeAll(keepingCapacity: true)
+        input.appendParticleFrame(time: time, eye: eye, right: right, up: up)
+        remaining = ParticlesSpec3D.maxCount
+        systems = 0
+        cards = 0
+        splashCards = 0
+    }
+
+    func append(_ system: ParticlesGPU) {
+        let count = Int(min(UInt32(remaining), system.counts.y))
+        guard count > 0, systems < ParticlesSpec3D.maxSystems else { return }
+        remaining -= count
+        systems += 1
+        cards += count
+        if system.grid.w > 0.5 { splashCards += count * Int(min(3, system.counts.z & 255)) }
+        input.appendParticleSystem(system)
+    }
+
+    func forEachCard(heights: ParticleHeights3D?, _ body: (ParticleCard3D, _ isLit: Bool) -> Void) {
+        guard cards > 0 else { return }
+        let count = 1 + (cards + (heights == nil ? 0 : splashCards)) * Self.cardWords
+        if output.count < count { output = [UInt32](repeating: 0, count: count) }
+        if Loom3DBridge.fill(200, input, heights?.heights ?? [], into: &output, count: count) {
+            Self.readCards(output, length: count, body)
+        }
+    }
+
+    @inline(__always)
+    fileprivate static func readCards(_ words: [UInt32], length: Int, _ body: (ParticleCard3D, Bool) -> Void) {
+        guard length > 0, length <= words.count, let count = Int(exactly: words[0]), count <= (length - 1) / cardWords else { return }
+        let end = 1 + count * cardWords
+        for i in stride(from: 1, to: end, by: cardWords) {
+            let flags = words[i + 12]
+            let card = ParticleCard3D(centre: words.particleVector(i), across: words.particleVector(i + 3), along: words.particleVector(i + 6),
+                                      color: words.particleVector(i + 9), code: UInt8(truncatingIfNeeded: flags), isNarrow: flags & 256 != 0)
+            body(card, flags & 512 != 0)
+        }
+    }
+}
+
 struct ParticleFlight3D {
     static let narrowShare: Float = 0.35
-    private static let hopSeconds: Float = 0.35
-    private static let bisections = 10
-
+    private let input: [UInt32]
     let system: ParticlesGPU
     let heights: ParticleHeights3D?
-    let clock: Float
-    let wraps: Float
-    let eye: F3
-    let right: F3
-    let up: F3
 
     init(_ system: ParticlesGPU, heights: ParticleHeights3D?, time: Double, eye: F3, right: F3, up: F3) {
+        var input: [UInt32] = []
+        input.reserveCapacity(72)
+        input.appendParticleFrame(time: time, eye: eye, right: right, up: up)
+        input.append(0)
+        input.appendParticleSystem(system)
+        self.input = input
         self.system = system
         self.heights = system.grid.w > 0.5 ? heights : nil
-        clock = Float(time.truncatingRemainder(dividingBy: ScenePhases3D.clockWrap))
-        wraps = Float((time / ScenePhases3D.clockWrap).rounded(.down))
-        (self.eye, self.right, self.up) = (eye, right, up)
     }
 
     var count: Int { Int(system.counts.y) }
@@ -44,151 +142,50 @@ struct ParticleFlight3D {
         var landing: Float?
     }
 
-    private static func fract(_ x: Float) -> Float { min(x - x.rounded(.down), 0x1.fffffep-1) }
-
-    private static func mix(_ a: Float, _ b: Float, _ t: Float) -> Float { a + (b - a) * t }
-
-    private static func first(_ v: F4) -> F3 { F3(v.x, v.y, v.z) }
-
-    static func hash(_ x: Int, _ y: UInt32) -> UInt32 {
-        var h = UInt32(truncatingIfNeeded: x) &* 0x8DA6_B343 &+ y &* 0xD816_3841
-        h ^= h >> 15
-        h = h &* 0x2C1B_3C6D
-        h ^= h >> 12
-        h = h &* 0x297A_2D39
-        h ^= h >> 15
-        return h
-    }
-
-    static func random(_ hash: UInt32, _ salt: UInt32) -> Float {
-        var x = hash ^ (salt &* 0x9E37_79B9)
-        x ^= x >> 16
-        x = x &* 0x7FEB_352D
-        x ^= x >> 15
-        x = x &* 0x846C_A68B
-        x ^= x >> 16
-        return Float(x & 0xFF_FFFF) / 16_777_216
-    }
-
-    private static func code(_ codes: SIMD4<UInt32>, _ count: UInt32, _ share: Float) -> UInt8 {
-        let n = min(max(count, 1), 16), k = min(UInt32(share * Float(n)), n - 1)
-        return UInt8(truncatingIfNeeded: codes[Int(k >> 2)] >> ((k & 3) * 8))
-    }
-
-    private func ground(_ p: F3) -> Float { heights?.height(p.x, p.z) ?? 0 }
-
-    private func wrapped(_ p: F3) -> F3 {
-        let span = system.boxSize.w
-        guard span > 0 else { return p }
-        return F3(system.box.x + (Self.fract((p.x - system.box.x) / span + 0.5) - 0.5) * span, p.y,
-                  system.box.z + (Self.fract((p.z - system.box.z) / span + 0.5) - 0.5) * span)
-    }
-
-    func position(_ p: Particle, at age: Float) -> F3 {
-        let drag = system.velocityLow.w, a = Self.first(system.accel), wander = system.accel.w
-        var place = p.start
-        if drag > 1e-3 {
-            let settled = a / drag, reach: Float = (1 - exp(-drag * age)) / drag
-            place += settled * age
-            place += (p.velocity - settled) * reach
-        } else {
-            place += p.velocity * age
-            place += a * (0.5 * age * age)
-        }
-        if wander > 0 {
-            let x: Float = sin(age * 1.7 + p.phase), y: Float = sin(age * 1.3 + p.phase * 1.9) * 0.6, z: Float = sin(age * 1.1 + p.phase * 2.7)
-            place += F3(x, y, z) * wander
-        }
-        return wrapped(place)
-    }
-
-    func velocity(_ p: Particle, at age: Float) -> F3 {
-        let drag = system.velocityLow.w, a = Self.first(system.accel)
-        guard drag > 1e-3 else { return p.velocity + a * age }
-        let settled = a / drag
-        return settled + (p.velocity - settled) * exp(-drag * age)
+    private func fill(_ op: UInt32, _ index: Int, extra: [UInt32] = [], into result: inout [UInt32]) -> Bool {
+        var words = input
+        words[11] = UInt32(truncatingIfNeeded: index)
+        words.append(contentsOf: extra)
+        return Loom3DBridge.fill(op, words, heights?.heights ?? [], into: &result)
     }
 
     func particle(_ index: Int) -> Particle {
-        let s = system, h = Self.hash(index, s.counts.w)
-        func r(_ k: UInt32) -> Float { Self.random(h, k + 1) }
-        let life = Self.mix(s.life.x, s.life.y, r(0)), cycle = max(life, Self.mix(s.life.z, s.life.w, r(1)))
-        let turns: Float = wraps * Self.fract(Float(ScenePhases3D.clockWrap) / cycle) + clock / cycle + r(2)
-        let age = Self.fract(turns) * cycle, share = F3(r(3), r(4), r(5)) - F3(repeating: 0.5)
-        var start = Self.first(s.box) + share * Self.first(s.boxSize)
-        if s.boxSize.w > 0 { (start.x, start.z) = (r(3) * s.boxSize.w, r(5) * s.boxSize.w) }
-        let low = Self.first(s.velocityLow), high = Self.first(s.velocityHigh)
-        let velocity = low + (high - low) * F3(r(6), r(7), r(8)) + Self.first(s.wind)
-        return Particle(hash: h, life: life, age: age, start: start, velocity: velocity, phase: r(9) * 6.2831, landing: nil)
+        var result = [UInt32](repeating: 0, count: 10)
+        _ = fill(202, index, into: &result)
+        return Particle(hash: result[0], life: Float(bitPattern: result[1]), age: Float(bitPattern: result[2]),
+                        start: result.particleVector(3), velocity: result.particleVector(6), phase: Float(bitPattern: result[9]), landing: nil)
     }
 
+    private func probe(_ particle: Particle, at age: Float) -> [UInt32] {
+        var words = [particle.hash, particle.life.bitPattern, particle.age.bitPattern]
+        words.appendParticleVector(particle.start)
+        words.appendParticleVector(particle.velocity)
+        words.append(particle.phase.bitPattern)
+        words.append(age.bitPattern)
+        var result = [UInt32](repeating: 0, count: 7)
+        if !fill(208, 0, extra: words, into: &result) { result[0] = Float(-1).bitPattern }
+        return result
+    }
+
+    func position(_ p: Particle, at age: Float) -> F3 { probe(p, at: age).particleVector(1) }
+    func velocity(_ p: Particle, at age: Float) -> F3 { probe(p, at: age).particleVector(4) }
     func landing(_ p: Particle) -> Float? {
-        guard heights != nil else { return nil }
-        let end = position(p, at: p.life)
-        guard end.y < ground(end) else { return nil }
-        var low: Float = 0, high = p.life
-        for _ in 0..<Self.bisections {
-            let middle = (low + high) * 0.5, q = position(p, at: middle)
-            if q.y < ground(q) { high = middle } else { low = middle }
-        }
-        return high
+        let time = Float(bitPattern: probe(p, at: p.age)[0])
+        return time < 0 ? nil : time
     }
 
     func forEachCard(_ index: Int, _ body: (ParticleCard3D) -> Void) {
-        var p = particle(index)
-        guard p.age <= p.life || splashes > 0 else { return }
-        p.landing = landing(p)
-        if let card = flying(p) { body(card) }
-        guard splashes > 0, let landing = p.landing else { return }
-        let since = p.age - landing
-        guard since >= 0, since <= system.spin.w else { return }
-        for piece in 0..<splashes { body(splash(p, piece, landing: landing, since: since)) }
+        let capacity = 1 + (heights == nil ? 0 : splashes)
+        var result = [UInt32](repeating: 0, count: 1 + capacity * ParticleStep3D.cardWords)
+        if fill(201, index, into: &result) { ParticleStep3D.readCards(result, length: result.count) { card, _ in body(card) } }
     }
 
-    private func flying(_ p: Particle) -> ParticleCard3D? {
-        let s = system
-        guard p.age <= p.life else { return nil }
-        var shown = p.age, hop: Float = 0, streaks = s.size.z > 0
-        if let landing = p.landing, p.age > landing {
-            let since = p.age - landing
-            guard s.colorEnd.w > 0, since <= Self.hopSeconds else { return nil }
-            shown = landing
-            hop = s.colorEnd.w * 0.5 * sin(3.14159 * since / Self.hopSeconds)
-            streaks = false
-        }
-        var place = position(p, at: shown)
-        place.y += hop
-        let t = min(1, max(0, p.age / p.life)), start = Self.first(s.colorStart), end = Self.first(s.colorEnd)
-        return card(place, size: Self.mix(s.size.x, s.size.y, t), color: start + (end - start) * t,
-                    code: Self.code(s.codes, s.counts.x, Self.random(p.hash, 10)),
-                    velocity: streaks ? velocity(p, at: shown) : .zero,
-                    spin: Self.mix(s.spin.x, s.spin.y, Self.random(p.hash, 7)) * p.age)
+    private static func rng(_ kind: UInt32, _ a: UInt32, _ b: UInt32) -> UInt32 {
+        var result = [UInt32(0)]
+        _ = Loom3DBridge.fill(207, [kind, a, b], into: &result)
+        return result[0]
     }
 
-    private func splash(_ p: Particle, _ piece: Int, landing: Float, since: Float) -> ParticleCard3D {
-        let s = system, q = position(p, at: landing)
-        let angle = (Float(piece) + Self.random(p.hash, 5)) * 2.094, spread = since / s.spin.w
-        let reach: Float = splashes > 1 ? spread * 0.12 : 0
-        let place = F3(q.x + cos(angle) * reach, ground(q) + 0.02 + spread * 0.04, q.z + sin(angle) * reach)
-        return card(place, size: s.spin.z * (0.6 + 0.6 * spread), color: Self.first(s.colorStart) * (1 - spread * 0.6),
-                    code: Self.code(s.splashCodes, s.counts.z >> 8, Self.random(p.hash, 20 + UInt32(piece))), velocity: .zero, spin: 0)
-    }
-
-    private func card(_ place: F3, size: Float, color: F3, code: UInt8, velocity: F3, spin: Float) -> ParticleCard3D {
-        let toCamera = eye - place, distance = simd_length(toCamera), speed = simd_length(velocity)
-        let far = min(1, max(0, (distance - 3) / 25)) * system.size.w
-        var right = right, up = up, length = size
-        if speed > 1e-3 {
-            let axis = velocity / speed, side = simd_cross(axis, toCamera / max(distance, 1e-4))
-            if simd_length(side) > 1e-3 {
-                right = simd_normalize(side)
-                up = axis
-                length = size + speed * system.size.z * (1 - 0.6 * far)
-            }
-        } else if spin != 0 {
-            let c = cos(spin), k = sin(spin)
-            (right, up) = (right * c + up * k, up * c - right * k)
-        }
-        return ParticleCard3D(centre: place, across: right * size, along: up * length, color: color * (1 - 0.65 * far), code: code, isNarrow: length > size * 2.5)
-    }
+    static func hash(_ x: Int, _ y: UInt32) -> UInt32 { rng(0, UInt32(truncatingIfNeeded: x), y) }
+    static func random(_ hash: UInt32, _ salt: UInt32) -> Float { Float(bitPattern: rng(1, hash, salt)) }
 }
