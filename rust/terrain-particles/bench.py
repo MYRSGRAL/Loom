@@ -42,9 +42,14 @@ def run(binary: Path, workload: str, warmup: int, samples: int) -> Report:
     result: object = measurement.get("result")
     if not isinstance(result, dict):
         raise ValueError(f"{workload}: нет результатов нагрузки")
-    for key in ("count", "payload_bytes"):
+    terrain = workload.startswith("terrain")
+    extra_fields = ("height_samples", "packed_words", "triangles") if terrain else ("splash_cards",)
+    numeric_fields = ("count", "payload_bytes", *extra_fields)
+    if set(result) != {"checksum", *numeric_fields}:
+        raise ValueError(f"{workload}: неверные поля результата")
+    for key in numeric_fields:
         value: object = result.get(key)
-        if type(value) is not int or value <= 0:
+        if type(value) is not int or value < (0 if key == "splash_cards" else 1):
             raise ValueError(f"{workload}: неверное значение {key}")
     checksum: object = result.get("checksum")
     if not isinstance(checksum, str) or not re.fullmatch(r"[0-9a-f]{16}", checksum):
@@ -64,6 +69,7 @@ def run(binary: Path, workload: str, warmup: int, samples: int) -> Report:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Сводка замеров Release по независимым процессам.")
     parser.add_argument("binary", type=Path, help="исполняемый файл бенчмарка")
+    parser.add_argument("--against", type=Path, help="эталонный исполняемый файл")
     parser.add_argument("--warmup", type=int, default=3, help="прогревов на нагрузку")
     parser.add_argument("--samples", type=int, default=21, help="замеров на нагрузку")
     parser.add_argument("--workload", choices=WORKLOADS, help="одна выбранная нагрузка")
@@ -72,11 +78,23 @@ def main() -> int:
         parser.error("допустимо 0–1000 прогревов и 1–10000 замеров")
 
     binary = args.binary.resolve()
+    reference_binary = args.against.resolve() if args.against else None
     workloads = (args.workload,) if args.workload else WORKLOADS
     try:
-        reports = {
-            workload: run(binary, workload, args.warmup, args.samples) for workload in workloads
-        }
+        reports: dict[str, Report] = {}
+        references: dict[str, Report] = {}
+        for workload in workloads:
+            report = run(binary, workload, args.warmup, args.samples)
+            if reference_binary is not None:
+                reference = run(reference_binary, workload, args.warmup, args.samples)
+                if report["result"] != reference["result"]:
+                    raise ValueError(
+                        f"{workload}: результаты различаются\n"
+                        f"  {binary}: {report['result']}\n"
+                        f"  {reference_binary}: {reference['result']}"
+                    )
+                references[workload] = reference
+            reports[workload] = report
     except subprocess.CalledProcessError as error:
         print(f"{error}\n{error.stderr.rstrip()}", file=sys.stderr)
         return 1
@@ -84,7 +102,10 @@ def main() -> int:
         print(error, file=sys.stderr)
         return 1
 
-    print(json.dumps({"warmup": args.warmup, **reports}, ensure_ascii=False, indent=2))
+    output: dict[str, int | Report | dict[str, Report]] = {"warmup": args.warmup, **reports}
+    if references:
+        output["reference"] = references
+    print(json.dumps(output, ensure_ascii=False, indent=2))
     return 0
 
 

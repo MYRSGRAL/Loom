@@ -56,17 +56,23 @@ private final class TerrainPages {
     }
 
     func store(_ page: TerrainPage, at index: Int) {
-        lock.withLock { pages[index] = page }
+        lock.lock()
+        pages[index] = page
+        lock.unlock()
     }
 
-    var ordered: [TerrainPage] { lock.withLock { pages } }
+    var ordered: [TerrainPage] {
+        lock.lock()
+        defer { lock.unlock() }
+        return pages
+    }
 }
 
 private struct TerrainOutput {
     let heights: [Float]
     let pages: [TerrainPage]
 
-    func summarize() -> Result {
+    func summarize(size: Int) -> Result {
         var checksum = Checksum()
         var count = 0, words = 0, triangles = 0
         for height in heights { checksum.add(height.bitPattern) }
@@ -82,19 +88,20 @@ private struct TerrainOutput {
                 checksum.add(tile.vertexOffset)
             }
         }
-        precondition(heights.count == 513 * 513 && count == 256 && words == count * TerrainTile.smoothWordCount)
+        let chunks = size / TerrainGrid.chunkSide
+        precondition(heights.count == (size + 1) * (size + 1) && count == chunks * chunks && words == count * TerrainTile.smoothWordCount)
         return Result(count: count, payload_bytes: 4 * (heights.count + words + count * 8), checksum: checksum.hex,
                       height_samples: heights.count, packed_words: words, triangles: triangles)
     }
 }
 
-private func terrainGrid() -> TerrainGrid {
+private func terrainGrid(size: Int) -> TerrainGrid {
     let height = LoomRecord([
         "case": .string("noise"), "seed": .int(93), "amplitude": .int(28), "scale": .int(37), "octaves": .int(5)
     ])
     let stops: [(Int, String)] = [(2, "#344c56"), (8, "#799351"), (14, "#456938"), (20, "#78706a"), (26, "#e5e3d6")]
     return TerrainGrid(LoomRecord([
-        "size": .list([.int(512), .int(512)]), "cell": .double(0.75), "style": .string("smooth"),
+        "size": .list([.int(size), .int(size)]), "cell": .double(0.75), "style": .string("smooth"),
         "height": .record(height), "steep": .string("#796b60"),
         "colors": .list(stops.map { .list([.int($0.0), .string($0.1)]) })
     ]), trust: .app, prepare: false)
@@ -140,7 +147,7 @@ private func buildTerrain(_ input: TerrainGrid, parallel: Bool) -> TerrainOutput
     return TerrainOutput(heights: heights, pages: (0..<pageCount).map(page))
 }
 
-private func particleFlight(collide: Bool) -> ParticleFlight3D {
+private func particleFlight(collide: Bool, count: Int) -> ParticleFlight3D {
     let heights: ParticleHeights3D?
     if collide {
         let ground = ParticleHeights3D()
@@ -150,7 +157,7 @@ private func particleFlight(collide: Bool) -> ParticleFlight3D {
         heights = nil
     }
     var spec = ParticlesSpec3D(nil)
-    spec.count = 20_000
+    spec.count = count
     spec.seed = 0x5326a80d
     spec.area = F3(24, 4, 24)
     spec.velocityLow = F3(-1, -8, -0.75)
@@ -238,15 +245,17 @@ private enum Bench {
             Foundation.exit(2)
         }
 
+        let small = ProcessInfo.processInfo.environment["LOOM_BENCH_SMALL"] == "1"
         let measurement: Measurement
         switch workload {
         case .terrain, .terrainParallel:
-            let grid = terrainGrid()
+            let size = small ? 32 : 512
+            let grid = terrainGrid(size: size)
             let parallel = workload == .terrainParallel
-            measurement = measure(warmup, count, run: { buildTerrain(grid, parallel: parallel) }, summarize: { $0.summarize() })
+            measurement = measure(warmup, count, run: { buildTerrain(grid, parallel: parallel) }, summarize: { $0.summarize(size: size) })
         case .collision, .control:
             let collide = workload == .collision
-            let flight = particleFlight(collide: collide)
+            let flight = particleFlight(collide: collide, count: small ? 128 : 20_000)
             var cards: [ParticleCard3D] = []
             cards.reserveCapacity(flight.count * (1 + flight.splashes))
             measurement = measure(warmup, count, prepare: { cards.removeAll(keepingCapacity: true) }, run: {
