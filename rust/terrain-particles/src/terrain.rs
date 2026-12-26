@@ -72,7 +72,7 @@ impl Noise {
         cell: f32,
         output: &mut [f32],
     ) -> Result<(), Error> {
-        validate_dimensions(width, depth)?;
+        validate_sample_dimensions(width, depth)?;
         self.heights_rows(width, depth, cell, 0..depth + 1, output)
     }
 
@@ -85,7 +85,7 @@ impl Noise {
         output: &mut [f32],
     ) -> Result<(), Error> {
         self.validate()?;
-        validate_dimensions(width, depth)?;
+        validate_sample_dimensions(width, depth)?;
         if !SPACING.contains(&cell) {
             return Err(Error::InvalidData);
         }
@@ -174,8 +174,8 @@ pub struct GridParams<'a> {
     pub steep: Option<u32>,
 }
 
-fn validate_dimensions(width: usize, depth: usize) -> Result<(), Error> {
-    if !(1..=MAX_CELLS).contains(&width) || !(1..=MAX_CELLS).contains(&depth) {
+fn validate_sample_dimensions(width: usize, depth: usize) -> Result<(), Error> {
+    if width > MAX_CELLS || depth > MAX_CELLS {
         return Err(Error::InvalidDimensions);
     }
     Ok(())
@@ -183,8 +183,9 @@ fn validate_dimensions(width: usize, depth: usize) -> Result<(), Error> {
 
 impl GridParams<'_> {
     fn validate(&self, heights_len: usize) -> Result<(), Error> {
-        validate_dimensions(self.width, self.depth)?;
-        if heights_len != (self.width + 1) * (self.depth + 1) {
+        validate_sample_dimensions(self.width, self.depth)?;
+        if self.width == 0 || self.depth == 0 || heights_len != (self.width + 1) * (self.depth + 1)
+        {
             return Err(Error::InvalidDimensions);
         }
         if !SPACING.contains(&self.cell) || !SPACING.contains(&self.step) {
@@ -673,6 +674,47 @@ mod tests {
             Err(Error::InvalidDimensions)
         );
         assert_eq!(noise.height(f32::INFINITY, 0.0), Err(Error::InvalidData));
+        Ok(())
+    }
+
+    #[test]
+    fn terrain_noise_accepts_zero_cells_on_either_sample_axis() -> Result<(), Error> {
+        let noise = Noise {
+            seed: 7,
+            scale: 24.0,
+            amplitude: 6.0,
+            octaves: 4,
+        };
+        let mut single = [0.0];
+        noise.heights(0, 0, 1.0, &mut single)?;
+        assert_eq!(single[0].to_bits(), 0x405e_d172);
+
+        let cell = 0.75;
+        let (mut row, mut column) = ([0.0; 9], [0.0; 9]);
+        noise.heights(8, 0, cell, &mut row)?;
+        noise.heights(0, 8, cell, &mut column)?;
+        for i in 0..9 {
+            let coordinate = i as f32 * cell;
+            assert_eq!(row[i].to_bits(), noise.height(coordinate, 0.0)?.to_bits());
+            assert_eq!(
+                column[i].to_bits(),
+                noise.height(0.0, coordinate)?.to_bits()
+            );
+        }
+        let mut rows = [0.0; 3];
+        noise.heights_rows(0, 8, cell, 2..5, &mut rows)?;
+        assert_eq!(
+            rows.map(f32::to_bits),
+            [column[2], column[3], column[4]].map(f32::to_bits)
+        );
+        assert_eq!(
+            noise.heights(0, MAX_CELLS + 1, cell, &mut []),
+            Err(Error::InvalidDimensions)
+        );
+        assert!(matches!(
+            Grid::new(params(8, 0, false), &[0.0; 9]),
+            Err(Error::InvalidDimensions)
+        ));
         Ok(())
     }
 

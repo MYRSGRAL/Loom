@@ -94,7 +94,13 @@ struct TerrainTile {
         } else {
             words = [UInt32](repeating: 0, count: indices.count * smoothWordCount + count)
             guard Loom3DBridge.fill(TerrainOperation.smoothPage, grid.bridgeInput + indices.map(UInt32.init), heights,
-                                   into: &words) else { return [] }
+                                   into: &words) else {
+                guard indices.count > 1 else { return [] }
+                return indices.enumerated().flatMap { slot, index in
+                    smoothPage(grid, [index], heights: heights, base: base,
+                               offsets: offsets.count == indices.count ? [offsets[slot]] : [], original: original)
+                }
+            }
         }
         let start = words.count - count
         let tileSize = edited ? TerrainGrid.chunkSide + 2 : smoothWordCount
@@ -120,9 +126,12 @@ struct TerrainTile {
 
     static func entries(_ grid: TerrainGrid, _ indices: [Int], heights: [Float]) -> [(index: Int, entry: MeshEntry)] {
         let headerSize = indices.count * meshEntryWords
-        guard !indices.isEmpty,
-              let words = Loom3DBridge.words(TerrainOperation.meshEntries, grid.bridgeInput + indices.map(UInt32.init),
-                                             heights), words.count >= headerSize else { return [] }
+        guard !indices.isEmpty else { return [] }
+        guard let words = Loom3DBridge.words(TerrainOperation.meshEntries, grid.bridgeInput + indices.map(UInt32.init),
+                                             heights), words.count >= headerSize else {
+            guard indices.count > 1 else { return [] }
+            return indices.flatMap { entries(grid, [$0], heights: heights) }
+        }
         return indices.enumerated().compactMap { slot, index in
             let offset = slot * meshEntryWords
             let start = Int(words[offset + meshEntryWords - 1])

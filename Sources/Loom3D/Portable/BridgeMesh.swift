@@ -16,9 +16,12 @@ extension MeshData {
         func vector(_ offset: Int) -> F3 {
             F3(Float(bitPattern: words[offset]), Float(bitPattern: words[offset + 1]), Float(bitPattern: words[offset + 2]))
         }
+        let lo = vector(start + 2), hi = vector(start + 5)
+        let finite = F3(repeating: .greatestFiniteMagnitude)
+        guard all(simd_abs(lo) .<= finite), all(simd_abs(hi) .<= finite), all(lo .<= hi) else { return MeshData() }
         var mesh = MeshData()
-        mesh.lo = vector(start + 2)
-        mesh.hi = vector(start + 5)
+        mesh.lo = lo
+        mesh.hi = hi
         mesh.vertices.reserveCapacity(vertices)
         for i in stride(from: first, to: end, by: 5) {
             mesh.vertices.append(Vertex3D(at: vector(i), normal: words[i + 3], color: words[i + 4]))

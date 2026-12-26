@@ -15,6 +15,16 @@ final class TerrainMeshTests: XCTestCase {
                        [0x405ed172, 0x4060a9ed, 0x406054b5, 0x3fe2214a])
     }
 
+    func testNoiseCanSampleOnePointOrOneAxis() {
+        let noise = TerrainNoise(seed: 7, amplitude: 6, scale: 24, octaves: 4)
+        XCTAssertEqual(noise.heights(width: 0, depth: 0, cell: 1).map(\.bitPattern), [0x405ed172])
+        let cell: Float = 0.75
+        XCTAssertEqual(noise.heights(width: 8, depth: 0, cell: cell).map(\.bitPattern),
+                       (0...8).map { noise.height(Float($0) * cell, 0).bitPattern })
+        XCTAssertEqual(noise.heights(width: 0, depth: 8, cell: cell).map(\.bitPattern),
+                       (0...8).map { noise.height(0, Float($0) * cell).bitPattern })
+    }
+
     func testNoiseRowsMatchPointEvaluation() {
         for cell: Float in [0.01, 0.0625, 0.31, 100] {
             for scale: Float in [0.01, 8, 19.7, 65536] {
@@ -179,6 +189,51 @@ final class TerrainMeshTests: XCTestCase {
         XCTAssertEqual(page.map { $0.entry.vertexOffset }, [0, UInt32(TerrainTile.smoothWordCount)])
         XCTAssertEqual(page.map { $0.entry.lo }, [first.lo, second.lo])
         XCTAssertEqual(page.map { $0.entry.hi }, [first.hi, second.hi])
+    }
+
+    func testInvalidTileDoesNotDropItsValidNeighbor() throws {
+        for blocks in [false, true] {
+            var grid = TerrainGrid(LoomRecord(["size": .list([.int(64), .int(32)]),
+                "style": .string(blocks ? "blocks" : "smooth")]), trust: .app)
+            let original = try XCTUnwrap(grid.samples?.heights)
+            var malformed = original
+            malformed[0] = 1025
+            grid.useHeights(malformed)
+            let heights = try XCTUnwrap(grid.samples?.heights)
+            XCTAssertEqual(heights[0], 1025)
+            func page(_ indices: [Int], heights: [Float]) -> [(index: Int, entry: MeshEntry)] {
+                if blocks { return TerrainTile.entries(grid, indices, heights: heights) }
+                return TerrainTile.smoothPage(grid, indices, heights: heights)
+            }
+            let expected = try XCTUnwrap(page([1], heights: original).first?.entry)
+            for indices in [[0, 1], [1, 0]] {
+                let tiles = page(indices, heights: heights)
+                XCTAssertEqual(tiles.map { $0.index }, [1])
+                let entry = try XCTUnwrap(tiles.first?.entry)
+                XCTAssertEqual(entry.lo, expected.lo)
+                XCTAssertEqual(entry.hi, expected.hi)
+                XCTAssertEqual(entry.triangles, expected.triangles)
+                XCTAssertEqual(entry.terrainPage?.terrainWords, expected.terrainPage?.terrainWords)
+            }
+        }
+    }
+
+    func testBridgeMeshRejectsInvalidBoundsWithValidGeometry() {
+        let points: [[Float]] = [[0, 0, 0], [1, 0, 0], [0, 1, 0]]
+        let vertices: [UInt32] = points.flatMap { $0.map(\.bitPattern) + [UInt32(0), UInt32.max] }
+        let bounds: [Float] = [0, 0, 0, 1, 1, 0]
+        func decode(_ bounds: [Float]) -> MeshData {
+            let words: [UInt32] = [99, 3, 3] + bounds.map(\.bitPattern) + vertices + [0, 1, 2]
+            return MeshData.bridgeMesh(words.dropFirst())
+        }
+        XCTAssertEqual(decode(bounds).indices, [0, 1, 2])
+        for (index, value) in [(0, Float.nan), (0, -.infinity), (4, .infinity), (5, -1)] {
+            var malformed = bounds
+            malformed[index] = value
+            let mesh = decode(malformed)
+            XCTAssertTrue(mesh.vertices.isEmpty)
+            XCTAssertTrue(mesh.indices.isEmpty)
+        }
     }
 
     func testSmoothTileHaloClampsAtEveryEdgeOfThinTerrain() {
