@@ -1,0 +1,260 @@
+import Dispatch
+import Foundation
+@testable import Loom3D
+import LoomCore
+
+private enum Workload: String, CaseIterable {
+    case terrain
+    case terrainParallel = "terrain-parallel"
+    case collision = "particles-collision"
+    case control = "particles-control"
+}
+
+private struct Result: Encodable {
+    let count: Int
+    let payload_bytes: Int
+    let checksum: String
+    var height_samples: Int?
+    var packed_words: Int?
+    var triangles: Int?
+    var splash_cards: Int?
+}
+
+private struct Measurement: Encodable {
+    let samples_ns: [UInt64]
+    let peak_rss_kib: Int?
+    let result: Result
+}
+
+private struct Checksum {
+    private var bits: UInt64 = 0xcbf29ce484222325
+
+    mutating func add(_ word: UInt32) {
+        bits = (bits ^ UInt64(word)) &* 0x100000001b3
+    }
+
+    mutating func add(_ vector: F3) {
+        add(vector.x.bitPattern)
+        add(vector.y.bitPattern)
+        add(vector.z.bitPattern)
+    }
+
+    var hex: String { String(format: "%016llx", bits) }
+}
+
+private struct TerrainPage {
+    let words: [UInt32]
+    let tiles: [MeshEntry]
+}
+
+private final class TerrainPages {
+    private let lock = NSLock()
+    private var pages: [TerrainPage]
+
+    init(count: Int) {
+        pages = Array(repeating: TerrainPage(words: [], tiles: []), count: count)
+    }
+
+    func store(_ page: TerrainPage, at index: Int) {
+        lock.withLock { pages[index] = page }
+    }
+
+    var ordered: [TerrainPage] { lock.withLock { pages } }
+}
+
+private struct TerrainOutput {
+    let heights: [Float]
+    let pages: [TerrainPage]
+
+    func summarize() -> Result {
+        var checksum = Checksum()
+        var count = 0, words = 0, triangles = 0
+        for height in heights { checksum.add(height.bitPattern) }
+        for page in pages {
+            words += page.words.count
+            for word in page.words { checksum.add(word) }
+            for tile in page.tiles {
+                count += 1
+                triangles += tile.triangles
+                checksum.add(tile.lo)
+                checksum.add(tile.hi)
+                checksum.add(UInt32(tile.triangles))
+                checksum.add(tile.vertexOffset)
+            }
+        }
+        precondition(heights.count == 513 * 513 && count == 256 && words == count * TerrainTile.smoothWordCount)
+        return Result(count: count, payload_bytes: 4 * (heights.count + words + count * 8), checksum: checksum.hex,
+                      height_samples: heights.count, packed_words: words, triangles: triangles)
+    }
+}
+
+private func terrainGrid() -> TerrainGrid {
+    let height = LoomRecord([
+        "case": .string("noise"), "seed": .int(93), "amplitude": .int(28), "scale": .int(37), "octaves": .int(5)
+    ])
+    let stops: [(Int, String)] = [(2, "#344c56"), (8, "#799351"), (14, "#456938"), (20, "#78706a"), (26, "#e5e3d6")]
+    return TerrainGrid(LoomRecord([
+        "size": .list([.int(512), .int(512)]), "cell": .double(0.75), "style": .string("smooth"),
+        "height": .record(height), "steep": .string("#796b60"),
+        "colors": .list(stops.map { .list([.int($0.0), .string($0.1)]) })
+    ]), trust: .app, prepare: false)
+}
+
+private func buildTerrainPage(_ grid: TerrainGrid, _ indices: Range<Int>) -> TerrainPage {
+    var words: [UInt32] = [], tiles: [MeshEntry] = []
+    words.reserveCapacity(indices.count * TerrainTile.smoothWordCount)
+    tiles.reserveCapacity(indices.count)
+    for index in indices {
+        let offset = UInt32(words.count)
+        let tile = TerrainTile(grid, chunk: index).appendSmooth(to: &words)
+        tile.vertexOffset = offset
+        tiles.append(tile)
+    }
+    return TerrainPage(words: words, tiles: tiles)
+}
+
+@inline(never)
+private func buildTerrain(_ input: TerrainGrid, parallel: Bool) -> TerrainOutput {
+    var prepared = input
+    let heights = prepared.makeHeights()
+    prepared.useHeights(heights)
+    let grid = prepared
+    let chunks = grid.chunksX * grid.chunksZ, pageSize = 16
+    let pageCount = (chunks + pageSize - 1) / pageSize
+    func page(_ index: Int) -> TerrainPage {
+        let start = index * pageSize
+        return buildTerrainPage(grid, start..<min(start + pageSize, chunks))
+    }
+    if parallel {
+        let pages = TerrainPages(count: pageCount)
+        let activeBatches = 2, pagesPerBatch = 2
+        let builders = activeBatches * pagesPerBatch
+        for start in stride(from: 0, to: pageCount, by: builders) {
+            DispatchQueue.concurrentPerform(iterations: min(builders, pageCount - start)) { lane in
+                let index = start + lane
+                pages.store(page(index), at: index)
+            }
+        }
+        return TerrainOutput(heights: heights, pages: pages.ordered)
+    }
+    return TerrainOutput(heights: heights, pages: (0..<pageCount).map(page))
+}
+
+private func particleFlight(collide: Bool) -> ParticleFlight3D {
+    let heights: ParticleHeights3D?
+    if collide {
+        let ground = ParticleHeights3D()
+        ground.rebuild(scene: Scene3DModel(), center: .zero, cell: 0.75)
+        heights = ground
+    } else {
+        heights = nil
+    }
+    var spec = ParticlesSpec3D(nil)
+    spec.count = 20_000
+    spec.seed = 0x5326a80d
+    spec.area = F3(24, 4, 24)
+    spec.velocityLow = F3(-1, -8, -0.75)
+    spec.velocityHigh = F3(1, -4, 0.75)
+    spec.gravity = F3(0, -9.81, 0)
+    spec.wind = 0.6
+    spec.drag = 0.35
+    spec.wander = 0.2
+    spec.life = SIMD2(1.75, 2.5)
+    spec.cycle = SIMD2(2.5, 3.25)
+    spec.size = SIMD2(0.08, 0.03)
+    spec.stretch = 0.12
+    spec.colorStart = 0xfff0d7b0
+    spec.colorEnd = 0xffae8050
+    spec.glyphs = Array("|!i".utf8)
+    spec.spin = SIMD2(-0.2, 0.2)
+    spec.farFade = 0.7
+    spec.collide = collide
+    spec.bounce = 0.25
+    spec.splashGlyphs = Array(".,'".utf8)
+    spec.splashCount = 3
+    spec.splashSize = 0.09
+    spec.splashLife = 0.35
+    let system = ParticlesGPU(spec, count: spec.count, centre: F3(0, 7, 0), windVelocity: F3(1.25, 0, -0.5), heights: heights)
+    return ParticleFlight3D(system, heights: heights, time: 4096 + 37.25, eye: F3(0, 9, 18),
+                            right: F3(1, 0, 0), up: F3(0, 1, 0))
+}
+
+@inline(never)
+private func stepParticles(_ flight: ParticleFlight3D, into cards: inout [ParticleCard3D]) {
+    for index in 0..<flight.count {
+        flight.forEachCard(index) { cards.append($0) }
+    }
+}
+
+private func summarizeParticles(_ cards: [ParticleCard3D], collide: Bool) -> Result {
+    var checksum = Checksum()
+    var splashes = 0
+    for card in cards {
+        checksum.add(card.centre)
+        checksum.add(card.across)
+        checksum.add(card.along)
+        checksum.add(card.color)
+        checksum.add(UInt32(card.code))
+        checksum.add(card.isNarrow ? 1 : 0)
+        if card.code == 46 || card.code == 44 || card.code == 39 { splashes += 1 }
+    }
+    precondition(!cards.isEmpty && (collide ? splashes > 0 && splashes < cards.count : splashes == 0))
+    return Result(count: cards.count, payload_bytes: cards.count * (12 * 4 + 2), checksum: checksum.hex, splash_cards: splashes)
+}
+
+private func peakRSS() -> Int? {
+    guard let status = try? String(contentsOfFile: "/proc/self/status", encoding: .utf8),
+          let line = status.split(separator: "\n").first(where: { $0.hasPrefix("VmHWM:") }) else { return nil }
+    return line.split(whereSeparator: \.isWhitespace).dropFirst().first.flatMap { Int($0) }
+}
+
+private func measure<Output>(_ warmup: Int, _ count: Int, prepare: () -> Void = {},
+                             run: () -> Output, summarize: (Output) -> Result) -> Measurement {
+    var samples: [UInt64] = []
+    samples.reserveCapacity(count)
+    for index in 0..<(warmup + count) {
+        prepare()
+        let start = DispatchTime.now()
+        let output = run()
+        let elapsed = DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds
+        if index >= warmup { samples.append(elapsed) }
+        if samples.count == count {
+            let result = summarize(output)
+            return Measurement(samples_ns: samples, peak_rss_kib: peakRSS(), result: result)
+        }
+    }
+    preconditionFailure("Требуется хотя бы один замер")
+}
+
+@main
+private enum Bench {
+    static func main() throws {
+        let args = CommandLine.arguments
+        guard args.count == 4, let workload = Workload(rawValue: args[1]),
+              let warmup = Int(args[2]), (0...1000).contains(warmup),
+              let count = Int(args[3]), (1...10000).contains(count) else {
+            let workloads = Workload.allCases.map(\.rawValue).joined(separator: "|")
+            FileHandle.standardError.write(Data("Использование: Bench <\(workloads)> <warmup> <samples>\n".utf8))
+            Foundation.exit(2)
+        }
+
+        let measurement: Measurement
+        switch workload {
+        case .terrain, .terrainParallel:
+            let grid = terrainGrid()
+            let parallel = workload == .terrainParallel
+            measurement = measure(warmup, count, run: { buildTerrain(grid, parallel: parallel) }, summarize: { $0.summarize() })
+        case .collision, .control:
+            let collide = workload == .collision
+            let flight = particleFlight(collide: collide)
+            var cards: [ParticleCard3D] = []
+            cards.reserveCapacity(flight.count * (1 + flight.splashes))
+            measurement = measure(warmup, count, prepare: { cards.removeAll(keepingCapacity: true) }, run: {
+                stepParticles(flight, into: &cards)
+                return cards
+            }, summarize: { summarizeParticles($0, collide: collide) })
+        }
+        let payload = try JSONEncoder().encode(measurement)
+        print(String(decoding: payload, as: UTF8.self))
+    }
+}
