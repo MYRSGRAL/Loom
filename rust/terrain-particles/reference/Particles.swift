@@ -170,22 +170,37 @@ private func particleCase(_ writer: inout CompareWriter, _ name: String, _ specs
     var cards: [ParticleCard3D] = []
     var lit: [UInt32] = []
     var remaining = budget
+    #if LOOM_TERRAIN_BRIDGE
+    let step = ParticleStep3D()
+    step.begin(time: time, eye: F3(0, 9, 18), right: F3(1, 0, 0), up: F3(0, 1, 0))
+    #endif
     for spec in specs {
         let count = min(spec.count, remaining)
         remaining -= count
         let system = ParticlesGPU(spec, count: count, centre: particleCentre, windVelocity: particleWind, heights: spec.collide ? heights : nil)
+        #if LOOM_TERRAIN_BRIDGE
+        step.append(system)
+        #endif
         let flight = ParticleFlight3D(system, heights: heights, time: time, eye: F3(0, 9, 18), right: F3(1, 0, 0), up: F3(0, 1, 0))
         for index in 0..<flight.count {
             var particle = flight.particle(index)
             particle.landing = flight.landing(particle)
             states.append(ParticleProbe(particle: particle, positionAtAge: flight.position(particle, at: particle.age),
                                         velocityAtAge: flight.velocity(particle, at: particle.age)))
+            #if !LOOM_TERRAIN_BRIDGE
             flight.forEachCard(index) { card in
                 cards.append(card)
                 lit.append(spec.lit ? 1 : 0)
             }
+            #endif
         }
     }
+    #if LOOM_TERRAIN_BRIDGE
+    step.forEachCard(heights: heights) { card, isLit in
+        cards.append(card)
+        lit.append(isLit ? 1 : 0)
+    }
+    #endif
     try writer.word("\(name).count", UInt32(states.count))
     try writer.words("\(name).hash", states.lazy.map(\.particle.hash))
     try writer.floats("\(name).life", states.lazy.map(\.particle.life))
