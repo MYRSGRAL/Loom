@@ -204,6 +204,17 @@ def compare(swift: BinaryIO, rust: BinaryIO, expected: tuple[str, ...]) -> tuple
     return len(seen), total
 
 
+def save_reference(stream: BinaryIO, destination: Path) -> None:
+    stream.seek(0)
+    with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".compare-save-") as directory:
+        staged = Path(directory) / "reference.ltp1"
+        with staged.open("xb") as saved:
+            shutil.copyfileobj(stream, saved, CHUNK_WORDS * WORD.size)
+            saved.flush()
+            os.fsync(saved.fileno())
+        os.link(staged, destination)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Сравнить полные результаты Swift и Rust.")
     reference = parser.add_mutually_exclusive_group(required=True)
@@ -265,9 +276,7 @@ def main() -> int:
                 capture(rust, selection, rust_out, "Rust")
                 fields, words = compare(swift_out, rust_out, domains)
                 if args.save:
-                    swift_out.seek(0)
-                    with args.save.open("xb") as saved:
-                        shutil.copyfileobj(swift_out, saved, CHUNK_WORDS * WORD.size)
+                    save_reference(swift_out, args.save)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(error, file=sys.stderr)
         return 1
