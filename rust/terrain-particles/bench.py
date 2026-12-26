@@ -35,35 +35,35 @@ def run(binary: Path, workload: str, warmup: int, samples: int) -> Report:
     )
     measurement: object = json.loads(process.stdout)
     if not isinstance(measurement, dict):
-        raise ValueError(f"{workload}: ожидался JSON-объект")
+        raise ValueError(f"{workload}: expected a JSON object")
     threads: object = measurement.get("threads")
     if type(threads) is not int or not 1 <= threads <= 4:
-        raise ValueError(f"{workload}: неверное значение threads")
+        raise ValueError(f"{workload}: invalid thread count")
     timings: object = measurement.get("samples_ns")
     if (
         not isinstance(timings, list)
         or len(timings) != samples
         or any(type(value) is not int or value <= 0 for value in timings)
     ):
-        raise ValueError(f"{workload}: неверные значения samples_ns")
+        raise ValueError(f"{workload}: invalid samples_ns values")
     rss: object = measurement.get("peak_rss_kib")
     if rss is not None and (type(rss) is not int or rss <= 0):
-        raise ValueError(f"{workload}: неверное значение peak_rss_kib")
+        raise ValueError(f"{workload}: invalid peak_rss_kib value")
     result: object = measurement.get("result")
     if not isinstance(result, dict):
-        raise ValueError(f"{workload}: нет результатов нагрузки")
+        raise ValueError(f"{workload}: missing workload result")
     terrain = workload.startswith("terrain")
     extra_fields = ("height_samples", "packed_words", "triangles") if terrain else ("splash_cards",)
     numeric_fields = ("count", "payload_bytes", *extra_fields)
     if set(result) != {"checksum", *numeric_fields}:
-        raise ValueError(f"{workload}: неверные поля результата")
+        raise ValueError(f"{workload}: unexpected result fields")
     for key in numeric_fields:
         value: object = result.get(key)
         if type(value) is not int or value < (0 if key == "splash_cards" else 1):
-            raise ValueError(f"{workload}: неверное значение {key}")
+            raise ValueError(f"{workload}: invalid {key} value")
     checksum: object = result.get("checksum")
     if not isinstance(checksum, str) or not re.fullmatch(r"[0-9a-f]{16}", checksum):
-        raise ValueError(f"{workload}: неверная контрольная сумма")
+        raise ValueError(f"{workload}: invalid checksum")
 
     ordered = sorted(timings)
     return Report(
@@ -79,27 +79,25 @@ def run(binary: Path, workload: str, warmup: int, samples: int) -> Report:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Сводка замеров Release по независимым процессам.",
+        description="Summarize release benchmark measurements from separate processes.",
         epilog=(
-            "LOOM_BENCH_THREADS (1, 2 или 4) задаёт лимит потоков только для Rust. "
-            "В Swift лимит равен 4 для terrain-parallel и 1 для остальных нагрузок. "
-            "В Rust действуют те же значения по умолчанию. Поле threads показывает лимит "
-            "одновременных задач с учётом числа страниц рельефа. "
-            "Если threads различается, замеры относятся к режимам с разным параллелизмом. "
-            "Для последовательного сравнения выберите terrain или нагрузку частиц и задайте "
-            "LOOM_BENCH_THREADS=1."
+            "LOOM_BENCH_THREADS (1, 2, or 4) sets the Rust thread limit only. "
+            "Swift uses a limit of 4 for terrain-parallel and 1 for other workloads. "
+            "Rust uses the same defaults. The threads field reports the concurrency limit, "
+            "capped by the number of pages for terrain workloads. "
+            "Different threads values indicate different levels of parallelism. "
+            "For a single-threaded comparison, select terrain or a particle workload "
+            "and set LOOM_BENCH_THREADS=1."
         ),
     )
-    parser.add_argument("binary", type=Path, help="исполняемый файл бенчмарка")
-    parser.add_argument(
-        "--against", type=Path, help="эталонный файл для сверки результата нагрузки"
-    )
-    parser.add_argument("--warmup", type=int, default=3, help="прогревов на нагрузку")
-    parser.add_argument("--samples", type=int, default=21, help="замеров на нагрузку")
-    parser.add_argument("--workload", choices=WORKLOADS, help="одна выбранная нагрузка")
+    parser.add_argument("binary", type=Path, help="benchmark executable")
+    parser.add_argument("--against", type=Path, help="reference executable for checking results")
+    parser.add_argument("--warmup", type=int, default=3, help="warmup iterations per workload")
+    parser.add_argument("--samples", type=int, default=21, help="samples per workload")
+    parser.add_argument("--workload", choices=WORKLOADS, help="run only the selected workload")
     args = parser.parse_args()
     if not 0 <= args.warmup <= 1000 or not 1 <= args.samples <= 10_000:
-        parser.error("допустимо 0–1000 прогревов и 1–10000 замеров")
+        parser.error("expected 0 to 1000 warmup iterations and 1 to 10000 samples")
 
     binary = args.binary.resolve()
     reference_binary = args.against.resolve() if args.against else None
@@ -113,7 +111,7 @@ def main() -> int:
                 reference = run(reference_binary, workload, args.warmup, args.samples)
                 if report["result"] != reference["result"]:
                     raise ValueError(
-                        f"{workload}: результаты различаются\n"
+                        f"{workload}: results differ\n"
                         f"  {binary}: {report['result']}\n"
                         f"  {reference_binary}: {reference['result']}"
                     )
@@ -124,7 +122,7 @@ def main() -> int:
             flat = run(binary, "particles-collision", 0, 1)
         obstacles = reports.get("particles-obstacles")
         if flat and obstacles and flat["result"]["checksum"] == obstacles["result"]["checksum"]:
-            raise ValueError("particles-obstacles: контрольная сумма совпала с плоской сеткой")
+            raise ValueError("particles-obstacles: checksum matches the flat grid")
     except subprocess.CalledProcessError as error:
         print(f"{error}\n{error.stderr.rstrip()}", file=sys.stderr)
         return 1

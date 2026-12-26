@@ -395,11 +395,11 @@ fn main() -> ExitCode {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "Использование: bench <terrain|terrain-parallel|particles-collision|particles-control|particles-obstacles> <warmup> <samples>"
+        "Usage: bench <terrain|terrain-parallel|particles-collision|particles-control|particles-obstacles> <warmup> <samples>"
     );
     eprintln!(
-        "LOOM_BENCH_THREADS задаёт лимит потоков Rust: 1, 2 или 4. По умолчанию 4 для terrain-parallel, 1 для остальных."
+        "LOOM_BENCH_THREADS sets the Rust thread limit to 1, 2, or 4. Defaults to 4 for terrain-parallel and 1 for other workloads."
     );
-    eprintln!("LOOM_BENCH_SMALL=1: малая сцена.");
+    eprintln!("Set LOOM_BENCH_SMALL=1 to use the small scene.");
     ExitCode::from(2)
 }

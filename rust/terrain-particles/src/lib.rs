@@ -21,9 +21,9 @@ pub enum Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
-            Self::InvalidDimensions => "недопустимые размеры",
-            Self::InvalidData => "недопустимые данные",
-            Self::IndexOverflow => "индекс вершины выходит за пределы u32",
+            Self::InvalidDimensions => "invalid dimensions",
+            Self::InvalidData => "invalid data",
+            Self::IndexOverflow => "vertex index does not fit in u32",
         })
     }
 }

@@ -36,9 +36,8 @@ impl<W: Write> CompareWriter<W> {
         let length = u16::try_from(label.len())
             .ok()
             .filter(|_| !name.is_empty())
-            .ok_or_else(|| io::Error::other("недопустимое имя поля"))?;
-        let count =
-            u32::try_from(values.len()).map_err(|_| io::Error::other("слишком много значений"))?;
+            .ok_or_else(|| io::Error::other("invalid field name"))?;
+        let count = u32::try_from(values.len()).map_err(|_| io::Error::other("too many values"))?;
         self.output.write_all(&length.to_le_bytes())?;
         self.output.write_all(&count.to_le_bytes())?;
         self.output.write_all(label.as_bytes())?;
@@ -150,8 +149,8 @@ fn run() -> io::Result<()> {
             .iter()
             .position(|candidate| candidate == domain)
             .map(|index| &DOMAINS[index..=index])
-            .ok_or_else(|| io::Error::other(format!("неизвестный домен {domain}")))?,
-        _ => return Err(io::Error::other("использование: compare [--domain ДОМЕН]")),
+            .ok_or_else(|| io::Error::other(format!("unknown domain {domain}")))?,
+        _ => return Err(io::Error::other("Usage: compare [--domain DOMAIN]")),
     };
     let mut writer = CompareWriter {
         output: BufWriter::new(io::stdout().lock()),
@@ -173,7 +172,7 @@ fn run() -> io::Result<()> {
             _ => unreachable!(),
         }?;
         if writer.fields == before {
-            return Err(io::Error::other(format!("нет полей для домена {domain}")));
+            return Err(io::Error::other(format!("no fields for domain {domain}")));
         }
     }
     writer.output.write_all(&[0; 6])?;

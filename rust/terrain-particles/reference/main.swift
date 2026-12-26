@@ -47,7 +47,7 @@ struct CompareWriter {
         let label = "\(domain).\(name)".utf8
         guard !name.isEmpty, let length = UInt16(exactly: label.count),
               let count = UInt32(exactly: words.count) else {
-            throw CompareError("недопустимое имя или размер поля \(name)")
+            throw CompareError("Invalid name or size for field \(name)")
         }
         buffer.append(UInt8(truncatingIfNeeded: length))
         buffer.append(UInt8(truncatingIfNeeded: length >> 8))
@@ -118,7 +118,7 @@ private func run() throws {
         selected = domains
     } else {
         guard args.count == 2, args[0] == "--domain", domains.contains(args[1]) else {
-            throw CompareError("использование: swift-compare [--domain ДОМЕН]")
+            throw CompareError("Usage: swift-compare [--domain DOMAIN]")
         }
         selected = [args[1]]
     }
@@ -134,10 +134,10 @@ private func run() throws {
         case "particles": try writeParticles(&writer, &rng)
         case "rules": try writeRules(&writer, &rng)
         case "rig": try writeRig(&writer, &rng)
-        default: throw CompareError("неизвестный домен \(domain)")
+        default: throw CompareError("Unknown domain \(domain)")
         }
         guard writer.fields > before else {
-            throw CompareError("нет полей для домена \(domain)")
+            throw CompareError("No fields for domain \(domain)")
         }
     }
     try writer.finish()

@@ -256,7 +256,7 @@ private func measure<Output>(_ warmup: Int, _ count: Int, threads: Int = 1, prep
             return Measurement(samples_ns: samples, peak_rss_kib: peakRSS(), threads: threads, result: result)
         }
     }
-    preconditionFailure("Требуется хотя бы один замер")
+    preconditionFailure("At least one sample is required")
 }
 
 @main
@@ -267,7 +267,7 @@ private enum Bench {
               let warmup = Int(args[2]), (0...1000).contains(warmup),
               let count = Int(args[3]), (1...10000).contains(count) else {
             let workloads = Workload.allCases.map(\.rawValue).joined(separator: "|")
-            FileHandle.standardError.write(Data("Использование: Bench <\(workloads)> <warmup> <samples>\n".utf8))
+            FileHandle.standardError.write(Data("Usage: Bench <\(workloads)> <warmup> <samples>\n".utf8))
             Foundation.exit(2)
         }
 

@@ -350,7 +350,7 @@ mod tests {
             b"0A2B3CBA",
             f32::NAN,
         )
-        .ok_or("ожидалась сетка из восьми ячеек")?;
+        .ok_or("expected an eight-cell grid")?;
         assert_eq!(model.size(), [2, 2, 2]);
         assert_eq!(model.cells(), &[0, 1, 1, 2, 2, 2, 1, 0]);
         assert_eq!(model.palette(), &[0xff00_0000, 0xff56_3412, 0xff01_0280]);
@@ -383,7 +383,7 @@ mod tests {
             .is_none()
         );
         let model = VoxelModel::decode([1, 1, 1], &palette, b"B2", 100.0)
-            .ok_or("ожидалась заполненная сетка")?;
+            .ok_or("expected a populated grid")?;
         assert_eq!(model.cells(), &[1]);
         assert_eq!(model.scale(), 100.0);
         Ok(())
