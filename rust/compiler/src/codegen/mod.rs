@@ -392,9 +392,24 @@ pub(crate) struct Codegen<'a> {
     lengths: Vec<f64>,
     pixel_lets: HashMap<String, Ast>,
     notes: Option<Notes>,
+    view_sites: Option<ViewSites>,
+}
+
+#[derive(Default)]
+struct ViewSites {
+    caller: Option<u64>,
+    nodes: BTreeMap<i32, u64>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DocumentFunction {
+    Pure { index: i32, arity: usize },
+    Action { asynchronous: bool },
+    HigherOrder,
 }
 
 pub struct Compiled {
+    pub document_functions: BTreeMap<String, DocumentFunction>,
     pub document: Document,
     pub warnings: Vec<CompileError>,
 }
@@ -549,9 +564,11 @@ pub(crate) fn compile<'a>(
     theme: Option<&'a crate::ThemeVocabulary>,
     resources: Option<crate::Resources<'a>>,
     binary_assets: Option<crate::BinaryAssets<'a>>,
+    source_map: Option<&mut crate::SourceMap>,
 ) -> Result<Compiled> {
     let scans = performance_checks && options.lints && !source.as_bytes().contains(&1);
-    let (mut codegen, original) = codegen(source, options, options.lints, scans)?;
+    let (mut codegen, original) = codegen(source, options, options.lints, scans, source_map.is_some())?;
+    codegen.view_sites = source_map.as_ref().map(|_| ViewSites::default());
     let before_codegen = codegen.warnings.len();
     codegen.binary_assets = binary_assets;
     codegen.resources = resources;
@@ -570,7 +587,19 @@ pub(crate) fn compile<'a>(
         let found = scans::warnings(original.as_ref().unwrap_or(&codegen.file), source, &codegen);
         codegen.warnings.extend(found);
     }
-    Ok(Compiled { document, warnings: codegen.warnings })
+    let mut document_functions = BTreeMap::new();
+    if let Some(map) = source_map {
+        document_functions = codegen.document_function_table();
+        let sites = codegen.view_sites.take().unwrap_or_default();
+        for (index, start) in sites.nodes {
+            if let Some(&end) = codegen.file.spans.get(&start)
+                && start < end
+            {
+                map.insert(index, start..end);
+            }
+        }
+    }
+    Ok(Compiled { document, document_functions, warnings: codegen.warnings })
 }
 
 pub(crate) fn contract<'a>(
@@ -579,7 +608,7 @@ pub(crate) fn contract<'a>(
     resources: Option<crate::Resources<'a>>,
 ) -> Result<Contract> {
     let libraries = options.libraries;
-    let (mut codegen, _) = codegen(source, options, false, false)?;
+    let (mut codegen, _) = codegen(source, options, false, false, false)?;
     codegen.resources = resources;
     codegen.notes = Some(Notes::default());
     let result = codegen.run(source);
@@ -604,12 +633,13 @@ fn codegen<'a>(
     options: &crate::Options<'a>,
     lints: bool,
     scans: bool,
+    record_spans: bool,
 ) -> Result<(Codegen<'a>, Option<FileAst>)> {
     let crate::Options { trust, prelude, libraries, resolver, source_id, pixels, .. } = *options;
     if trust != crate::Trust::App && source.len() > 1 << 20 {
         return Err(CompileError::new("source is larger than 1 MiB", 1, 1));
     }
-    let (mut file, warnings) = crate::parser::document(source, lints)?;
+    let (mut file, warnings) = crate::parser::document(source, lints, record_spans)?;
     let original = (scans && (pixels || prelude.is_some() || !file.module_imports.is_empty())).then(|| file.clone());
     let source_is_module = modules::is_module(&file);
     let mut pixel_lets = HashMap::new();
@@ -790,6 +820,7 @@ impl<'a> Codegen<'a> {
             lengths: Vec::new(),
             pixel_lets: HashMap::new(),
             notes: None,
+            view_sites: None,
         }
     }
 
@@ -887,6 +918,31 @@ impl<'a> Codegen<'a> {
         }
         self.functions.push(name.to_owned());
         Ok(self.functions.len() as i32 - 1)
+    }
+
+    fn document_function_table(&self) -> BTreeMap<String, DocumentFunction> {
+        let mut table = BTreeMap::new();
+        let mut add = |name: &str, function| {
+            if let Some((_, shown)) = name.strip_prefix('@').and_then(|name| name.split_once('.')) {
+                table.entry(shown.to_owned()).or_insert(function);
+            } else {
+                table.insert(name.to_owned(), function);
+            }
+        };
+        for (name, types) in &self.file.function_types {
+            if types.is_higher_order() {
+                add(name, DocumentFunction::HigherOrder);
+            }
+        }
+        for (name, action) in &self.resolved_action_functions {
+            add(name, DocumentFunction::Action { asynchronous: action.is_async });
+        }
+        let mut pure: Vec<_> = self.user_functions.iter().collect();
+        pure.sort_unstable_by_key(|(_, (index, _))| *index);
+        for (name, &(index, arity)) in pure {
+            add(name, DocumentFunction::Pure { index, arity });
+        }
+        table
     }
 
     fn refuse_file_features(&self) -> Result<()> {
@@ -1112,7 +1168,10 @@ impl<'a> Codegen<'a> {
         if self.lints && !document.sources.is_empty() {
             self.lint_idle_clocks(&mut document, source_text);
         }
-        document.prune();
+        document.prune_nodes(self.view_sites.as_mut().map(|sites| &mut sites.nodes));
+        if self.view_sites.is_none() {
+            document.remove_unused_expressions();
+        }
         self.textures.layers(&document.nodes, &mut document.meta);
         Expr::link(&mut document.exprs);
         Ok(document)

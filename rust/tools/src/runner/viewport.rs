@@ -75,10 +75,27 @@ impl Viewport {
             loom_runtime::display::Theme::standard(scenario.theme.as_deref() == Some("dark"));
         Self { page, size }
     }
-    pub fn show(&mut self, session: &mut Session<'_>) -> Result<(), String> {
+    pub fn show(
+        &mut self,
+        session: &mut Session<'_>,
+        now: f64,
+        reduces_motion: bool,
+    ) -> Result<(), String> {
         self.page
             .show(session, &mut Fallback, self.size)
-            .map_err(reason)
+            .map_err(reason)?;
+        self.page
+            .move_scrolls(
+                session,
+                &mut Fallback,
+                self.size,
+                loom_runtime::layout::flights::Moment {
+                    now,
+                    reduces_motion,
+                },
+            )
+            .map_err(reason)?;
+        Ok(())
     }
     pub fn scrollable(&self, i: usize) -> bool {
         self.page

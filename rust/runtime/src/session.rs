@@ -9,10 +9,10 @@ mod row_facts;
 mod row_inputs;
 mod row_search;
 mod row_windows;
-pub use row_windows::Rearranged;
 pub use row_edit::Edit;
 pub use row_facts::RowFacts;
 pub use row_inputs::RowInputs;
+pub use row_windows::Rearranged;
 mod rows;
 use crate::identity::{Identities, InstanceId};
 use std::collections::HashMap;
@@ -25,7 +25,7 @@ mod timers;
 mod updates;
 use crate::document::{ActionOp, Document};
 use crate::environment::Environment;
-use crate::host::{Binding, Effect, Hosts, Kind, Subscription};
+use crate::host::{Effect, Hosts, Kind, Subscription};
 use crate::model::*;
 use crate::values::{Arena, Error, Result, Values};
 use crate::vm::{Budget, Machine};
@@ -859,7 +859,7 @@ impl<'a> Session<'a> {
         document: Document<'a>,
         trust: Trust,
         initial: &[(SlotId, Input<'_>)],
-        bindings: &[Binding<'a>],
+        bindings: &[crate::host::NamedBinding<'_, 'a>],
     ) -> Result<Self> {
         Self::create(document, trust, initial, bindings, true, None)
     }
@@ -868,7 +868,7 @@ impl<'a> Session<'a> {
         document: Document<'a>,
         trust: Trust,
         initial: &[(SlotId, Input<'_>)],
-        bindings: &[Binding<'a>],
+        bindings: &[crate::host::NamedBinding<'_, 'a>],
         environment: Environment<'a>,
     ) -> Result<Self> {
         Self::create(
@@ -895,7 +895,7 @@ impl<'a> Session<'a> {
         document: Document<'a>,
         trust: Trust,
         initial: &[(SlotId, Input<'_>)],
-        bindings: &[Binding<'a>],
+        bindings: &[crate::host::NamedBinding<'_, 'a>],
         live_sources: bool,
         environment: Option<Box<Environment<'a>>>,
     ) -> Result<Self> {
@@ -916,7 +916,7 @@ impl<'a> Session<'a> {
         document: Document<'a>,
         trust: Trust,
         initial: &[(SlotId, Input<'_>)],
-        bindings: &[Binding<'a>],
+        bindings: &[crate::host::NamedBinding<'_, 'a>],
         live_sources: bool,
         environment: Option<Box<Environment<'a>>>,
     ) -> Result<Self> {

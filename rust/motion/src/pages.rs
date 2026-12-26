@@ -501,3 +501,117 @@ impl<T: Eq + Copy> SectionStack<T> {
         self.selected = self.items.iter().position(|&v| v == selected).unwrap_or(0);
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Fade {
+    Ignore,
+    Set { opacity: f32, stop: bool },
+    Animate { from: f64, to: f64, duration: f64 },
+}
+pub fn fade(
+    model: f32,
+    value: f32,
+    layer: bool,
+    running: bool,
+    shown: impl FnOnce() -> Option<f64>,
+    duration: f64,
+    animated: bool,
+) -> Fade {
+    if !value.is_finite() || !layer {
+        return Fade::Ignore;
+    }
+    let opacity = value.clamp(0., 1.);
+    match change(model as f64, opacity as f64, running, shown, duration, animated) {
+        StageChange::Run(from, to, duration) => Fade::Animate { from, to, duration },
+        StageChange::Stop => Fade::Set { opacity, stop: true },
+        StageChange::Keep if !animated || model != opacity => Fade::Set { opacity, stop: false },
+        StageChange::Keep => Fade::Ignore,
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Slide {
+    pub target: f64,
+    pub offset: Option<f64>,
+    pub stop: bool,
+}
+pub fn slide(
+    model: f64,
+    target: f64,
+    layer: bool,
+    running: bool,
+    shown: impl FnOnce() -> Option<f64>,
+    duration: f64,
+    animated: bool,
+) -> Option<Slide> {
+    if !target.is_finite() {
+        return None;
+    }
+    let step = if layer { change(model, target, running, shown, duration, animated) } else { StageChange::Keep };
+    let offset = if let StageChange::Run(from, to, _) = step { Some(from - to) } else { None };
+    Some(Slide { target, offset, stop: step == StageChange::Stop })
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Departure {
+    Remove { stop: bool },
+    Slide { travel: f64, turn: u64 },
+}
+#[derive(Default)]
+pub struct HeaderDepartures {
+    leaving: std::collections::HashMap<u64, u64>,
+    number: u64,
+}
+impl HeaderDepartures {
+    pub fn keep(&mut self, id: u64) -> bool {
+        self.leaving.remove(&id).is_some()
+    }
+    pub fn dismiss(&mut self, id: u64, top: f64, height: f64, animated: bool, duration: f64, layer: bool) -> Departure {
+        if let Some(travel) = HeaderRows::dismissal(top, height).filter(|_| animated && duration > 0. && layer) {
+            self.number = self.number.wrapping_add(1);
+            self.leaving.insert(id, self.number);
+            Departure::Slide { travel, turn: self.number }
+        } else {
+            Departure::Remove { stop: self.keep(id) }
+        }
+    }
+    pub fn completed(&mut self, id: u64, turn: u64) -> bool {
+        self.leaving.get(&id) == Some(&turn) && self.keep(id)
+    }
+}
+pub fn page_motion(stage: StageGeometry, base: f64, section: Option<SectionMotion>) -> (f64, Option<CurveKind>) {
+    section.map_or_else(|| (stage.scaled(base), None), |s| (s.duration, Some(s.timing)))
+}
+pub fn animation(duration: f64, curve: Option<CurveKind>, timing: Option<CurveKind>) -> crate::Curve {
+    crate::Curve::new(timing.or(curve).unwrap_or_else(|| slide_curve(duration).kind), duration, 0.)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NavigationMetrics {
+    pub depth: f64,
+    pub shadow_opacity: f64,
+    pub shadow_radius: f64,
+}
+impl NavigationMetrics {
+    pub fn tokens(depth: Option<i64>, opacity: Option<i64>, radius: Option<i64>) -> Self {
+        Self {
+            depth: depth.unwrap_or(3) as f64,
+            shadow_opacity: opacity.unwrap_or(26) as f64 / 100.,
+            shadow_radius: radius.unwrap_or(20) as f64,
+        }
+    }
+    pub fn stage(self, width: f64) -> StageGeometry {
+        StageGeometry { depth: self.depth, ..StageGeometry::new(width) }
+    }
+}
+impl Default for NavigationMetrics {
+    fn default() -> Self {
+        Self::tokens(None, None, None)
+    }
+}
+impl<T: Eq + Copy> ScreenNavigation<T> {
+    pub fn push_all(&mut self, pages: &[T]) -> Option<T> {
+        for &page in pages {
+            self.insert(page, isize::MAX)
+        }
+        pages.last().copied()
+    }
+}

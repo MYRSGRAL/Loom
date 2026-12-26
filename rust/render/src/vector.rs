@@ -60,6 +60,7 @@ fn affine(source: &VectorPicture<'_>, index: i32) -> Affine {
 }
 
 mod brush;
+mod clip;
 mod overlap;
 
 impl<'a> VectorDrawing<'a> {
@@ -113,36 +114,54 @@ impl<'a> VectorDrawing<'a> {
             commands: Vec::with_capacity(source.nodes.len()),
             ..Default::default()
         };
+        let mut clips = clip::Clips::new(source, &result.coordinates);
         let mut areas = overlap::Areas::default();
-        let mut stack = vec![(source.nodes.len(), fit(source, frame), 1., None)];
+        let mut stack = vec![(source.nodes.len(), fit(source, frame), 1., [None; 2])];
         let mut i = 0;
         loop {
             while stack.last().is_some_and(|&(end, ..)| end == i) {
-                if let Some((_, _, _, Some(begin))) = stack.pop() {
-                    result.close_group(begin)?;
+                if let Some((_, _, _, groups)) = stack.pop() {
+                    Self::close_groups(&mut result.commands, groups)?;
                 }
             }
             if i == source.nodes.len() {
                 break;
             }
             let &(_, parent, opacity, _) = stack.last().ok_or(Error::Group)?;
-            let node = source.nodes[i];
+            let mut node = source.nodes[i];
+            let mut transform = affine(source, node.transform).then(parent);
+            let mut groups = [None; 2];
             if node.clip >= 0 {
-                let clip = source.clips[node.clip as usize];
-                if clip.start == clip.end {
-                    i = node.end as usize;
-                    continue;
+                match clips.plan(i, transform, tint.is_some())? {
+                    clip::Plan::Empty => {
+                        i = node.end as usize;
+                        continue;
+                    }
+                    clip::Plan::Rect(bounds) => {
+                        groups[0] = Some(result.commands.len());
+                        result.commands.push(Command::Group {
+                            layer: result.layers.len() as u32,
+                            children: 0,
+                        });
+                        result.layers.push(crate::list::Layer::Clip(bounds));
+                    }
+                    clip::Plan::Cut { outline, placement } => {
+                        let shape = source.clip_nodes[outline];
+                        node.verb_start = shape.verb_start;
+                        node.verb_count = shape.verb_count;
+                        node.point_start = shape.point_start;
+                        node.is_even_odd = shape.is_even_odd;
+                        transform = placement;
+                    }
                 }
-                return Err(Error::Effect);
             }
             if node.effect >= 0 {
                 return Err(Error::Effect);
             }
-            let transform = affine(source, node.transform).then(parent);
             let isolate =
                 node.opacity < 1. && areas.overlaps(source, &result.coordinates, i, transform)?;
-            let group = if isolate {
-                let index = result.commands.len();
+            if isolate {
+                groups[1] = Some(result.commands.len());
                 result.commands.push(Command::Group {
                     layer: result.layers.len() as u32,
                     children: 0,
@@ -150,10 +169,7 @@ impl<'a> VectorDrawing<'a> {
                 result
                     .layers
                     .push(crate::list::Layer::Opacity(node.opacity));
-                Some(index)
-            } else {
-                None
-            };
+            }
             let alpha = if isolate {
                 opacity
             } else {
@@ -164,7 +180,7 @@ impl<'a> VectorDrawing<'a> {
             }
             i += 1;
             if node.is_group {
-                stack.push((node.end as usize, transform, alpha, group));
+                stack.push((node.end as usize, transform, alpha, groups));
                 continue;
             }
             let verbs = TableRange {
@@ -233,20 +249,20 @@ impl<'a> VectorDrawing<'a> {
                     stroke,
                 );
             }
-            if let Some(begin) = group {
-                result.close_group(begin)?;
-            }
+            Self::close_groups(&mut result.commands, groups)?;
         }
         result.list().validate()?;
         Ok(result)
     }
 
-    fn close_group(&mut self, index: usize) -> Result<(), Error> {
-        let count = self.commands.len() - index - 1;
-        let Command::Group { children, .. } = &mut self.commands[index] else {
-            return Err(Error::Group);
-        };
-        *children = count as u32;
+    fn close_groups(commands: &mut [Command], groups: [Option<usize>; 2]) -> Result<(), Error> {
+        for index in groups.into_iter().flatten() {
+            let count = commands.len() - index - 1;
+            let Command::Group { children, .. } = &mut commands[index] else {
+                return Err(Error::Group);
+            };
+            *children = count as u32;
+        }
         Ok(())
     }
 

@@ -1,5 +1,5 @@
 use crate::{
-    ModuleSource, Options, Prelude, compile_with_resources, dump,
+    ModuleSource, Options, Prelude, SourceMap, dump,
     libraries::{Libraries, Library},
 };
 use std::{collections::HashMap, fs, io, path::Path};
@@ -98,6 +98,7 @@ pub struct Profile {
 
 #[derive(Default)]
 pub struct Output {
+    pub document_functions: std::collections::BTreeMap<String, crate::DocumentFunction>,
     pub bytes: Option<Vec<u8>>,
     pub stdout: String,
     pub stderr: String,
@@ -154,6 +155,18 @@ impl Profile {
         trust: crate::Trust,
         embed: bool,
     ) -> ResultOf<Output> {
+        self.document_with_map(input, show_dump, skip_modules, trust, embed, None)
+    }
+
+    pub fn document_with_map(
+        &self,
+        input: &str,
+        show_dump: bool,
+        skip_modules: bool,
+        trust: crate::Trust,
+        embed: bool,
+        source_map: Option<&mut SourceMap>,
+    ) -> ResultOf<Output> {
         let unreadable = || format!("{input}: cannot read the source");
         let path = Path::new(input).canonicalize().map_err(|_| unreadable())?;
         let root = path.parent().ok_or_else(unreadable)?;
@@ -191,11 +204,12 @@ impl Profile {
             }
             read(&file, (8 << 20) + 1).ok()
         };
-        match compile_with_resources(&source, &options, &resources, None, false) {
+        match crate::codegen::compile(&source, &options, false, None, Some(&resources), None, source_map) {
             Ok(mut result) => {
                 for warning in &result.warnings {
                     out.stderr += &format!("{}:{warning} (warning)\n", warning.file.as_deref().unwrap_or(input));
                 }
+                out.document_functions = result.document_functions;
                 let doc = &mut result.document;
                 if embed
                     && trust == crate::Trust::App

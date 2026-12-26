@@ -46,7 +46,9 @@ fn runtime(args: &[String]) -> ExitCode {
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args().skip(1).collect();
-    if uses_runtime(&args) {
+    if args == ["tool"] {
+        loom_compiler::command::run(Vec::new())
+    } else if uses_runtime(&args) {
         runtime(&args)
     } else if loom_tools::handles(&args) {
         loom_tools::run(&args)

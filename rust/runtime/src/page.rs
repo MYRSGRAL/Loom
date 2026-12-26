@@ -9,7 +9,6 @@ use crate::{
     },
     display::{Display, Grid, Theme},
     document::decode,
-    host::Binding,
     layout::{
         box_model::Size,
         flights::{Moment, Turn},
@@ -101,7 +100,7 @@ impl<'doc> Page<'doc> {
         bytes: &'doc [u8],
         trust: Trust,
         initial: &[(SlotId, Input<'_>)],
-        bindings: &[Binding<'doc>],
+        bindings: &[crate::host::NamedBinding<'_, 'doc>],
         surface: Surface,
         host: &mut (impl TextHost + AccessHost),
     ) -> std::result::Result<Self, OpenError> {
@@ -112,6 +111,40 @@ impl<'doc> Page<'doc> {
                     .map_err(OpenError::Runtime)?
             } else {
                 Session::open_restricted(bytes, trust, initial, bindings)?
+            };
+            Self::open(session, surface, host).map_err(OpenError::Runtime)
+        }))
+        .unwrap_or(Err(OpenError::Runtime(Error::PageFault)))
+    }
+
+    pub fn open_owned(
+        bytes: &[u8],
+        trust: Trust,
+        initial: &[(SlotId, Input<'_>)],
+        bindings: &[crate::host::NamedBinding<'_, 'doc>],
+        surface: Surface,
+        host: &mut (impl TextHost + AccessHost),
+    ) -> std::result::Result<Self, OpenError> {
+        use crate::document::{VectorLimits, decode_with_vector_limits};
+        catch_unwind(AssertUnwindSafe(|| {
+            let session = if trust == Trust::App {
+                let document = decode(bytes, DecodeProfile::Bundled).map_err(OpenError::Decode)?;
+                Session::open_with_host(document.into_owned(), trust, initial, bindings)
+                    .map_err(OpenError::Runtime)?
+            } else {
+                let document = decode_with_vector_limits(
+                    bytes,
+                    DecodeProfile::Standard,
+                    VectorLimits::UNTRUSTED,
+                )
+                .map_err(OpenError::Decode)?;
+                Session::start_restricted(
+                    document.into_owned(),
+                    trust,
+                    initial,
+                    bindings,
+                    Default::default(),
+                )?
             };
             Self::open(session, surface, host).map_err(OpenError::Runtime)
         }))

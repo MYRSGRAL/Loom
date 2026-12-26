@@ -123,6 +123,35 @@ extern "C" fn loom_spelling_words(text: *const u16, length: usize) -> LoomBridge
 }
 
 #[unsafe(no_mangle)]
+extern "C" fn loom_page_open(
+    document: *const u8,
+    length: usize,
+    trust: u32,
+    config: *const u8,
+    config_length: usize,
+) -> LoomBridgeAnswer {
+    guard(FAILED_ANSWER, || {
+        lend(document, length, |doc| {
+            lend(config, config_length, |settings| {
+                crate::page::open(doc, trust, settings)
+            })
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn loom_page_frame(id: u64) -> LoomBridgeAnswer {
+    guard(FAILED_ANSWER, || crate::page::frame(id))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn loom_page_step(id: u64, commands: *const u8, length: usize) -> LoomBridgeAnswer {
+    guard(FAILED_ANSWER, || {
+        lend(commands, length, |data| crate::page::step(id, data))
+    })
+}
+
+#[unsafe(no_mangle)]
 extern "C" fn loom_3d_fill(
     op: u32,
     input: *const u32,
@@ -495,5 +524,89 @@ mod tests {
         assert!(!loom_bridge_free(fragile.id));
         assert!(find::<Fragile>(fragile.id).is_none());
         assert_eq!(state([0x61, 0x62].as_ptr(), 2), DONE);
+    }
+}
+
+#[cfg(test)]
+mod page_tests {
+    use super::*;
+
+    fn document() -> Vec<u8> {
+        let hex = "4c4f4f4d040004000473697a6507236666303030300467726f770001010328000201010003010000030a06000101000001011100030a01000b00031411000502000001030000000700";
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    fn list(items: &[Vec<u8>]) -> Vec<u8> {
+        let mut bytes = vec![6];
+        bytes.extend_from_slice(&(items.len() as u32).to_le_bytes());
+        for item in items {
+            bytes.extend_from_slice(item);
+        }
+        bytes
+    }
+
+    fn int(n: i64) -> Vec<u8> {
+        let mut b = vec![3];
+        b.extend_from_slice(&n.to_le_bytes());
+        b
+    }
+    fn packet(events: Vec<u8>, slots: Vec<u8>) -> Vec<u8> {
+        let surface = list(&[
+            int(100),
+            int(80),
+            int(0),
+            int(1),
+            int(1),
+            int(0),
+            vec![0],
+            int(0),
+        ]);
+        let mut bytes = b"LPI1".to_vec();
+        bytes.extend(list(&[surface, list(&[]), events, slots]));
+        bytes
+    }
+    fn frame(answer: LoomBridgeAnswer) -> Vec<u8> {
+        assert_eq!(answer.state, DONE);
+        let mut bytes = vec![0; answer.length];
+        assert!(loom_bridge_read(answer.id, bytes.as_mut_ptr(), bytes.len()));
+        assert!(loom_bridge_free(answer.id));
+        assert!(bytes.starts_with(b"LPF1"));
+        bytes
+    }
+    #[test]
+    fn a_c_page_keeps_its_state_across_events_and_rejects_bad_packets() {
+        for access in [0, 2] {
+            let config = packet(list(&[]), list(&[]));
+            let doc = document();
+            let page = loom_page_open(
+                doc.as_ptr(),
+                doc.len(),
+                access,
+                config.as_ptr(),
+                config.len(),
+            );
+            assert_eq!(page.state, DONE);
+            drop(doc);
+            let first = frame(loom_page_frame(page.id));
+            let mut idle = b"LPI0".to_vec();
+            idle.extend_from_slice(&0f64.to_le_bytes());
+            let same = loom_page_step(page.id, idle.as_ptr(), idle.len());
+            assert_eq!((same.id, same.length, same.state), (0, 0, DONE));
+            let change = packet(list(&[list(&[int(0), int(0), int(36)])]), list(&[]));
+            assert_eq!(
+                loom_page_step(page.id, change.as_ptr(), change.len() - 1).state,
+                REFUSED
+            );
+            let next = frame(loom_page_step(page.id, change.as_ptr(), change.len()));
+            assert_eq!(first[4..12], next[4..12]);
+            assert_ne!(first[12..20], next[12..20]);
+            assert_ne!(first[30..], next[30..]);
+            assert_eq!(next, frame(loom_page_frame(page.id)));
+            assert!(loom_bridge_free(page.id));
+            assert_eq!(loom_page_frame(page.id).state, REFUSED);
+        }
     }
 }

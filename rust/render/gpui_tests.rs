@@ -429,6 +429,9 @@ fn captures(mut compare: impl FnMut(&str, f32, &str, &image::RgbaImage)) {
     std::fs::create_dir_all(&out).unwrap();
     for (name, source) in [
         ("runtime", RUNTIME),
+        ("display-mix", include_str!("proof/pixels/display-mix.tsv")),
+        ("linear-mix", include_str!("proof/pixels/linear-mix.tsv")),
+        ("nested-mix", include_str!("proof/pixels/nested-mix.tsv")),
         ("tints", include_str!("proof/pixels/tints.tsv")),
         ("scaled", include_str!("proof/pixels/scaled.tsv")),
         ("tiles", include_str!("proof/pixels/tiles.tsv")),
@@ -1087,3 +1090,9 @@ fn damage_contains_every_changed_pixel_of_text_outlines_and_gradient_stops() {
 }
 #[path = "border_tests.rs"]
 mod border_tests;
+
+#[path = "cutout_tests.rs"]
+mod cutout_tests;
+
+#[path = "hosted_tests.rs"]
+mod hosted_tests;

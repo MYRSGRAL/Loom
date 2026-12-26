@@ -140,11 +140,7 @@ fn rows(screen: &Screen<'_>) -> Vec<Row> {
         } else {
             ("@0".to_string(), 0, false)
         };
-        let hidden = hidden
-            || screen.flag(i, PropKey::Hidden)
-            || screen
-                .property(i, PropKey::Opacity)
-                .is_some_and(|v| v.as_double().is_some_and(|f| f <= 0.));
+        let hidden = hidden || screen.hidden(i);
         let Some(kind) = NodeKind::ALL
             .iter()
             .find(|k| **k as u8 == node.kind)
@@ -238,15 +234,7 @@ fn rows(screen: &Screen<'_>) -> Vec<Row> {
             || [PropKey::SecretText, PropKey::SecretField]
                 .iter()
                 .any(|&key| !string(screen, i, key).is_empty());
-        let text = if matches!(
-            kind,
-            NodeKind::TextField | NodeKind::SearchField | NodeKind::CodeField
-        ) && let Some(value) = screen.property(i, PropKey::Binding)
-        {
-            value.text()
-        } else {
-            string(screen, i, PropKey::Text)
-        };
+        let text = screen.text(i);
         if secure {
             fields.set("secure", Value::Bool(true))
         }

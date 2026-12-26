@@ -176,12 +176,18 @@ fn settling(mass: f64, stiffness: f64, damping: f64) -> f64 {
 }
 
 pub(crate) fn spring_remaining(omega: f64, damping: f64, time: f64) -> f64 {
+    spring_response(omega, damping, time).0
+}
+
+pub(crate) fn spring_response(omega: f64, damping: f64, time: f64) -> (f64, f64) {
     if damping.is_nan() || damping >= 1.0 {
-        return (-omega * time).exp() * (1.0 + omega * time);
+        let decay = (-omega * time).exp();
+        return (decay * (1.0 + omega * time), time * decay);
     }
     let turn = omega * (1.0 - damping * damping).sqrt();
     let (sine, cosine) = (turn * time).sin_cos();
-    (-damping * omega * time).exp() * (cosine + damping * omega / turn * sine)
+    let decay = (-damping * omega * time).exp();
+    (decay * (cosine + damping * omega / turn * sine), decay * sine / turn)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

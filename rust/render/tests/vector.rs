@@ -249,3 +249,85 @@ fn vector_coordinates_follow_the_runtime_operation() {
         Err(Error::Resource)
     ));
 }
+
+#[test]
+fn vector_clip_uses_object_bounds_or_absolute_units_and_skips_empty_clips() {
+    use loom_render::list::{Command, Layer};
+    use loom_runtime::document::{VectorClip, VectorNode};
+    let mut picture = VectorPicture {
+        view_box: [0., 0., 100., 100.],
+        verbs: vec![0, 1, 1, 1, 4, 0, 1, 1, 1, 4].into(),
+        nodes: vec![VectorNode {
+            end: 1,
+            verb_count: 5,
+            clip: 0,
+            ..Default::default()
+        }]
+        .into(),
+        clip_nodes: vec![VectorNode {
+            end: 1,
+            verb_start: 5,
+            point_start: 8,
+            verb_count: 5,
+            ..Default::default()
+        }]
+        .into(),
+        clips: vec![VectorClip {
+            start: 0,
+            end: 1,
+            transform: -1,
+            is_user_space: false,
+        }]
+        .into(),
+        ..Default::default()
+    };
+    for value in [
+        10., 10., 90., 10., 90., 70., 10., 70., 0.25, 0., 0.75, 0., 0.75, 1., 0.25, 1.,
+    ] {
+        picture.points.push(value);
+    }
+    let viewport = Frame {
+        x: 0.,
+        y: 0.,
+        width: 100.,
+        height: 100.,
+    };
+    for (user_space, expected) in [
+        (
+            false,
+            Frame {
+                x: 30.,
+                y: 10.,
+                width: 40.,
+                height: 60.,
+            },
+        ),
+        (
+            true,
+            Frame {
+                x: 0.25,
+                y: 0.,
+                width: 0.5,
+                height: 1.,
+            },
+        ),
+    ] {
+        picture.clips.to_mut()[0].is_user_space = user_space;
+        let result = VectorDrawing::new(&picture, viewport, [1.; 4], None, Trust::App).unwrap();
+        let list = result.list();
+        assert!(matches!(
+            list.commands,
+            [
+                Command::Group {
+                    layer: 0,
+                    children: 1
+                },
+                Command::Path(0)
+            ]
+        ));
+        assert!(matches!(list.layers, [Layer::Clip(rect)] if *rect==expected));
+    }
+    picture.clips.to_mut()[0].end = 0;
+    let result = VectorDrawing::new(&picture, viewport, [1.; 4], None, Trust::App).unwrap();
+    assert!(result.list().commands.is_empty());
+}

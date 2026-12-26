@@ -47,7 +47,7 @@ fn material(
     options: Options,
     textures: &mut Textures,
     store: &Store,
-    resolve: Option<&Resolver>,
+    resolve: Option<ResourceSource<'_>>,
 ) -> Result<Material> {
     let mut m = Material::default();
     if let Some(pbr) = o.object("pbrMetallicRoughness") {
@@ -109,7 +109,7 @@ fn emission(
     i: usize,
     textures: &mut Textures,
     store: &Store,
-    resolve: Option<&Resolver>,
+    resolve: Option<ResourceSource<'_>>,
 ) {
     let ext = o.object("extensions");
     if m.lighting != 4
@@ -160,7 +160,7 @@ fn average(
     o: &Object<'_>,
     textures: &mut Textures,
     store: &Store,
-    resolve: Option<&Resolver>,
+    resolve: Option<ResourceSource<'_>>,
 ) -> Result<()> {
     if let Some(ti) = o
         .object("pbrMetallicRoughness")
@@ -179,7 +179,7 @@ fn maps(
     i: usize,
     textures: &mut Textures,
     store: &Store,
-    resolve: Option<&Resolver>,
+    resolve: Option<ResourceSource<'_>>,
 ) -> Result<()> {
     if m.lighting != 4 {
         let mut wrap = (m.texture >= 0).then_some(m.surface.wrap);
@@ -798,6 +798,22 @@ pub fn encoded_payload(
     data: &[u8],
     options: Options,
     resolve: Option<&Resolver<'_>>,
+) -> Result<Vec<u8>> {
+    build_payload(data, options, resolve.map(ResourceSource::Local))
+}
+
+pub fn encoded_payload_with_budget(
+    data: &[u8],
+    options: Options,
+    resolve: &BoundedResolver<'_>,
+) -> Result<Vec<u8>> {
+    build_payload(data, options, Some(ResourceSource::Bounded(resolve)))
+}
+
+fn build_payload(
+    data: &[u8],
+    options: Options,
+    resolve: Option<ResourceSource<'_>>,
 ) -> Result<Vec<u8>> {
     let Container { root, bin } = container(data, options)?;
     let mut store = Store::new(&root, bin, options, resolve)?;

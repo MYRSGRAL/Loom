@@ -191,6 +191,7 @@ struct Batch<'a> {
     list: DisplayList<'a>,
     effects: bool,
     remaining: usize,
+    hosted_depth: usize,
     clips: [RoundedRect; MAX_GROUP_DEPTH],
     depth: usize,
 }
@@ -202,6 +203,7 @@ impl<'a> Batch<'a> {
             list,
             effects,
             remaining: MAX_COMMANDS * 2,
+            hosted_depth: 0,
             clips: [RoundedRect::default(); MAX_GROUP_DEPTH],
             depth: 0,
         }
@@ -535,6 +537,12 @@ impl<'a> Batch<'a> {
             Layer::Opacity(0.) => Ok(()),
             Layer::Opacity(1.) | Layer::Blur(0.) => draw(self, children, opacity),
             Layer::Opacity(alpha) => {
+                if let Some(Command::Group { layer, children: n }) = children.first()
+                    && *n as usize + 1 == children.len()
+                    && matches!(self.list.layers[*layer as usize], Layer::Cut { .. })
+                {
+                    return draw(self, children, opacity * f64::from(alpha));
+                }
                 if (children.len() > 1 || matches!(children, [Command::Layers(_)]))
                     && layer::loom_fade_begin()
                 {
@@ -555,7 +563,8 @@ impl<'a> Batch<'a> {
                 }
                 Ok(())
             }
-            Layer::Mask { bounds, content } => {
+            Layer::Composite(bounds) | Layer::Cut { bounds, .. } | Layer::Mask { bounds, .. } => {
+                let clears = !matches!(layer, Layer::Mask { .. });
                 let scale = stage(|s| f64::from(s.scale));
                 let area = loom_render::geometry::Edges::frame(bounds).device(scale, false);
                 if !area.positive() {
@@ -565,7 +574,7 @@ impl<'a> Batch<'a> {
                 let y = ((area.top - 1.) / scale) as f32;
                 let width = ((area.right - area.left + 2.) / scale) as f32;
                 let height = ((area.bottom - area.top + 2.) / scale) as f32;
-                if !super::loom_group_begin(x, y, width, height, false) {
+                if !super::loom_group_begin(x, y, width, height, clears) {
                     let visible = stage(|s| {
                         s.clips
                             .last()
@@ -573,6 +582,35 @@ impl<'a> Batch<'a> {
                     });
                     return if visible { Err(Error::Effect) } else { Ok(()) };
                 }
+                if matches!(layer, Layer::Composite(_)) {
+                    draw(self, children, opacity)?;
+                    return super::loom_group_end(1, 1.)
+                        .then_some(())
+                        .ok_or(Error::Effect);
+                }
+                if let Layer::Cut { mode, .. } = layer {
+                    let alpha = if matches!(mode, Cutout::DestinationOut) {
+                        opacity
+                    } else {
+                        1.
+                    };
+                    draw(self, children, alpha)?;
+                    let kind = if matches!(mode, Cutout::SourceOut) {
+                        3
+                    } else {
+                        2
+                    };
+                    if !super::loom_group_end(kind, 1.) {
+                        return Err(Error::Effect);
+                    }
+                    if matches!(mode, Cutout::Copy) {
+                        draw(self, children, opacity)?
+                    }
+                    return Ok(());
+                }
+                let Layer::Mask { content, .. } = layer else {
+                    unreachable!()
+                };
                 let (body, stencil) = children.split_at(content as usize);
                 draw(self, body, opacity)?;
                 super::loom_group_next();

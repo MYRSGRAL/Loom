@@ -51,7 +51,7 @@ impl<'a> Session<'a> {
         bytes: &'a [u8],
         trust: Trust,
         initial: &[(SlotId, Input<'_>)],
-        bindings: &[Binding<'a>],
+        bindings: &[crate::host::NamedBinding<'_, 'a>],
     ) -> std::result::Result<Self, OpenError> {
         Self::open_restricted_with_environment(
             bytes,
@@ -66,7 +66,7 @@ impl<'a> Session<'a> {
         bytes: &'a [u8],
         trust: Trust,
         initial: &[(SlotId, Input<'_>)],
-        bindings: &[Binding<'a>],
+        bindings: &[crate::host::NamedBinding<'_, 'a>],
         environment: Environment<'a>,
     ) -> std::result::Result<Self, OpenError> {
         if trust == Trust::App {
@@ -75,6 +75,16 @@ impl<'a> Session<'a> {
         let doc =
             decode_with_vector_limits(bytes, DecodeProfile::Standard, VectorLimits::UNTRUSTED)
                 .map_err(OpenError::Decode)?;
+        Self::start_restricted(doc, trust, initial, bindings, environment)
+    }
+
+    pub(crate) fn start_restricted(
+        doc: Document<'a>,
+        trust: Trust,
+        initial: &[(SlotId, Input<'_>)],
+        bindings: &[crate::host::NamedBinding<'_, 'a>],
+        environment: Environment<'a>,
+    ) -> std::result::Result<Self, OpenError> {
         if doc.sources.len() > 32 {
             return Err(OpenError::Runtime(Error::Limit("source subscriptions")));
         }

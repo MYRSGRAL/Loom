@@ -139,7 +139,7 @@ struct Keyboard {
 
 pub(super) struct Screen<'a> {
     pub sites: &'a [Option<Value>],
-    functions: &'a super::functions::Functions,
+    functions: &'a super::Functions,
     pub viewport: super::viewport::Viewport,
     pub doc: &'a Document,
     pub runtime: Session<'a>,
@@ -147,10 +147,10 @@ pub(super) struct Screen<'a> {
     pub calls: Vec<(String, Vec<Value>)>,
     scenario: &'a Scenario,
     mocks: &'a Mocks<'a>,
+    lookup: std::cell::RefCell<super::lookup::Lookup>,
     cursors: BTreeMap<String, usize>,
     pending: Vec<Pending>,
     keyboard: Option<Box<Keyboard>>,
-    appeared: Option<std::collections::HashSet<loom_runtime::identity::InstanceId>>,
     time: f64,
 }
 
@@ -264,14 +264,10 @@ impl Screen<'_> {
                 calls: vec![],
                 scenario,
                 mocks: &mocks,
+                lookup: Default::default(),
                 cursors: BTreeMap::new(),
                 pending: vec![],
                 keyboard: None,
-                appeared: doc
-                    .nodes
-                    .iter()
-                    .any(|n| n.props.iter().any(|p| p.key == PropKey::OnAppear))
-                    .then(Default::default),
                 time: 0.,
             };
             screen.record()?;
@@ -283,34 +279,23 @@ impl Screen<'_> {
     pub(super) fn layout(&mut self) -> Result<(), String> {
         for _ in 0..32 {
             let revision = self.runtime.revision();
-            self.viewport.show(&mut self.runtime)?;
+            let reduces_motion = self
+                .scenario
+                .libraries
+                .get("motion.reduced")
+                .is_some_and(Value::is_truthy);
+            self.viewport
+                .show(&mut self.runtime, self.time / 1000., reduces_motion)?;
             if revision != self.runtime.revision() {
                 self.collect()?
             }
-            let Some(previous) = self.appeared.as_ref() else {
-                return Ok(());
-            };
-            let mut current = std::collections::HashSet::new();
-            let mut events = Vec::new();
-            for (index, node) in self.runtime.instances().iter().enumerate() {
-                if self
-                    .prop(index, PropKey::OnAppear)
-                    .is_some_and(|p| p.action.is_some())
-                {
-                    current.insert(node.identity);
-                    if !previous.contains(&node.identity) {
-                        events.push(Event::Activate {
-                            instance: index as u32,
-                            property: PropKey::OnAppear as u16,
-                        })
-                    }
-                }
-            }
-            self.appeared = Some(current);
-            if events.is_empty() {
+            if !self
+                .runtime
+                .run_appearance_handlers(&mut self.viewport.page)
+                .map_err(|e| error(self.doc, e))?
+            {
                 return Ok(());
             }
-            self.runtime.step(&events).map_err(|e| error(self.doc, e))?;
             self.collect()?;
         }
         Err("too many appearance updates".into())
@@ -320,6 +305,33 @@ impl Screen<'_> {
         self.layout()
     }
     fn collect(&mut self) -> Result<(), String> {
+        let mut immediate = Vec::new();
+        for _ in 0..10000 {
+            self.collect_effects(&mut immediate)?;
+            if immediate.is_empty() {
+                return Ok(());
+            }
+            let args = immediate
+                .iter()
+                .map(|(_, _, value)| value)
+                .collect::<Vec<_>>();
+            with_inputs(&args, |inputs| {
+                let events = immediate
+                    .iter()
+                    .zip(inputs)
+                    .map(|(&(slot, generation, _), &value)| Event::Source {
+                        slot,
+                        generation,
+                        value,
+                    })
+                    .collect::<Vec<_>>();
+                self.runtime.step(&events).map_err(|e| error(self.doc, e))
+            })?;
+            immediate.clear();
+        }
+        Err("too many mock responses".into())
+    }
+    fn collect_effects(&mut self, immediate: &mut Vec<(SlotId, u64, Value)>) -> Result<(), String> {
         self.mocks.take(&mut self.calls)?;
         let values = self.runtime.values();
         for effect in self.runtime.effects() {
@@ -333,7 +345,18 @@ impl Screen<'_> {
                     self.events.push((name.to_owned(), args));
                     continue;
                 }
-                Effect::Action { function, args } => (*function, args, None),
+                Effect::Action { function, args } => {
+                    let name = &self.doc.functions[*function as usize];
+                    if name.starts_with("scroll.")
+                        && !self.scenario.libraries.contains_key(&**name)
+                        && let Some(request) =
+                            loom_runtime::layout::request::ScrollRequest::read(values, name, args)
+                                .map_err(reason)?
+                    {
+                        self.viewport.page.scroll_to(request);
+                    }
+                    (*function, args, None)
+                }
                 Effect::Await {
                     function,
                     branch,
@@ -382,17 +405,12 @@ impl Screen<'_> {
                     self.pending
                         .retain(|p| !matches!(p.target,Target::Source(s,_) if s == slot));
                     if let Some(script) = script {
-                        let target = Target::Source(slot, generation);
                         if script.contains("value")
                             || !["publish", "reply", "replies"]
                                 .iter()
                                 .any(|k| script.contains(k))
                         {
-                            self.pending.push(Pending {
-                                time: self.time,
-                                target,
-                                value: answer(script).clone(),
-                            });
+                            immediate.push((slot, generation, answer(script).clone()));
                         }
                         for publication in records(script.field("publish")) {
                             let delay = delay(publication, name)?;
@@ -651,10 +669,16 @@ impl Screen<'_> {
         export(self.runtime.values(), self.prop(index, key)?.value).ok()
     }
     pub fn index(&self, id: &str) -> Option<usize> {
-        self.runtime.instances().iter().enumerate().find_map(|(i,_)|{
-            let p=self.prop(i,PropKey::Id)?;
-            matches!(p.value,loom_runtime::model::Value::String(k) if self.runtime.values().string(k).ok()==Some(id)).then_some(i)
-        })
+        let mut lookup = self.lookup.borrow_mut();
+        lookup.update(self);
+        lookup.named(id)
+    }
+    pub fn text(&self, index: usize) -> String {
+        self.viewport
+            .page
+            .content(&self.runtime, index as u32)
+            .map(|(text, _)| text)
+            .unwrap_or_default()
     }
     pub fn parent(&self, index: usize) -> Option<usize> {
         self.runtime.instances()[index].parent.map(|i| i as usize)
@@ -678,6 +702,13 @@ impl Screen<'_> {
         self.prop(index, key)
             .is_some_and(|p| self.runtime.values().truth(p.value).unwrap_or(false))
     }
+    pub fn hidden(&self, index: usize) -> bool {
+        self.flag(index, PropKey::Hidden)
+            || self
+                .prop(index, PropKey::Opacity)
+                .and_then(|prop| self.runtime.values().double(prop.value))
+                .is_some_and(|v| v <= 0.)
+    }
     pub fn ancestors(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
         std::iter::successors(Some(index), |i| self.parent(*i))
     }
@@ -689,19 +720,26 @@ impl Screen<'_> {
             ]);
         };
         let (frame, intersects) = self.viewport.bounds(i);
-        let visible = intersects && !self.ancestors(i).any(|n| self.flag(n, PropKey::Hidden));
-        let text = |index| {
-            self.property(index, PropKey::Text)
-                .map(|s| s.text())
-                .filter(|s| !s.is_empty() && !self.flag(index, PropKey::Hidden))
+        let visible = intersects && !self.ancestors(i).any(|n| self.hidden(n));
+        let shown_text = |index| {
+            if self.flag(index, PropKey::Hidden) {
+                String::new()
+            } else {
+                self.text(index)
+            }
         };
-        let text = text(i).unwrap_or_else(|| {
-            (i + 1..self.runtime.instances().len())
-                .filter(|n| self.ancestors(*n).any(|p| p == i))
-                .filter_map(text)
-                .collect::<Vec<_>>()
-                .join(" ")
-        });
+        let mut text = shown_text(i);
+        if text.is_empty() {
+            self.lookup.borrow().visit(self, i, |n| {
+                let child = shown_text(n);
+                if !child.is_empty() {
+                    if !text.is_empty() {
+                        text.push(' ')
+                    }
+                    text.push_str(&child);
+                }
+            });
+        }
         object([
             ("exists", Value::Bool(true)),
             ("visible", Value::Bool(visible)),
@@ -724,9 +762,9 @@ impl Resolver for std::cell::RefCell<&mut Screen<'_>> {
 
 impl Screen<'_> {
     fn invoke(&mut self, name: &str, args: &[Value]) -> Result<Value, String> {
-        use super::functions::Function;
+        use loom_compiler::DocumentFunction as Function;
         match self.functions.get(name).copied() {
-            Some(Function::Pure(expr, arity)) => {
+            Some(Function::Pure { index, arity }) => {
                 if args.len() != arity {
                     let plural = if arity == 1 { "" } else { "s" };
                     return Err(format!(
@@ -736,16 +774,20 @@ impl Screen<'_> {
                 }
                 let value = with_inputs(&args.iter().collect::<Vec<_>>(), |a| {
                     self.runtime
-                        .evaluate(expr, a, |values, v| Ok(export(values, v)))
+                        .evaluate(loom_runtime::model::ExprId(index as u32), a, |values, v| {
+                            Ok(export(values, v))
+                        })
                         .map_err(|_| format!("{name} could not run in this test"))?
                 })?;
                 self.mocks.take(&mut self.calls)?;
                 Ok(value)
             }
-            Some(Function::Action(true)) => Err(format!(
+            Some(Function::Action { asynchronous: true }) => Err(format!(
                 "{name} is an async func, and a test expression calls only pure functions; mock its library calls in the mock file, run the on handler that awaits it with handle(…), advance(ms), then expect the state it sets"
             )),
-            Some(Function::Action(false)) => Err(format!(
+            Some(Function::Action {
+                asynchronous: false,
+            }) => Err(format!(
                 "{name} is an action function (it assigns state, emits or calls actions), and a test expression calls only pure functions; run it through its on handler with handle(…) and expect the state it sets, or move the value it computes into a pure func"
             )),
             Some(Function::HigherOrder) => Err(format!(

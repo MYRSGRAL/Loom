@@ -29,6 +29,7 @@ version = "0.1.0"
 name = "loom-bridge"
 version = "0.1.0"
 dependencies = [
+ "loom-runtime",
  "loom-spelling",
  "loom-terrain-particles",
 ]
@@ -130,6 +131,25 @@ dependencies = [
 [[package]]
 name = "loom-runtime-proof"
 version = "0.1.0"
+
+[[package]]
+name = "loom-scene-2d"
+version = "0.1.0"
+dependencies = [
+ "loom-game",
+ "loom-strings",
+]
+
+[[package]]
+name = "loom-scene-3d"
+version = "0.1.0"
+dependencies = [
+ "loom-game",
+ "loom-model-payload",
+ "loom-motion",
+ "loom-raster-3d",
+ "loom-terrain-particles",
+]
 
 [[package]]
 name = "loom-shader-program"

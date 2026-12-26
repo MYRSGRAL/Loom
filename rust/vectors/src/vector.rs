@@ -229,6 +229,27 @@ pub struct Picture<'a> {
     pub effects: Cow<'a, [VectorEffect]>,
 }
 
+impl Picture<'_> {
+    pub fn into_owned(self) -> Picture<'static> {
+        Picture {
+            width: self.width,
+            height: self.height,
+            view_box: self.view_box,
+            align: self.align,
+            is_slice: self.is_slice,
+            nodes: Cow::Owned(self.nodes.into_owned()),
+            clip_nodes: Cow::Owned(self.clip_nodes.into_owned()),
+            verbs: Cow::Owned(self.verbs.into_owned()),
+            gradients: Cow::Owned(self.gradients.into_owned()),
+            clips: Cow::Owned(self.clips.into_owned()),
+            effects: Cow::Owned(self.effects.into_owned()),
+            points: Floats(Cow::Owned(self.points.0.into_owned())),
+            transforms: Floats(Cow::Owned(self.transforms.0.into_owned())),
+            dashes: Floats(Cow::Owned(self.dashes.0.into_owned())),
+        }
+    }
+}
+
 impl Default for Picture<'_> {
     fn default() -> Self {
         Self {

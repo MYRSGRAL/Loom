@@ -101,3 +101,26 @@ fn packed_position_bounds_and_nonfinite_precedence() {
         assert!(matches!(run(sign * f32::NAN), Err(Error::Malformed(_))));
     }
 }
+
+#[test]
+fn resolved_buffers_fit_the_remaining_budget_before_copying() {
+    use loom_gltf::encoded_payload_with_budget;
+    let mut opts = options();
+    opts.buffer_bytes = 36;
+    let expected = encoded_payload(TRIANGLE, opts, Some(&|_| Some(positions(0.)))).unwrap();
+    let actual = encoded_payload_with_budget(TRIANGLE, opts, &|name, room| {
+        assert_eq!((name, room), ("xyz", 36));
+        Ok(Some(positions(0.)))
+    })
+    .unwrap();
+    assert_eq!(actual, expected);
+    let large = encoded_payload_with_budget(TRIANGLE, opts, &|_, room| {
+        Err(Error::LimitExceeded(format!(
+            "external resource is larger than {room} bytes"
+        )))
+    });
+    assert_eq!(
+        large.unwrap_err(),
+        Error::LimitExceeded("external resource is larger than 36 bytes".into())
+    );
+}

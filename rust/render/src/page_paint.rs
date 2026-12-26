@@ -1,0 +1,232 @@
+use crate::{
+    Frame,
+    list::{BoxShape, Error},
+    runtime::{DisplayLayer, PageLayout},
+};
+use loom_runtime::{
+    layout::tree::{Kind, bit},
+    model::Value,
+    session::{EvaluatedProperty, Instance, Session},
+    values::Values,
+};
+
+pub struct MediaSlot<'a> {
+    pub identity: loom_runtime::identity::InstanceId,
+    pub source: std::borrow::Cow<'a, str>,
+    pub playback: Value,
+}
+
+pub struct PagePaint<'a> {
+    instances: &'a [Instance],
+    properties: &'a [EvaluatedProperty],
+    values: Values<'a>,
+}
+
+impl<'a> PagePaint<'a> {
+    pub fn new(session: &'a Session<'_>) -> Self {
+        Self {
+            instances: session.instances(),
+            properties: session.properties(),
+            values: session.values(),
+        }
+    }
+
+    fn properties(&self, layer: &DisplayLayer) -> Result<&'a [EvaluatedProperty], Error> {
+        self.instances
+            .get(layer.instance as usize)
+            .and_then(|i| i.properties.slice(self.properties))
+            .ok_or(Error::Index)
+    }
+
+    pub fn image_name(&self, layer: &DisplayLayer) -> Result<Option<&'a str>, Error> {
+        match last(self.properties(layer)?, 29) {
+            Value::String(id) => self.values.string(id).map(Some).map_err(|_| Error::Index),
+            Value::Null => Ok(None),
+            _ => Err(Error::Resource),
+        }
+    }
+
+    pub fn media_slot(&self, layer: &DisplayLayer) -> Result<Option<MediaSlot<'a>>, Error> {
+        let instance = self
+            .instances
+            .get(layer.instance as usize)
+            .ok_or(Error::Index)?;
+        if Kind::from_code(instance.kind) != Some(Kind::Media) {
+            return Ok(None);
+        }
+        let props = self.properties(layer)?;
+        let text = |value| match value {
+            Value::Null => Ok(std::borrow::Cow::Borrowed("")),
+            Value::String(id) => self
+                .values
+                .string(id)
+                .map(std::borrow::Cow::Borrowed)
+                .map_err(|_| Error::Index),
+            other => self
+                .values
+                .text(other)
+                .map(std::borrow::Cow::Owned)
+                .map_err(|_| Error::Index),
+        };
+        let image = text(last(props, 29))?;
+        Ok(Some(MediaSlot {
+            identity: instance.identity,
+            source: if image.is_empty() {
+                text(last(props, 0))?
+            } else {
+                image
+            },
+            playback: last(props, 170),
+        }))
+    }
+
+    pub fn hosted_pages<'page>(
+        &self,
+        display: &crate::runtime::Display,
+        into: &mut Vec<crate::runtime::HostedPage<'page>>,
+        mut resolve: impl FnMut(
+            &DisplayLayer,
+            MediaSlot<'a>,
+        ) -> Result<Option<crate::runtime::RuntimeFrame<'page>>, Error>,
+    ) -> Result<(), Error> {
+        into.clear();
+        if !display.is_complete() || display.layers.len() > crate::list::MAX_COMMANDS {
+            return Err(Error::Limit);
+        }
+        for layer in &display.layers {
+            let slot = match self.media_slot(layer) {
+                Ok(Some(slot)) => slot,
+                Ok(None) => continue,
+                Err(e) => {
+                    into.clear();
+                    return Err(e);
+                }
+            };
+            match resolve(layer, slot) {
+                Ok(Some(page)) => into.push(crate::runtime::HostedPage {
+                    instance: layer.instance,
+                    page,
+                }),
+                Ok(None) => {}
+                Err(e) => {
+                    into.clear();
+                    return Err(e);
+                }
+            }
+        }
+        into.sort_unstable_by_key(|h| h.instance);
+        if into.windows(2).any(|p| p[0].instance == p[1].instance) {
+            into.clear();
+            return Err(Error::Index);
+        }
+        Ok(())
+    }
+
+    pub fn corners(&self, layout: &PageLayout, layer: &DisplayLayer) -> Result<BoxShape, Error> {
+        if layout.element(layer.instance as usize) != Some(layer.element) {
+            return Err(Error::Index);
+        }
+        let props = self.properties(layer)?;
+        let values = self.values;
+        let node = layout.layout.tree.n(layer.element);
+        let flip = layout.pose(layer.element).flips
+            || matches!(node.kind, Kind::Toggle | Kind::StepSlider)
+            || (node.kind == Kind::Slider
+                && !values.truth(last(props, 188)).map_err(|_| Error::Index)?);
+        let mirrored = node.has(bit::RTL) && !flip;
+        let mut all = values
+            .double(last(props, 19))
+            .filter(|n| n.is_finite())
+            .unwrap_or(0.);
+        let mut radii = [None; 4];
+        let mut curve = "";
+        if let Value::Record(id) = last(props, 109) {
+            let (keys, items) = values.record(id).map_err(|_| Error::Index)?;
+            for (&key, &value) in keys.iter().zip(items) {
+                let name = values.string(key).map_err(|_| Error::Index)?;
+                match name {
+                    "all" => {
+                        if let Some(n) = values.double(value) {
+                            all = n
+                        }
+                    }
+                    "curve" => {
+                        if let Value::String(id) = value {
+                            curve = values.string(id).map_err(|_| Error::Index)?;
+                        }
+                    }
+                    "topLeading" => radii[0] = values.double(value),
+                    "topTrailing" => radii[1] = values.double(value),
+                    "bottomTrailing" => radii[2] = values.double(value),
+                    "bottomLeading" => radii[3] = values.double(value),
+                    _ => {}
+                }
+            }
+        }
+        let mut radii = radii.map(|r| r.unwrap_or(all).max(0.));
+        if mirrored {
+            radii.swap(0, 1);
+            radii.swap(2, 3);
+        }
+        fitted(layer.frame, radii, curve)
+    }
+}
+
+fn last(props: &[EvaluatedProperty], key: u16) -> Value {
+    props
+        .iter()
+        .rev()
+        .find(|p| p.key == key && p.action.is_none())
+        .map_or(Value::Null, |p| p.value)
+}
+
+fn fitted(frame: Frame, mut radii: [f64; 4], curve: &str) -> Result<BoxShape, Error> {
+    let (w, h) = (frame.width, frame.height);
+    if curve == "path" {
+        let [tl, tr, br, bl] = radii;
+        let mut factor = 1f64;
+        for (side, total) in [(w, tl + tr), (w, bl + br), (h, tl + bl), (h, tr + br)] {
+            if total > side {
+                factor = factor.min(side.max(0.) / total);
+            }
+        }
+        radii = radii.map(|v| v * factor);
+    } else {
+        let half = w.min(h).max(0.) * 0.5;
+        radii = radii.map(|v| v.min(half));
+    }
+    let radii = radii.map(|v| v as f32);
+    if radii.iter().any(|v| !v.is_finite()) {
+        return Err(Error::Geometry);
+    }
+    Ok(BoxShape {
+        frame,
+        radii,
+        smooth: curve == "continuous",
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn whole_corner_pairs_share_the_limiting_scale() {
+        let frame = Frame {
+            x: 0.,
+            y: 0.,
+            width: 20.,
+            height: 32.,
+        };
+        assert_eq!(
+            fitted(frame, [20., 20., 0., 0.], "path").unwrap().radii,
+            [10., 10., 0., 0.]
+        );
+        assert_eq!(
+            fitted(frame, [16., 0., 0., 6.], "path").unwrap().radii,
+            [16., 0., 0., 6.]
+        );
+        let s = fitted(frame, [16., 0., 0., 6.], "continuous").unwrap();
+        assert_eq!(s.radii, [10., 0., 0., 6.]);
+        assert!(s.smooth);
+    }
+}

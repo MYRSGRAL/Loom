@@ -626,6 +626,9 @@ impl Codegen<'_> {
     ) -> Result<Vec<i32>> {
         self.spend(1, Some(loc))?;
         let linked = self.symbol(name, scope.module());
+        let site = self.view_sites.as_ref().and_then(|sites| {
+            if loc.offset < PRELUDE_BASE { Some(loc.offset) } else { sites.caller }
+        });
         let from_prelude = scope.module() != 0 && !self.file.components.contains_key(&linked);
         let component = if from_prelude {
             self.modules.as_ref().and_then(|m| m.prelude.get(name).cloned())
@@ -645,11 +648,24 @@ impl Codegen<'_> {
                 ));
             }
             let module = self.origin(&linked);
-            return self.expand(&component, args, children, modifiers, scope, loc, module);
+            let caller = self.view_sites.as_mut().and_then(|sites| std::mem::replace(&mut sites.caller, site));
+            let expanded = self.expand(&component, args, children, modifiers, scope, loc, module);
+            if let Some(sites) = &mut self.view_sites {
+                sites.caller = caller;
+                if let (Some(start), Ok(nodes)) = (site, &expanded) {
+                    for &index in nodes {
+                        sites.nodes.entry(index).or_insert(start);
+                    }
+                }
+            }
+            return expanded;
         }
         if self.in_3d || SCENE_VIEWS.contains(&name) {
             refuse(Kind::View, name, Some(loc))?;
             if let Some(out) = self.node_3d(name, args, children, trailing, modifiers, scope, loc)? {
+                if let (Some(start), Some(sites)) = (site, &mut self.view_sites) {
+                    sites.nodes.extend(out.iter().map(|&index| (index, start)));
+                }
                 return Ok(out);
             }
         }
@@ -881,6 +897,9 @@ impl Codegen<'_> {
         check_flips(kind, &props, loc)?;
         check_scroll_insets(kind, &props, loc)?;
         let mut index = self.add(Node::new(kind, dedupe(props), child_indices));
+        if let (Some(start), Some(sites)) = (site, &mut self.view_sites) {
+            sites.nodes.insert(index, start);
+        }
         if self.lints && self.trust != crate::Trust::App && kind == NodeKind::List {
             let file = self.imported_file(scope);
             if loc.offset < PRELUDE_BASE || file.is_some() {

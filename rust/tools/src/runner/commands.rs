@@ -317,7 +317,9 @@ impl Screen<'_> {
                 if self.flag(i, PropKey::Disabled) {
                     return Err(format!("cannot type into #{id}: it is disabled"));
                 }
-                if !self.enter(i, PropKey::Text, Value::string(args.string(1)?))? {
+                let mut text = self.text(i);
+                text.push_str(args.string(1)?);
+                if !self.enter(i, PropKey::Text, Value::string(&text))? {
                     return Err(format!(
                         "cannot type into #{id}: it has no text: $binding or onChange, or its secret field is not on screen"
                     ));

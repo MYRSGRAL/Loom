@@ -45,7 +45,7 @@ impl Emitter {
     }
 }
 
-pub(crate) struct Emission {
+pub struct Emission {
     sprite: Texture,
     sheet: [f32; 2],
     cell: [f32; 2],
@@ -59,7 +59,7 @@ pub(crate) struct Emission {
 }
 
 impl Emission {
-    fn new(e: &Emitter, linear: bool) -> Option<Self> {
+    pub fn new(e: &Emitter, linear: bool) -> Option<Self> {
         let [frame, cols, rows, _] = e.extra;
         if ![cols, rows].into_iter().all(|n| (1.0..=64.0).contains(&n) && n.fract() == 0.)
             || !(0.0..cols * rows).contains(&frame)
@@ -89,7 +89,7 @@ impl Emission {
         })
     }
 
-    fn level(&self, dx: [f32; 2], dy: [f32; 2]) -> usize {
+    pub fn level(&self, dx: [f32; 2], dy: [f32; 2]) -> usize {
         if !dx.into_iter().chain(dy).all(f32::is_finite) {
             return 0;
         }
@@ -105,7 +105,14 @@ impl Emission {
         if sq <= 1. {
             return 0;
         }
-        let mut level = ((sq.log2() * 0.5).round() as usize).min(self.sprite.levels() - 1);
+        self.aligned((sq.log2() * 0.5).round() as usize)
+    }
+
+    pub fn aligned(&self, requested: usize) -> usize {
+        let width = self.sprite.width();
+        let height = self.sprite.height();
+        let [cols, rows] = self.sheet;
+        let mut level = requested.min(self.sprite.levels() - 1);
         while level > 0 {
             let x = cols == 1. || width.is_multiple_of((cols as usize) << level);
             let y = rows == 1. || height.is_multiple_of((rows as usize) << level);
@@ -117,7 +124,7 @@ impl Emission {
         level
     }
 
-    fn sample(&self, uv: [f32; 2], level: usize) -> [f32; 4] {
+    pub fn sample(&self, uv: [f32; 2], level: usize) -> [f32; 4] {
         if !uv.into_iter().all(f32::is_finite) {
             return [0.; 4];
         }

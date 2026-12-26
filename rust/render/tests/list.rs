@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use loom_render::{TableRange, list::*};
+use loom_render::{Frame, TableRange, list::*};
 
 #[test]
 fn groups_cannot_take_commands_from_a_sibling() {
@@ -171,4 +171,57 @@ fn blur_limits_are_applied_to_each_endpoint_before_interpolation() {
     assert_eq!(bounded(80.), 30.);
     assert_eq!(bounded(-1.), 0.);
     assert_eq!(bounded(f64::NAN), 0.);
+}
+
+#[test]
+fn blend_names_choose_display_or_linear_space() {
+    for (i, name) in [
+        "multiply",
+        "screen",
+        "overlay",
+        "darken",
+        "lighten",
+        "colorDodge",
+        "colorBurn",
+        "softLight",
+        "hardLight",
+        "difference",
+        "exclusion",
+        "hue",
+        "saturation",
+        "color",
+        "luminosity",
+        "linearBurn",
+        "linearDodge",
+        "subtract",
+        "divide",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mode = i as u32 + 1;
+        assert!(
+            matches!(Layer::blend(name,Frame::default()),Some(Layer::Blend{mode:n,linear:true}) if n==mode)
+        );
+        assert!(Layer::layer_filter(name).is_none());
+        let filter = format!("{name}BlendMode");
+        assert!(
+            matches!(Layer::layer_filter(&filter),Some(Layer::Blend{mode:n,linear:false}) if n==mode)
+        );
+        assert!(
+            matches!(Layer::blend(&filter,Frame::default()),Some(Layer::Blend{mode:n,linear:false}) if n==mode)
+        );
+    }
+    for (name, index) in [("plusL", 17), ("plusD", 16)] {
+        assert!(
+            matches!(Layer::layer_filter(name),Some(Layer::Blend{mode,linear:false}) if mode==index)
+        );
+    }
+    for name in ["copy", "destinationOut", "sourceOut"] {
+        assert!(matches!(
+            Layer::blend(name, Frame::default()),
+            Some(Layer::Cut { .. })
+        ))
+    }
+    assert!(Layer::blend("unsupported", Frame::default()).is_none());
 }

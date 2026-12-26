@@ -113,7 +113,19 @@ impl Layer {
 }
 
 #[derive(Clone, Copy, Debug)]
+pub enum Cutout {
+    SourceOut,
+    DestinationOut,
+    Copy,
+}
+
+#[derive(Clone, Copy, Debug)]
 pub enum Layer {
+    Composite(Frame),
+    Cut {
+        bounds: Frame,
+        mode: Cutout,
+    },
     Clip(Frame),
     RoundedClip(BoxShape),
     Mask {
@@ -279,9 +291,9 @@ impl DisplayList<'_> {
                     ends[depth] = end;
                     depth += 1;
                     match layer {
-                        Layer::Mask { bounds, .. } => frame_ok(bounds),
+                        Layer::Mask { bounds, .. } | Layer::Cut { bounds, .. } => frame_ok(bounds),
                         Layer::CrossFade { progress, .. } => opacity_ok(progress),
-                        Layer::Clip(frame) => frame_ok(frame),
+                        Layer::Composite(frame) | Layer::Clip(frame) => frame_ok(frame),
                         Layer::RoundedClip(shape) => shape_ok(shape),
                         Layer::Opacity(value) => opacity_ok(value),
                         Layer::Transform(t) => t.is_finite(),
@@ -392,5 +404,59 @@ impl Picture {
             && self.time.is_finite()
             && opacity_ok(self.opacity)
             && self.grows.is_finite()
+    }
+}
+
+impl Layer {
+    pub fn blend(name: &str, bounds: Frame) -> Option<Self> {
+        let mode = match name {
+            "sourceOut" => Cutout::SourceOut,
+            "destinationOut" => Cutout::DestinationOut,
+            "copy" => Cutout::Copy,
+            _ => return Self::mix(name),
+        };
+        Some(Self::Cut { bounds, mode })
+    }
+
+    pub fn layer_filter(name: &str) -> Option<Self> {
+        if name.starts_with("plus") || name.ends_with("BlendMode") {
+            Self::mix(name)
+        } else {
+            None
+        }
+    }
+
+    fn mix(name: &str) -> Option<Self> {
+        const MODES: [&str; 19] = [
+            "multiply",
+            "screen",
+            "overlay",
+            "darken",
+            "lighten",
+            "colorDodge",
+            "colorBurn",
+            "softLight",
+            "hardLight",
+            "difference",
+            "exclusion",
+            "hue",
+            "saturation",
+            "color",
+            "luminosity",
+            "linearBurn",
+            "linearDodge",
+            "subtract",
+            "divide",
+        ];
+        let alias = match name {
+            "plusL" => Some("linearDodge"),
+            "plusD" => Some("linearBurn"),
+            _ => name.strip_suffix("BlendMode"),
+        };
+        let mode = MODES.iter().position(|&s| s == alias.unwrap_or(name))? as u32 + 1;
+        Some(Self::Blend {
+            mode,
+            linear: alias.is_none(),
+        })
     }
 }

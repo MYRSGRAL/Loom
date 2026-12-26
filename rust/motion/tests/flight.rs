@@ -103,7 +103,7 @@ fn testRetargetPreservesAllFourVelocitiesAndSizeProgressUntilSettled() {
     close(r.width(), 96.9512515198134, 1e-9);
     close(r.height(), 70.94645637620977, 1e-9);
     let next = m.retargeted(target, t, springs(true));
-    for (a, b) in m.channels.into_iter().zip(next.channels) {
+    for (a, b) in m.channels().iter().zip(next.channels()) {
         close(b.value(0.), a.value(t), 1e-10);
         close(b.velocity(0.), a.velocity(t), 1e-10)
     }
@@ -111,7 +111,7 @@ fn testRetargetPreservesAllFourVelocitiesAndSizeProgressUntilSettled() {
     assert_eq!(next.sample(1.).0, target);
     let settled = m.retargeted(target, m.duration, springs(true));
     assert_eq!(settled.sample(0.), (B, 1.));
-    assert!(settled.channels.iter().all(|c| c.velocity(0.) == 0.))
+    assert!(settled.channels().iter().all(|c| c.velocity(0.) == 0.))
 }
 #[test]
 fn testSmoothstepClampsAndStepsAtFirstEdgeForNonIncreasingEdges() {
@@ -143,7 +143,17 @@ fn testEveryOpeningAndClosingFrameKeepsThePictureShape() {
                         }
                     )
                 };
-                let mut player = ModalMorphPlayer::new(opening, C, M, None, M.size, style, viewport, false).unwrap();
+                let mut player = ModalMorphPlayer::new(PlayerConfig {
+                    opening,
+                    control: C,
+                    modal: M,
+                    starting: None,
+                    size: M.size,
+                    style,
+                    viewport,
+                    reduced: false,
+                })
+                .unwrap();
                 check(player.first().unwrap());
                 for i in 0..=181 {
                     let tick = player.advance(i as f64 / 120.).unwrap();
@@ -325,7 +335,7 @@ fn testAnAnimationReplacedByARetargetDoesNotFinishTheMorph() {
     let g = r.play(motion(true));
     let n = r.retargeted(TARGET, SPRINGS, || 0.1).unwrap();
     assert_eq!(n.modal, TARGET);
-    close(n.sample(0.).0.mid_x(), motion(true).channels[0].value(0.1), 0.0001);
+    close(n.sample(0.).0.mid_x(), motion(true).channels()[0].value(0.1), 0.0001);
     let second = r.play(n);
     assert_eq!(r.stopped(g), Stop::Outdated);
     assert_eq!(r.stopped(second), Stop::Finishes)

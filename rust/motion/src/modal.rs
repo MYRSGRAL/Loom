@@ -1,4 +1,4 @@
-use crate::curve::spring_remaining;
+use crate::curve::{spring_remaining, spring_response};
 use crate::number::{max, min};
 use crate::{Point, Rect, Size};
 
@@ -89,7 +89,7 @@ fn settle(mut settled: impl FnMut(f64) -> bool) -> f64 {
 
 #[derive(Clone, Debug)]
 pub struct ModalMotion {
-    pub channels: [Channel; 4],
+    channels: [Channel; 4],
     pub modal: Rect,
     pub duration: f64,
     start_size: Size,
@@ -125,12 +125,24 @@ impl ModalMotion {
         let duration = settle(|t| channels.iter().all(|c| (c.value(t) - c.to).abs() <= c.tolerance));
         Self { channels, duration, modal, start_size, start_fraction }
     }
+    pub fn channels(&self) -> &[Channel; 4] {
+        &self.channels
+    }
+    fn values(&self, t: f64) -> [f64; 4] {
+        let [x, y, w, h] = self.channels;
+        let response = |c: Channel| spring_response(c.spring.omega, c.spring.damping, t);
+        let value = |c: Channel, (remaining, impulse): (f64, f64)| {
+            c.to + (c.from - c.to) * remaining + c.initial_velocity * impulse
+        };
+        let position = response(x);
+        [value(x, position), value(y, position), value(w, response(w)), value(h, response(h))]
+    }
     pub fn can_retarget(&self, modal: Rect) -> bool {
         modal != self.modal && modal.width() >= 1. && modal.height() >= 1.
     }
     pub fn retargeted(&self, modal: Rect, elapsed: f64, springs: Springs) -> Self {
         let settled = elapsed >= self.duration;
-        let from = self.channels.map(|c| if settled { c.to } else { c.value(elapsed) });
+        let from = if settled { self.channels.map(|c| c.to) } else { self.values(elapsed) };
         let velocity = if settled { [0.; 4] } else { self.channels.map(|c| c.velocity(elapsed)) };
         let size = content_size(Size { width: from[2], height: from[3] });
         Self::build(from, modal, velocity, springs, modal, size, self.size_fraction(size.width, size.height))
@@ -140,7 +152,8 @@ impl ModalMotion {
         (play, ((play * SAMPLE_RATE).ceil() as usize).saturating_add(1).max(2))
     }
     pub fn sample(&self, fraction: f64) -> (Rect, f64) {
-        let [x, y, w, h] = self.channels.map(|c| if fraction == 1. { c.to } else { c.value(fraction * self.duration) });
+        let [x, y, w, h] =
+            if fraction == 1. { self.channels.map(|c| c.to) } else { self.values(fraction * self.duration) };
         let (w, h) = (max(1., w), max(1., h));
         (Rect::new(x - w / 2., y - h / 2., w, h), self.size_fraction(w, h))
     }
@@ -423,17 +436,21 @@ pub struct Tick {
     pub finish: Option<Finish>,
     pub completed: bool,
 }
+#[derive(Clone, Copy, Debug)]
+pub struct PlayerConfig {
+    pub opening: bool,
+    pub control: Rect,
+    pub modal: Rect,
+    pub starting: Option<Rect>,
+    pub size: Size,
+    pub style: ModalMorphStyle,
+    pub viewport: Option<Rect>,
+    pub reduced: bool,
+}
+
 impl ModalMorphPlayer {
-    pub fn new(
-        opening: bool,
-        control: Rect,
-        modal: Rect,
-        starting: Option<Rect>,
-        size: Size,
-        style: ModalMorphStyle,
-        viewport: Option<Rect>,
-        reduced: bool,
-    ) -> Option<Self> {
+    pub fn new(config: PlayerConfig) -> Option<Self> {
+        let PlayerConfig { opening, control, modal, starting, size, style, viewport, reduced } = config;
         if !ModalMorphRun::can_start(reduced, ModalMorphRun::moves_content(size), control, modal) {
             return None;
         }
@@ -519,13 +536,13 @@ fn scan(nodes: &[ShapeNode], threshold: f64, all: Option<u64>) -> (f64, u64) {
     let mut path = Vec::<(f64, u64)>::new();
     let mut blocked = None;
     let fold = |path: &mut Vec<(f64, u64)>| {
-        if let Some(child) = path.pop() {
-            if let Some(parent) = path.last_mut() {
-                if all.is_none() {
-                    parent.0 = max(parent.0, child.0)
-                } else if child.0 > parent.0 {
-                    *parent = child
-                }
+        if let Some(child) = path.pop()
+            && let Some(parent) = path.last_mut()
+        {
+            if all.is_none() {
+                parent.0 = max(parent.0, child.0)
+            } else if child.0 > parent.0 {
+                *parent = child
             }
         }
     };
@@ -542,16 +559,16 @@ fn scan(nodes: &[ShapeNode], threshold: f64, all: Option<u64>) -> (f64, u64) {
             fold(&mut path)
         }
         let side = min(node.size.width, node.size.height);
-        if d > 0 && !(side >= threshold) {
+        if d > 0 && (side.is_nan() || threshold.is_nan() || side < threshold) {
             blocked = Some(d);
             continue;
         }
-        if let Some(mask) = all {
-            if let Some(hit) = node.override_radius.map(|r| (max(0., min(r, side / 2.)), mask)).or(node.provided) {
-                path.push(hit);
-                blocked = Some(d);
-                continue;
-            }
+        if let Some(mask) = all
+            && let Some(hit) = node.override_radius.map(|r| (max(0., min(r, side / 2.)), mask)).or(node.provided)
+        {
+            path.push(hit);
+            blocked = Some(d);
+            continue;
         }
         path.push((node.layer_radius, all.unwrap_or(0)));
     }

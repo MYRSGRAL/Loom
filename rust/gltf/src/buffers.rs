@@ -5,6 +5,22 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub type Resolver<'a> = dyn Fn(&str) -> Option<Vec<u8>> + 'a;
+pub type BoundedResolver<'a> = dyn Fn(&str, usize) -> Result<Option<Vec<u8>>> + 'a;
+
+#[derive(Clone, Copy)]
+pub(super) enum ResourceSource<'a> {
+    Local(&'a Resolver<'a>),
+    Bounded(&'a BoundedResolver<'a>),
+}
+
+impl ResourceSource<'_> {
+    fn get(self, name: &str, max: usize) -> Result<Option<Vec<u8>>> {
+        match self {
+            Self::Local(load) => Ok(load(name)),
+            Self::Bounded(load) => load(name, max),
+        }
+    }
+}
 
 fn relative(uri: &str) -> Option<String> {
     if uri.len() > 512 {
@@ -63,7 +79,7 @@ fn base64(body: &[u8]) -> Option<Vec<u8>> {
     loom_wire_bytes::decode_base64(&data)
 }
 
-pub(super) fn load(uri: &str, max: usize, resolve: Option<&Resolver<'_>>) -> Result<Vec<u8>> {
+pub(super) fn load(uri: &str, max: usize, resolve: Option<ResourceSource<'_>>) -> Result<Vec<u8>> {
     if let Some(body) = uri.strip_prefix("data:") {
         let (header, body) = body
             .split_once(',')
@@ -96,15 +112,11 @@ pub(super) fn load(uri: &str, max: usize, resolve: Option<&Resolver<'_>>) -> Res
     })?;
     let path = relative(uri)
         .ok_or_else(|| Malformed("external resource path is not a plain relative path".into()))?;
-    let data = resolve(uri)
-        .or_else(|| {
-            if path != uri && relative(&path).is_some() {
-                resolve(&path)
-            } else {
-                None
-            }
-        })
-        .ok_or_else(|| Malformed(format!("external resource {} is missing", name())))?;
+    let mut data = resolve.get(uri, max)?;
+    if data.is_none() && path != uri && relative(&path).is_some() {
+        data = resolve.get(&path, max)?;
+    }
+    let data = data.ok_or_else(|| Malformed(format!("external resource {} is missing", name())))?;
     if data.len() > max {
         return Err(LimitExceeded(format!(
             "external resource is larger than {max} bytes"
@@ -213,7 +225,7 @@ impl<'a> Store<'a> {
         root: &Object<'_>,
         bin: Option<&'a [u8]>,
         options: Options,
-        resolve: Option<&Resolver<'_>>,
+        resolve: Option<ResourceSource<'_>>,
     ) -> Result<Self> {
         let list = root.list("buffers", options.buffers)?;
         let entries = root.list("bufferViews", options.views)?;

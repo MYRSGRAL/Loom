@@ -3,7 +3,7 @@ mod commands;
 pub mod contracts;
 pub mod drive;
 pub mod expression;
-mod functions;
+mod lookup;
 mod mocks;
 mod screen;
 pub mod strings;
@@ -24,6 +24,8 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
+
+type Functions = std::collections::BTreeMap<String, loom_compiler::DocumentFunction>;
 
 pub struct Test {
     file: String,
@@ -112,7 +114,7 @@ fn test_files(path: &Path) -> Result<Vec<PathBuf>, String> {
 struct Prepared<'a> {
     sites: Vec<Option<Value>>,
     compiled: Document,
-    functions: functions::Functions,
+    functions: Functions,
     strings: Vec<(&'a str, &'a str)>,
     bytes: Vec<u8>,
     registry: &'a Libraries,
@@ -184,21 +186,19 @@ fn run_file(
         lints: false,
         pixels: false,
     };
-    let (functions, prepared) = functions::prepare(text, &blocks, &options);
-    let mut result = if let Some(doc) = prepared {
-        Ok(doc)
-    } else {
-        loom_compiler::compile(text, &options).map(|c| c.document)
+    let compile = |source: &str| {
+        loom_compiler::compile_with_source_map(source, &options, None, false)
+            .map(|(compiled, _)| compiled)
     };
+    let mut result = compile(text);
     if result
         .as_ref()
         .is_err_and(|e| e.message == "no views" && e.file.is_none())
         && files::is_module(text)
     {
-        result =
-            loom_compiler::compile(&format!("{text}\nSpacer()\n"), &options).map(|c| c.document);
+        result = compile(&format!("{text}\nSpacer()\n"));
     }
-    let doc = match result {
+    let compiled = match result {
         Ok(c) => c,
         Err(e) => {
             report.0.push(Test {
@@ -217,7 +217,13 @@ fn run_file(
         }
     };
     let scenarios = Scenarios::load(&screen).map_err(|s| (1, s))?;
-    let prepared = prepare(doc, registry, env, functions).map_err(|e| (1, e))?;
+    let prepared = prepare(
+        compiled.document,
+        registry,
+        env,
+        compiled.document_functions,
+    )
+    .map_err(|e| (1, e))?;
     for block in blocks {
         let mut test = Test {
             file: file.to_string_lossy().into_owned(),
@@ -283,7 +289,7 @@ fn prepare<'a>(
     doc: Document,
     registry: &'a Libraries,
     env: &'a Environment,
-    functions: functions::Functions,
+    functions: Functions,
 ) -> Result<Prepared<'a>, String> {
     let bytes = doc.encoded().map_err(str::to_string)?;
     let mut strings = Vec::new();

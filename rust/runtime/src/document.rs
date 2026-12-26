@@ -117,6 +117,23 @@ pub struct Document<'a> {
     pub meta: Option<Value>,
 }
 
+impl Document<'_> {
+    pub fn into_owned(self) -> Document<'static> {
+        Document {
+            constants: self.constants.into_owned(),
+            title: self.title,
+            slots: self.slots,
+            functions: self.functions,
+            program: self.program,
+            tree: self.tree,
+            root: self.root,
+            handlers: self.handlers,
+            sources: self.sources,
+            meta: self.meta,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Counts {
     slots: u32,

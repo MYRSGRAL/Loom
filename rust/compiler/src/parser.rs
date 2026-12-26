@@ -34,13 +34,13 @@ pub fn parse(source: &str) -> Result<FileAst> {
     Parser::new(tokens, false).file(false)
 }
 
-pub(crate) fn document(source: &str, lints: bool) -> Result<(FileAst, Vec<CompileError>)> {
+pub(crate) fn document(source: &str, lints: bool, record_spans: bool) -> Result<(FileAst, Vec<CompileError>)> {
     let mut lexer = Lexer::new(source, 0, 1);
     lexer.collect_warnings = lints;
     let tokens = lexer.read_tokens(true)?;
     let comment = lexer.unclosed_comment;
     let mut warnings = lexer.warnings;
-    let mut parser = Parser::new(tokens, false);
+    let mut parser = Parser::new(tokens, record_spans);
     parser.collect_warnings = lints;
     let result = parser.file(false);
     if let Some(at) = comment {

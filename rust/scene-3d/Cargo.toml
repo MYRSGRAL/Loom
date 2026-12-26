@@ -1,0 +1,13 @@
+[package]
+name = "loom-scene-3d"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+[dependencies]
+loom-raster-3d = { path = "../raster-3d" }
+loom-terrain-particles = { path = "../terrain-particles" }
+loom-motion = { path = "../motion" }
+loom-model-payload = { path = "../model-payload" }
+loom-game = { path = "../game" }

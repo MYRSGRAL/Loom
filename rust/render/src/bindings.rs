@@ -26,7 +26,9 @@ pub struct Instance {
 
 #[derive(Default)]
 pub struct Prepared<'a> {
+    pub hosted: &'a [crate::runtime::HostedPage<'a>],
     pub layout: Option<&'a PageLayout>,
+    pub page: Option<crate::page_paint::PagePaint<'a>>,
     pub instances: &'a [Instance],
     pub corners: &'a [BoxShape],
     pub lines: &'a [TextLine],
@@ -44,6 +46,9 @@ impl Prepared<'_> {
 }
 
 impl Bindings for Prepared<'_> {
+    fn hosted_pages(&self) -> &[crate::runtime::HostedPage<'_>] {
+        self.hosted
+    }
     fn layout(&self) -> Option<&PageLayout> {
         self.layout
     }
@@ -64,6 +69,16 @@ impl Bindings for Prepared<'_> {
     }
 
     fn corners(&self, layer: &DisplayLayer) -> Result<([f32; 4], bool), Error> {
+        let index = self
+            .instances
+            .get(layer.instance as usize)
+            .and_then(|i| i.corners);
+        if index.is_none()
+            && let (Some(layout), Some(page)) = (self.layout, self.page.as_ref())
+        {
+            let shape = page.corners(layout, layer)?;
+            return Ok((shape.radii, shape.smooth));
+        }
         let index = self.instance(layer)?.corners.ok_or(Error::Resource)?;
         let shape = self.corners.get(index as usize).ok_or(Error::Index)?;
         Ok((shape.radii, shape.smooth))
@@ -117,5 +132,39 @@ impl Bindings for Prepared<'_> {
             .get(drawing as usize)
             .copied()
             .ok_or(Error::Index)
+    }
+}
+
+pub struct PageScene<'a> {
+    display: &'a crate::runtime::Display,
+    revision: crate::list::Revision,
+    bindings: Prepared<'a>,
+}
+
+impl<'a> PageScene<'a> {
+    pub fn new(
+        snapshot: &loom_runtime::page::Snapshot<'a, '_>,
+        mut bindings: Prepared<'a>,
+    ) -> Self {
+        bindings.layout = Some(snapshot.layout);
+        bindings.page = Some(crate::page_paint::PagePaint::new(snapshot.session));
+        Self {
+            display: snapshot.display,
+            revision: crate::list::Revision {
+                session: snapshot.session_id,
+                display: snapshot.revision,
+                resources: snapshot.resources,
+            },
+            bindings,
+        }
+    }
+    pub fn frame(&self) -> crate::runtime::RuntimeFrame<'_> {
+        crate::runtime::RuntimeFrame {
+            display: self.display,
+            resources: &self.bindings,
+        }
+    }
+    pub fn revision(&self) -> crate::list::Revision {
+        self.revision
     }
 }

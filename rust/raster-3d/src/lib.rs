@@ -25,7 +25,7 @@ use lane::Lane;
 use std::{fmt, sync::Arc, thread};
 
 pub use cards::{DetailLimits, Details, ParticleCard};
-pub use emitter::{Emitter, SpriteLayer};
+pub use emitter::{Emission, Emitter, SpriteLayer};
 pub use gloss::{Gloss, GlossMap};
 pub use glyph::{Glyph, GlyphMaterial, LiveGlyphs};
 pub use grass::{GrassBlade, GrassField, Phases};

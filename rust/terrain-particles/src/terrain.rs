@@ -406,6 +406,15 @@ impl<'a> Grid<'a> {
     }
 
     pub fn surface(&self, x: f32, z: f32) -> Option<Surface> {
+        self.surface_with_normal(x, z, normalize)
+    }
+
+    pub fn surface_with_normal(
+        &self,
+        x: f32,
+        z: f32,
+        normalize: impl FnOnce([f32; 3]) -> [f32; 3],
+    ) -> Option<Surface> {
         let u = (x - self.origin[0]) / self.cell;
         let v = (z - self.origin[1]) / self.cell;
         if !(0.0..=self.width as f32).contains(&u) || !(0.0..=self.depth as f32).contains(&v) {

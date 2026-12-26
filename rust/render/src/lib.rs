@@ -10,6 +10,7 @@ mod extent;
 pub mod glass;
 pub mod inline;
 pub mod list;
+pub mod page_paint;
 mod path;
 pub mod radial;
 pub mod runtime;

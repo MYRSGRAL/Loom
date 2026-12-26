@@ -61,6 +61,7 @@ pub struct Tap {
 }
 
 enum Call {
+    Focus(SlotId, String),
     Write(SlotId, Input<'static>),
     Run {
         instance: u32,
@@ -259,6 +260,7 @@ impl Actions {
                 .copied()
                 .ok_or(Error::InvalidReference)
         };
+        let mut previous_focus = None;
         for &change in changes {
             match change {
                 Change::Pick { instance, index } => {
@@ -465,9 +467,34 @@ impl Actions {
                         ],
                     )?;
                 }
-                Change::Focus(_)
-                | Change::Finger(_)
+                Change::Focus(id) => {
+                    let Some(slot) = super::focus::focused_slot(s)? else {
+                        continue;
+                    };
+                    let name = if let Some(id) = id
+                        && target(id)?.control.kind == Kind::Field
+                    {
+                        super::focus::field_id(s, id)?
+                    } else {
+                        None
+                    };
+                    let last = if let Some(Call::Focus(_, text)) =
+                        previous_focus.and_then(|i| self.calls.get(i))
+                    {
+                        text.as_str()
+                    } else if let Some(Value::String(id)) = s.state().get(slot.0 as usize) {
+                        s.values().string(*id)?
+                    } else {
+                        ""
+                    };
+                    if let Some(value) = super::focus::published(name, last) {
+                        previous_focus = Some(self.calls.len());
+                        self.calls.push(Call::Focus(slot, value.into()));
+                    }
+                }
+                Change::Finger(_)
                 | Change::Scroll { .. }
+                | Change::HoverColor(_)
                 | Change::SearchHoverAgain
                 | Change::Consumed => (),
             }
@@ -491,6 +518,7 @@ impl Actions {
             .iter()
             .map(|c| match c {
                 Call::Write(slot, value) => Event::Set(*slot, *value),
+                Call::Focus(slot, value) => Event::Set(*slot, Input::Text(value)),
                 Call::Run {
                     instance,
                     property,

@@ -426,3 +426,180 @@ fn real_session_skips_all_idle_work_and_keeps_its_buffers() {
         Err(Error::Surface)
     ));
 }
+
+#[test]
+fn display_preserves_mirrored_zero_and_directional_text_alignment() {
+    let bytes = include_bytes!("../../../Tests/Fixtures/format/format.v9.loomb");
+    let viewport = Size {
+        width: 400.,
+        height: 700.,
+    };
+    let capture = |rtl| {
+        let mut session =
+            Session::open(decode(bytes, DecodeProfile::Bundled).unwrap(), Trust::App).unwrap();
+        let mut page = PageLayout::default();
+        page.layout.right_to_left = rtl;
+        page.show(&mut session, &mut Lines, viewport).unwrap();
+        let mut display = Display::default();
+        page.display(viewport, Grid::default(), &mut display);
+        let root = page.root();
+        let mut text = Vec::new();
+        for (index, layer) in display.layers.iter().enumerate() {
+            let offset = layer_pose(&page, layer).offset[0];
+            if layer.element == root {
+                assert_eq!(offset.to_bits(), 0f64.to_bits());
+            }
+            for op in display.ops(index) {
+                if let Op::Text { align, .. } = op {
+                    text.push((layer.instance, offset.to_bits(), *align));
+                }
+            }
+        }
+        text
+    };
+    let left = capture(false);
+    let right = capture(true);
+    assert!(left.iter().any(|&(i, x, a)| x == 0
+        && a == Align::Start
+        && right.contains(&(i, (-0f64).to_bits(), Align::End))));
+}
+
+#[test]
+fn session_media_resolves_child_pages_only_for_visible_slots() {
+    use loom_render::{TableRange, page_paint::PagePaint};
+    use loom_runtime::{
+        layout::tree::Kind,
+        model::{Property, PropertyValue, Value},
+    };
+    let mut doc = decode(
+        include_bytes!("../../../Tests/Fixtures/format/format.v9.loomb"),
+        DecodeProfile::Bundled,
+    )
+    .unwrap();
+    let title = doc.title;
+    let node = doc
+        .tree
+        .nodes
+        .iter_mut()
+        .find(|n| n.kind == Kind::Text as u8)
+        .unwrap();
+    node.kind = Kind::Media as u8;
+    node.properties = TableRange {
+        start: doc.tree.properties.len() as u32,
+        count: 5,
+    };
+    for (key, v) in [
+        (10, Value::Int(60)),
+        (11, Value::Int(32)),
+        (29, Value::String(title)),
+        (19, Value::Int(25)),
+        (170, Value::Int(9)),
+    ] {
+        doc.tree.properties.push(Property {
+            key,
+            value: PropertyValue::Constant(v),
+        });
+    }
+    let expected = doc.constants.string(title).unwrap().to_owned();
+    let mut session = Session::open(doc, Trust::App).unwrap();
+    let mut page = PageLayout::default();
+    let size = Size {
+        width: 400.,
+        height: 700.,
+    };
+    page.show(&mut session, &mut Lines, size).unwrap();
+    let mut display = Display::default();
+    page.display(size, Grid::default(), &mut display);
+    let source = PagePaint::new(&session);
+    let empty = Display::default();
+    let mut hosted = vec![];
+    source
+        .hosted_pages(&display, &mut hosted, |layer, slot| {
+            assert_eq!(slot.source, expected);
+            assert_eq!(slot.playback, Value::Int(9));
+            assert_eq!(
+                slot.identity,
+                session.instances()[layer.instance as usize].identity
+            );
+            assert_eq!(source.image_name(layer)?, Some(expected.as_str()));
+            assert_eq!(source.corners(&page, layer)?.radii, [16.; 4]);
+            Ok(Some(RuntimeFrame {
+                display: &empty,
+                resources: &(),
+            }))
+        })
+        .unwrap();
+    assert_eq!(hosted.len(), 1);
+    let bindings = loom_render::bindings::Prepared {
+        page: Some(source),
+        layout: Some(&page),
+        hosted: &hosted,
+        ..Default::default()
+    };
+    let input = RuntimeFrame {
+        display: &display,
+        resources: &bindings,
+    };
+    assert!(std::ptr::eq(
+        input.hosted(hosted[0].instance).unwrap().display,
+        &empty
+    ));
+    assert!(
+        Input::Runtime(input)
+            .validated_solid_clip()
+            .unwrap()
+            .is_none()
+    );
+    let mut invalid = display.layers[0];
+    invalid.instance = u32::MAX;
+    let failing = Display::default();
+    let mut buffer = hosted.clone();
+    let reader = PagePaint::new(&session);
+    assert!(reader.media_slot(&invalid).is_err());
+    reader
+        .hosted_pages(&failing, &mut buffer, |_, _| unreachable!())
+        .unwrap();
+    assert!(buffer.is_empty());
+}
+
+impl loom_runtime::access::AccessHost for Lines {}
+
+#[test]
+fn page_snapshot_supplies_the_display_and_its_idle_revision() {
+    use loom_render::bindings::{PageScene, Prepared};
+    use loom_runtime::page::{Page, Surface};
+    let bytes = include_bytes!("../../../Tests/Fixtures/format/format.v9.loomb");
+    let surface = Surface {
+        viewport: Size {
+            width: 400.,
+            height: 700.,
+        },
+        ..Surface::default()
+    };
+    let mut page = Page::open_bytes(bytes, Trust::App, &[], &[], surface, &mut Lines).unwrap();
+    let snapshot = page.snapshot().unwrap();
+    let scene = PageScene::new(&snapshot, Prepared::default());
+    assert!(std::ptr::eq(scene.frame().display, snapshot.display));
+    assert!(std::ptr::eq(
+        scene.frame().resources.layout().unwrap(),
+        snapshot.layout
+    ));
+    let original = scene.revision();
+    let next = page.step(&[], &[], surface, &mut Lines).unwrap();
+    let idle = PageScene::new(&next, Prepared::default());
+    assert_eq!(idle.revision(), original);
+    let changed = page
+        .step(
+            &[],
+            &[],
+            Surface {
+                resources: 1,
+                ..surface
+            },
+            &mut Lines,
+        )
+        .unwrap();
+    let next = PageScene::new(&changed, Prepared::default()).revision();
+    assert_eq!(next.session, original.session);
+    assert_ne!(next.resources, original.resources);
+}

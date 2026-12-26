@@ -59,6 +59,9 @@ pub(super) fn layers(
                 let i = range.start as usize + cursor;
                 let ops = display.ops(i);
                 let alpha = layer.opacity.clamp(0., 1.) * parent_alpha;
+                if alpha > 0. && frame.hosted(layer.instance).is_some() {
+                    break;
+                }
                 if !ops.is_empty() && alpha > 0. {
                     if parent.is_some()
                         || pose(layer) != Pose::default()
@@ -124,7 +127,9 @@ pub(super) fn layers(
             }
             Ok(())
         };
-        let group = alpha < 1. && ops.len() > 1 && layer::loom_fade_begin();
+        let group = alpha < 1.
+            && (ops.len() > 1 || frame.hosted(layer.instance).is_some())
+            && layer::loom_fade_begin();
         if group {
             render(1.)?;
         }
@@ -240,6 +245,36 @@ fn draw(
             }
             Op::Fill { .. } | Op::Stroke { .. } => unreachable!(),
         }
+    }
+    if let Some(page) = input.hosted(layer.instance) {
+        if batch.hosted_depth >= super::MAX_GROUP_DEPTH {
+            return Err(Error::Limit);
+        }
+        batch.spend(page.display.ops.len())?;
+        loom_render::runtime::Input::Runtime(page).validate()?;
+        let t = exact.unwrap_or(Affine::IDENTITY);
+        let origin = Affine {
+            tx: layer.frame.x,
+            ty: layer.frame.y,
+            ..Affine::IDENTITY
+        }
+        .then(t);
+        let [x, y, w, h] = placement(t.bounds(layer.frame));
+        host::loom_clip_push(x, y, w, h);
+        batch.hosted_depth += 1;
+        let answer = layers(
+            batch,
+            page,
+            super::TableRange {
+                start: 0,
+                count: page.display.layers.len() as u32,
+            },
+            opacity,
+            Some(origin),
+        );
+        batch.hosted_depth -= 1;
+        host::loom_clip_pop();
+        answer?;
     }
     Ok(())
 }

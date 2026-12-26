@@ -229,14 +229,7 @@ impl<'a> Pcm<'a> {
         let Some(input) = words.get(start..).and_then(|w| w.get(..output.len())) else {
             return;
         };
-        for (sample, word) in output.iter_mut().zip(input) {
-            let value = f32::from_le_bytes(*word);
-            *sample = if value.is_finite() {
-                value.clamp(-4.0, 4.0)
-            } else {
-                0.0
-            };
-        }
+        copy_words(input, output);
     }
 
     pub fn decode(&self) -> Result<Payload, Error> {
@@ -252,6 +245,26 @@ impl<'a> Pcm<'a> {
             frames: self.frames.into(),
             samples,
         })
+    }
+}
+
+pub fn read_sample_bytes(bytes: &[u8], output: &mut [f32]) -> bool {
+    let (words, tail) = bytes.as_chunks::<4>();
+    if !tail.is_empty() || words.len() != output.len() {
+        return false;
+    }
+    copy_words(words, output);
+    true
+}
+
+fn copy_words(input: &[[u8; 4]], output: &mut [f32]) {
+    for (sample, word) in output.iter_mut().zip(input) {
+        let value = f32::from_le_bytes(*word);
+        *sample = if value.is_finite() {
+            value.clamp(-4.0, 4.0)
+        } else {
+            0.0
+        };
     }
 }
 
@@ -274,6 +287,24 @@ pub fn decode_file(input: &[u8], limits: Limits) -> Result<Payload, Error> {
 #[cfg(test)]
 mod sample_tests {
     use super::{Error, Limits, Payload, Pcm};
+
+    #[test]
+    fn a_sample_window_must_fit_exactly_before_writing() {
+        let data: Vec<_> = [-0.0f32, f32::NAN, 4.5]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let mut out = [7.; 3];
+        for bad in [&data[..8], &data[..11]] {
+            assert!(!super::read_sample_bytes(bad, &mut out));
+            assert_eq!(out, [7.; 3]);
+        }
+        assert!(super::read_sample_bytes(&data, &mut out));
+        assert_eq!(
+            out.map(f32::to_bits),
+            [(-0.0f32).to_bits(), 0, 4.0f32.to_bits()]
+        );
+    }
 
     #[test]
     fn duration_budgets_truncate_and_saturate_like_the_swift_limits() {

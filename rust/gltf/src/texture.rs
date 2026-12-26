@@ -179,7 +179,7 @@ impl<'r, 'a> Textures<'r, 'a> {
         &self,
         i: usize,
         store: &Store<'_>,
-        resolve: Option<&Resolver<'_>>,
+        resolve: Option<ResourceSource<'_>>,
         alpha: bool,
         dimension: usize,
     ) -> Result<Option<Image>> {
@@ -205,7 +205,7 @@ impl<'r, 'a> Textures<'r, 'a> {
         &mut self,
         texture: usize,
         store: &Store<'_>,
-        resolve: Option<&Resolver<'_>>,
+        resolve: Option<ResourceSource<'_>>,
         alpha: bool,
     ) -> Result<i32> {
         let Some(i) = self.source(texture) else {
@@ -260,7 +260,7 @@ impl<'r, 'a> Textures<'r, 'a> {
         &mut self,
         ti: usize,
         store: &Store<'_>,
-        resolve: Option<&Resolver<'_>>,
+        resolve: Option<ResourceSource<'_>>,
     ) -> Result<Option<(f32, f32)>> {
         let Some(i) = self.source(ti) else {
             return Ok(None);
@@ -298,7 +298,7 @@ impl<'r, 'a> Textures<'r, 'a> {
         strength: f32,
         mr: Option<usize>,
         store: &Store<'_>,
-        resolve: Option<&Resolver<'_>>,
+        resolve: Option<ResourceSource<'_>>,
     ) -> Result<i32> {
         let shade = ao.and_then(|i| self.source(i));
         let gloss = mr.and_then(|i| self.source(i));

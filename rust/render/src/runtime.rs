@@ -8,7 +8,17 @@ pub use loom_runtime::{
     layout::style::Align,
 };
 
+#[derive(Clone, Copy)]
+pub struct HostedPage<'a> {
+    pub instance: u32,
+    pub page: RuntimeFrame<'a>,
+}
+
 pub trait Bindings {
+    fn hosted_pages(&self) -> &[HostedPage<'_>] {
+        &[]
+    }
+
     fn layout(&self) -> Option<&PageLayout> {
         None
     }
@@ -119,6 +129,14 @@ pub struct RuntimeFrame<'a> {
 }
 
 impl<'a> RuntimeFrame<'a> {
+    pub fn hosted(&self, instance: u32) -> Option<RuntimeFrame<'a>> {
+        let hosts = self.resources.hosted_pages();
+        hosts
+            .binary_search_by_key(&instance, |h| h.instance)
+            .ok()
+            .map(|i| hosts[i].page)
+    }
+
     pub fn compose(self, commands: DisplayList<'a>) -> Input<'a> {
         Input::Composed(self, commands)
     }
@@ -187,14 +205,23 @@ impl Input<'_> {
         {
             return Err(Error::Index);
         }
+        let hosts = frame.resources.hosted_pages();
+        if hosts.len() > MAX_COMMANDS || hosts.windows(2).any(|p| p[0].instance >= p[1].instance) {
+            return Err(Error::Index);
+        }
         let mut clip = display
             .layers
             .first()
-            .filter(|_| display.ops.len() >= 32 && matches!(self, Self::Runtime(_)))
+            .filter(|_| {
+                hosts.is_empty() && display.ops.len() >= 32 && matches!(self, Self::Runtime(_))
+            })
             .map(|l| l.clip);
         let layout = frame.resources.layout();
         let mut last = 0;
         for layer in &display.layers {
+            if layout.is_some_and(|p| p.element(layer.instance as usize) != Some(layer.element)) {
+                return Err(Error::Index);
+            }
             if layer.ops < last || layer.ops as usize > display.ops.len() {
                 return Err(Error::Index);
             }

@@ -178,7 +178,8 @@ fn container(data: &[u8], options: Options) -> Result<Container<'_>> {
 
 mod buffers;
 mod meshopt;
-pub use buffers::{Accessor, Resolver, Store};
+use buffers::ResourceSource;
+pub use buffers::{Accessor, BoundedResolver, Resolver, Store};
 
 pub fn read_buffers<'a>(
     data: &'a [u8],
@@ -186,7 +187,12 @@ pub fn read_buffers<'a>(
     resolve: Option<&Resolver<'_>>,
 ) -> Result<Store<'a>> {
     let input = container(data, options)?;
-    Store::new(&input.root, input.bin, options, resolve)
+    Store::new(
+        &input.root,
+        input.bin,
+        options,
+        resolve.map(ResourceSource::Local),
+    )
 }
 mod math;
 mod scene;
@@ -194,12 +200,17 @@ pub use scene::{Instances, Node, Scene, Skin};
 
 pub fn read_scene(data: &[u8], options: Options, resolve: Option<&Resolver<'_>>) -> Result<Scene> {
     let input = container(data, options)?;
-    let mut store = Store::new(&input.root, input.bin, options, resolve)?;
+    let mut store = Store::new(
+        &input.root,
+        input.bin,
+        options,
+        resolve.map(ResourceSource::Local),
+    )?;
     Scene::new(&input.root, &mut store, options)
 }
 mod model;
 mod morph;
-pub use model::encoded_payload;
+pub use model::{encoded_payload, encoded_payload_with_budget};
 mod animation;
 mod image;
 mod skin;

@@ -38,6 +38,7 @@ impl DecodeProfile {
 pub struct Constants<'a> {
     pub(crate) vectors: Vec<loom_vectors::vector::Picture<'a>>,
     strings: Vec<&'a str>,
+    owned_strings: Option<(String, Vec<u32>)>,
     values: Vec<Value>,
     keys: Vec<StringId>,
     shapes: Vec<TableRange>,
@@ -45,8 +46,38 @@ pub struct Constants<'a> {
 }
 
 impl<'a> Constants<'a> {
-    pub fn string(&self, id: StringId) -> Option<&'a str> {
+    pub fn string(&self, id: StringId) -> Option<&str> {
+        if let Some((text, ends)) = &self.owned_strings {
+            let index = id.0 as usize;
+            return text.get(*ends.get(index)? as usize..*ends.get(index + 1)? as usize);
+        }
         self.strings.get(id.0 as usize).copied()
+    }
+
+    pub(crate) fn into_owned(self) -> Constants<'static> {
+        let strings = self.owned_strings.unwrap_or_else(|| {
+            let mut text = String::with_capacity(self.strings.iter().map(|s| s.len()).sum());
+            let mut offsets = Vec::with_capacity(self.strings.len() + 1);
+            offsets.push(0);
+            for string in self.strings {
+                text.push_str(string);
+                offsets.push(text.len() as u32);
+            }
+            (text, offsets)
+        });
+        Constants {
+            vectors: self
+                .vectors
+                .into_iter()
+                .map(|picture| picture.into_owned())
+                .collect(),
+            strings: Vec::new(),
+            owned_strings: Some(strings),
+            values: self.values,
+            keys: self.keys,
+            shapes: self.shapes,
+            records: self.records,
+        }
     }
 
     pub fn list(&self, range: TableRange) -> Option<&[Value]> {

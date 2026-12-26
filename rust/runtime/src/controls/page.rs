@@ -79,6 +79,9 @@ fn read_properties(
             69 => focus.silent = matches!(v, Value::String(s) if values.string(s)? == "none"),
             74 => target.on_drag = p.action,
             117 => control.long_press = p.action,
+            115 => {
+                target.hover_color = matches!(v,Value::String(id) if crate::builtins::color::Color::parse(values.string(id)?).is_some())
+            }
             160 => target.on_hover = p.action,
             171 => target.scrub_hover = p.action.is_some(),
             174 => {
@@ -112,6 +115,7 @@ fn read_properties(
             233 => target.on_rotate = p.action,
             234 => target.on_press = p.action,
             235 => target.on_scroll = p.action,
+            243 => target.swallows_scroll = values.truth(v)?,
             238 => target.yields_to_controls = values.truth(v)?,
             253 => {
                 target.drag_threshold = values
@@ -164,6 +168,8 @@ impl ControlPage {
         if page.element(instances.len()).is_some() || page.element(0) != Some(page.root()) {
             return Err(Error::InvalidReference);
         }
+        let mut swallows = false;
+        let mut hover_questions = 0u8;
         for (index, item) in instances.iter().enumerate() {
             let e = page
                 .element(index)
@@ -220,6 +226,7 @@ impl ControlPage {
                     tree.scroll(e)
                         .map_or([0.; 2], |s| [s.inset_top, s.inset_bottom])
                 };
+                target.insets = insets;
                 target.scroll = Some(ScrollPosition {
                     value: if horizontal { offset.x } else { offset.y },
                     furthest: if horizontal {
@@ -274,6 +281,8 @@ impl ControlPage {
             }
             self.nodes.push(node);
             self.focus.push(focus);
+            swallows |= target.swallows_scroll;
+            hover_questions |= target.hover_mask();
             self.targets.push(target);
             self.rows.push(item.row_index.unwrap_or(n.row));
         }
@@ -344,6 +353,10 @@ impl ControlPage {
             .rebuild(&self.focus, &self.logical, 0, None, false)
             .ok_or(Error::InvalidReference)?;
         self.revision = session.revision();
+        if let Some(root) = self.targets.first_mut() {
+            root.swallows_in_tree = swallows;
+            root.hover_questions = Some(hover_questions);
+        }
         self.ready = true;
         Ok(())
     }
@@ -404,6 +417,31 @@ impl ControlPage {
             .copied()
             .filter(|&i| i != NIL && i as usize > parent)
             .ok_or(Error::InvalidReference)
+    }
+
+    pub fn pin_row(&mut self, row: u32, shift: f64) -> Result<()> {
+        if !self.ready || !shift.is_finite() {
+            return Err(Error::InvalidReference);
+        }
+        let parent = self
+            .nodes
+            .get(row as usize)
+            .and_then(|n| n.parent)
+            .ok_or(Error::InvalidReference)?;
+        let node = &mut self.nodes[parent as usize];
+        let start = node.children.start as usize;
+        let end = start + node.children.count as usize;
+        let edges = &mut self.edges[start..end];
+        let index = edges
+            .iter()
+            .position(|e| e.child == row)
+            .ok_or(Error::InvalidReference)?;
+        edges[index].pinned_shift = Some(shift);
+        edges[index..].rotate_left(1);
+        node.children.count -= 1;
+        node.pinned_children.start = (end - 1) as u32;
+        node.pinned_children.count += 1;
+        Ok(())
     }
 
     pub fn scene(&mut self) -> Option<Scene<'_>> {

@@ -356,3 +356,40 @@ fn testSelectionFollowsAReplacementUntilTheStackIsEmptied() {
     s.insert(5, 0);
     assert_eq!(s.items()[s.selected()], 5)
 }
+
+#[test]
+fn testAnImmediateFadeStopsAtTheTargetEvenIfItWasAlreadyHeadingThere() {
+    for (duration, animated) in [(0., true), (-1., true), (1., false), (f64::NAN, true), (f64::INFINITY, true)] {
+        assert_eq!(fade(1., 0., true, false, || None, 1., true), Fade::Animate { from: 1., to: 0., duration: 1. });
+        assert_eq!(fade(0., 0., true, true, || Some(1.), duration, animated), Fade::Set { opacity: 0., stop: true })
+    }
+}
+#[test]
+fn testAnImmediateFadeChangesTheOpacityAtRest() {
+    assert_eq!(fade(1., 0.5, true, false, || None, 0., true), Fade::Set { opacity: 0.5, stop: false })
+}
+#[test]
+fn testAnAnimatedRequestKeepsAFadeAlreadyShowingItsTarget() {
+    assert_eq!(fade(0., 0., true, true, || Some(0.), 1., true), Fade::Ignore)
+}
+#[test]
+fn testAHeaderLeavesUpwardsUnlessItReturns() {
+    let mut h = HeaderDepartures::default();
+    assert_eq!(h.dismiss(5, 0., 40., true, 0.2, true), Departure::Slide { travel: 40., turn: 1 });
+    assert!(h.keep(5));
+    assert!(!h.completed(5, 1));
+    h.dismiss(5, 0., 40., true, 0.2, true);
+    assert!(h.completed(5, 2))
+}
+#[test]
+fn testAnImmediateHeaderDismissalCancelsAnInFlightDeparture() {
+    let mut h = HeaderDepartures::default();
+    h.dismiss(5, 0., 40., true, 0.2, true);
+    assert_eq!(h.dismiss(5, -40., 40., false, 0.2, true), Departure::Remove { stop: true });
+    assert!(!h.completed(5, 1));
+    assert!(!h.keep(5))
+}
+#[test]
+fn testMoveWithNonFiniteTargetCallsCompletionWithFalse() {
+    assert!(slide(24., f64::NAN, true, true, || unreachable!(), 0.5, true).is_none())
+}

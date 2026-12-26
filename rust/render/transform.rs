@@ -184,6 +184,11 @@ impl Batch<'_> {
                 Command::Group { layer, children } => {
                     let (inside, after) = rest.split_at(children as usize);
                     let layer = match self.list.layers[layer as usize] {
+                        Layer::Composite(bounds) => Layer::Composite(transform.bounds(bounds)),
+                        Layer::Cut { bounds, mode } => Layer::Cut {
+                            bounds: transform.bounds(bounds),
+                            mode,
+                        },
                         Layer::Mask { bounds, content } => Layer::Mask {
                             bounds: transform.bounds(bounds),
                             content,

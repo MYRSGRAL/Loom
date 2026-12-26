@@ -757,6 +757,8 @@ fn swift_case_versions() {
 fn swift_reference() {
     let native = if cfg!(target_os = "linux") {
         include_str!("reference-linux.tsv")
+    } else if cfg!(target_os = "windows") {
+        include_str!("reference-windows.tsv")
     } else {
         ""
     };
@@ -767,6 +769,11 @@ fn swift_reference() {
         (
             include_str!("helpers-linux.tsv"),
             include_str!("library-linux.tsv"),
+        )
+    } else if cfg!(target_os = "windows") {
+        (
+            include_str!("helpers-windows.tsv"),
+            include_str!("library-windows.tsv"),
         )
     } else {
         ("", "")

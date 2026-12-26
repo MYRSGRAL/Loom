@@ -30,3 +30,7 @@ The batch binary and loomc use the same compilation driver. Add --dump to compar
 For standalone fixtures use a plain Swift loomc. When comparing with loomc-telegram, add `--host-modules /path/to/telegram/packages/LoomTelegram/Sources/LoomTelegram/Resources/modules` to mirror the modules registered at startup. This leaves the prelude and host libraries unloaded.
 
 The proof binary also accepts `loom-compile OUTPUT PROFILE MODULES --document TRUST` with a trust level of `app`, `user` or `untrusted`. This compares compiler documents before Metal library embedding. The default runner includes embedding. Use the Swift compiler API as the reference for document mode. The CLI reference includes the library.
+
+For editor and isolated compile-helper comparisons, set `LOOM_SOURCE_MAP=1` and use `--document TRUST`. This mode matches Swift’s `compileWithSourceMap` before unused expressions and actions are stripped. Each successful input also writes a `.map` file with one line per node in node-index order. The three decimal fields give the node index, inclusive UTF-16 start and exclusive UTF-16 end. The public Rust entry point is `compile_with_source_map`.
+
+Inspection also returns `Compiled::document_functions`. Each pure function carries its expression index in this document and its parameter count. Actions identify whether they are asynchronous. Higher-order functions have a distinct entry. The batch comparison writes the ordered entries to `.functions` alongside the source ranges.
