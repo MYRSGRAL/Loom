@@ -65,6 +65,12 @@ def swift_objects(products: Path, module: str) -> list[Path]:
         combined = products / f"{module}{suffix}"
         if combined.is_file():
             return [combined]
+    objlib = sorted(
+        (path for path in (products / f"{module}.objlib").glob("*.o") if path.is_file()),
+        key=lambda path: path.name,
+    )
+    if objlib:
+        return objlib
     return sorted(
         path
         for path in (products / f"{module}.build").glob("*")
@@ -84,20 +90,20 @@ def swift_module_map(products: Path) -> Path:
     maps = sorted(intermediates.glob("GeneratedModuleMaps*/Loom2DAtomics.modulemap"))
     if len(maps) == 1:
         return maps[0]
-    raise ValueError("укажите путь к Loom2DAtomics.modulemap через --swift-module-map")
+    raise ValueError("Specify the path to Loom2DAtomics.modulemap with --swift-module-map")
 
 
 def build_swift(tree: Path, products: Path, module_map: Path | None, build: Path) -> Path:
     if not (tree / "Package.swift").is_file():
-        raise ValueError(f"{tree} не содержит Package.swift Loom")
+        raise ValueError(f"{tree} does not contain Loom's Package.swift")
     module_map = module_map or swift_module_map(products)
     if not module_map.is_file():
-        raise ValueError(f"не найдена карта модулей Swift {module_map}")
+        raise ValueError(f"Swift module map not found: {module_map}")
     objects = []
     for module in SWIFT_MODULES:
         module_objects = swift_objects(products, module)
         if not module_objects:
-            raise ValueError(f"не найдены объекты Swift для {module} в {products}")
+            raise ValueError(f"No Swift objects for {module} in {products}")
         objects.extend(module_objects)
     if sys.platform == "darwin":
         for module in ("LoomAtomic", "LoomCoreAnimationCA", "LoomGlassHosting"):
@@ -107,28 +113,35 @@ def build_swift(tree: Path, products: Path, module_map: Path | None, build: Path
     cache = build / "modules"
     output = build / f"swift-compare{EXECUTABLE_SUFFIX}"
     sources = ["main", "Terrain", "Primitives", "Particles", "Rules", "Rig"]
-    subprocess.run(
-        [
-            os.environ.get("SWIFTC", "swiftc"),
-            "-O",
-            "-whole-module-optimization",
-            "-I",
-            products,
-            *modules,
-            "-package-name",
-            "Loom",
-            "-module-cache-path",
-            cache,
-            "-Xcc",
-            f"-fmodule-map-file={module_map}",
-            *(HERE / "reference" / f"{name}.swift" for name in sources),
-            *objects,
-            "-o",
-            output,
-        ],
-        cwd=tree,
-        check=True,
-    )
+    arguments = [
+        "-O",
+        "-whole-module-optimization",
+        "-I",
+        products,
+        *modules,
+        "-package-name",
+        "Loom",
+        "-module-cache-path",
+        cache,
+        "-Xcc",
+        f"-fmodule-map-file={module_map}",
+        *(HERE / "reference" / f"{name}.swift" for name in sources),
+        *objects,
+        "-o",
+        output,
+    ]
+    compiler = os.environ.get("SWIFTC", "swiftc")
+    if sys.platform == "win32":
+        with tempfile.TemporaryDirectory(dir=build, prefix="swiftc-") as directory:
+            response = Path(directory) / "args.rsp"
+            response.write_text(
+                "".join(subprocess.list2cmdline([str(argument)]) + "\n" for argument in arguments),
+                encoding="utf-8",
+                newline="\n",
+            )
+            subprocess.run([compiler, f"@{response}"], cwd=tree, check=True)
+    else:
+        subprocess.run([compiler, *arguments], cwd=tree, check=True)
     return output
 
 
@@ -138,14 +151,14 @@ def capture(binary: Path, args: list[str], output: BinaryIO, label: str) -> None
     )
     if process.returncode:
         stderr = process.stderr.decode("utf-8", errors="replace").strip()
-        raise ValueError(f"{label} завершился с кодом {process.returncode}\n{stderr}".rstrip())
+        raise ValueError(f"{label} exited with code {process.returncode}\n{stderr}".rstrip())
     output.seek(0)
 
 
 def read_exact(stream: BinaryIO, size: int, label: str) -> bytes:
     data = stream.read(size)
     if len(data) != size:
-        raise ValueError(f"{label}: неожиданный конец потока")
+        raise ValueError(f"{label}: unexpected end of stream")
     return data
 
 
@@ -153,7 +166,7 @@ def read_field(stream: BinaryIO, label: str) -> tuple[str, int] | None:
     name_size, count = HEADER.unpack(read_exact(stream, HEADER.size, label))
     if not name_size:
         if count or stream.read(1):
-            raise ValueError(f"{label}: повреждён конец потока")
+            raise ValueError(f"{label}: invalid end of stream")
         return None
     return read_exact(stream, name_size, label).decode("utf-8"), count
 
@@ -161,7 +174,7 @@ def read_field(stream: BinaryIO, label: str) -> tuple[str, int] | None:
 def compare(swift: BinaryIO, rust: BinaryIO, expected: tuple[str, ...]) -> tuple[int, int]:
     for stream, label in ((swift, "Swift"), (rust, "Rust")):
         if read_exact(stream, 4, label) != b"LTP1":
-            raise ValueError(f"{label}: неверная версия протокола")
+            raise ValueError(f"{label}: invalid protocol version")
     seen: set[str] = set()
     domains: list[str] = []
     total = 0
@@ -171,17 +184,17 @@ def compare(swift: BinaryIO, rust: BinaryIO, expected: tuple[str, ...]) -> tuple
         if left is None and right is None:
             break
         if left is None:
-            raise ValueError(f"в Swift пропущено поле {right}")
+            raise ValueError(f"Missing field in Swift: {right}")
         if right is None:
-            raise ValueError(f"в Rust пропущено поле {left}")
+            raise ValueError(f"Missing field in Rust: {left}")
         name, count = left
         if name != right[0]:
-            raise ValueError(f"ожидалось поле {name} по Swift, получено {right[0]} по Rust")
+            raise ValueError(f"Expected field {name} from Swift, found {right[0]} in Rust")
         if count != right[1]:
-            raise ValueError(f"{name}: длина Swift {count}, Rust {right[1]}")
+            raise ValueError(f"{name}: Swift length {count}, Rust length {right[1]}")
         domain, _, field = name.partition(".")
         if name in seen or domain not in expected or not field:
-            raise ValueError(f"{name}: повторное или недопустимое поле")
+            raise ValueError(f"{name}: duplicate or invalid field")
         if not domains or domain != domains[-1]:
             domains.append(domain)
         seen.add(name)
@@ -200,7 +213,7 @@ def compare(swift: BinaryIO, rust: BinaryIO, expected: tuple[str, ...]) -> tuple
                             f"{name}[{index}]: Swift 0x{swift_word:08x}, Rust 0x{rust_word:08x}"
                         )
     if tuple(domains) != expected:
-        raise ValueError(f"ожидался порядок {', '.join(expected)}, получено {', '.join(domains)}")
+        raise ValueError(f"Expected domain order {', '.join(expected)}, found {', '.join(domains)}")
     return len(seen), total
 
 
@@ -216,34 +229,35 @@ def save_reference(stream: BinaryIO, destination: Path) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Сравнить полные результаты Swift и Rust.")
+    parser = argparse.ArgumentParser(description="Compare complete Swift and Rust results.")
     reference = parser.add_mutually_exclusive_group(required=True)
-    reference.add_argument("--swift", type=Path, help="готовый Swift-драйвер")
+    reference.add_argument("--swift", type=Path, help="path to a prebuilt Swift driver")
     reference.add_argument(
         "--swift-products",
         type=Path,
-        help="каталог объектов Release из той же рабочей копии Loom, собранных с поддержкой "
-        "@testable (например, swift test -c release)",
+        help="directory with release objects from the same Loom checkout, built with @testable support "
+        "(for example, swift test -c release)",
     )
     reference.add_argument(
         "--replay",
         type=Path,
         metavar="PATH",
-        help="повторить сравнение без Swift с тем же --domain. Используйте эталон, полученный "
-        "на той же платформе и с той же версией математической библиотеки (libm). "
-        "После изменения исходников Swift сохраните эталон заново",
+        help="compare a saved Swift stream without running Swift. Use the same --domain, "
+        "platform and math library version (libm). Save a new stream after changing Swift sources",
     )
     parser.add_argument(
-        "--save", type=Path, metavar="PATH", help="сохранить сверенный поток Swift в новый файл"
+        "--save", type=Path, metavar="PATH", help="save a verified Swift stream to a new file"
     )
-    parser.add_argument("--swift-tree", type=Path, help="рабочая копия Loom для сборки Swift")
-    parser.add_argument("--swift-module-map", type=Path, help="путь к Loom2DAtomics.modulemap")
-    parser.add_argument("--rust", type=Path, help="готовый Rust-драйвер")
-    parser.add_argument("--build-dir", type=Path, help="повторно используемый каталог сборки")
-    parser.add_argument("--domain", choices=DOMAINS, help="проверить один домен")
+    parser.add_argument(
+        "--swift-tree", type=Path, help="Loom checkout for building the Swift driver"
+    )
+    parser.add_argument("--swift-module-map", type=Path, help="path to Loom2DAtomics.modulemap")
+    parser.add_argument("--rust", type=Path, help="path to a prebuilt Rust driver")
+    parser.add_argument("--build-dir", type=Path, help="reusable build directory")
+    parser.add_argument("--domain", choices=DOMAINS, help="compare a single domain")
     args = parser.parse_args()
     if args.replay and args.save:
-        parser.error("--save несовместим с --replay")
+        parser.error("--save cannot be combined with --replay")
     domains = (args.domain,) if args.domain else DOMAINS
     selection = ["--domain", args.domain] if args.domain else []
     try:
@@ -280,11 +294,11 @@ def main() -> int:
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(error, file=sys.stderr)
         return 1
-    print(f"Совпали все поля ({fields}) и 32-битные слова ({words})")
+    print(f"Matched all {fields} fields and {words} 32-bit words")
     if args.replay:
-        print(f"Сравнение с файлом Swift {args.replay}")
+        print(f"Compared against the Swift stream in {args.replay}")
     elif args.save:
-        print(f"Эталон Swift сохранён в {args.save}")
+        print(f"Saved the Swift reference stream to {args.save}")
     return 0
 
 
