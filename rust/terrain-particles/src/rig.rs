@@ -236,6 +236,15 @@ impl LocomotionState {
         config: Option<Locomotion>,
         frame: LocomotionFrame,
     ) -> Result<Playback, Error> {
+        self.step_with_sample_interval(config, frame, frame.dt.min(MAX_LOCOMOTION_DT))
+    }
+
+    fn step_with_sample_interval(
+        &mut self,
+        config: Option<Locomotion>,
+        frame: LocomotionFrame,
+        sample_interval: f32,
+    ) -> Result<Playback, Error> {
         if !frame.playback_speed.is_none_or(f32::is_finite) {
             return Err(Error::InvalidData);
         }
@@ -274,7 +283,7 @@ impl LocomotionState {
                 }
             }
             self.previous_frame_position = self.frame_position;
-            self.previous_frame_dt = dt;
+            self.previous_frame_dt = sample_interval;
             measured[1] = 0.0;
             let gain = approach(dt, 10.0);
             let smooth = |measured| add(self.velocity, scale(sub(measured, self.velocity), gain));
@@ -772,6 +781,18 @@ impl Rig {
         Ok(playback)
     }
 
+    pub fn step_locomotion_with_frame_interval(
+        &mut self,
+        config: Option<Locomotion>,
+        frame: LocomotionFrame,
+    ) -> Result<Playback, Error> {
+        let playback = self
+            .locomotion
+            .step_with_sample_interval(config, frame, frame.dt)?;
+        self.locomotion_enabled = config.is_some();
+        Ok(playback)
+    }
+
     pub fn locomotion(&self) -> &LocomotionState {
         &self.locomotion
     }
@@ -880,6 +901,21 @@ impl Rig {
         &mut self,
         probe: Option<&mut dyn FnMut(GroundQuery) -> Option<GroundHit>>,
     ) -> Result<(), Error> {
+        self.finish_frame(probe, false)
+    }
+
+    pub fn finish_allowing_skipped_foot_ik(
+        &mut self,
+        probe: Option<&mut dyn FnMut(GroundQuery) -> Option<GroundHit>>,
+    ) -> Result<(), Error> {
+        self.finish_frame(probe, true)
+    }
+
+    fn finish_frame(
+        &mut self,
+        probe: Option<&mut dyn FnMut(GroundQuery) -> Option<GroundHit>>,
+        allow_skipping_foot_ik: bool,
+    ) -> Result<(), Error> {
         let PreparedFrame {
             frame,
             foot_ik,
@@ -898,16 +934,22 @@ impl Rig {
             match self.solve_feet(ik, frame, inv, probe) {
                 Ok(feet_settled) => settled &= feet_settled,
                 Err(error) => {
-                    if let (Some(local), Some((legs, pelvis_offset, feet_ready))) =
-                        (previous_local, previous_feet)
-                    {
-                        self.pose.local = local;
-                        self.pose.compose(0..self.pose.local.len());
-                        self.legs = legs;
-                        self.pelvis_offset = pelvis_offset;
-                        self.feet_ready = feet_ready;
+                    let Some((legs, pelvis_offset, feet_ready)) = previous_feet else {
+                        return Err(error);
+                    };
+                    self.legs = legs;
+                    self.pelvis_offset = pelvis_offset;
+                    self.feet_ready = feet_ready;
+                    if !allow_skipping_foot_ik {
+                        if let Some(local) = previous_local {
+                            self.pose.local = local;
+                            self.pose.compose(0..self.pose.local.len());
+                        }
+                        return Err(error);
                     }
-                    return Err(error);
+                    for leg in &mut self.legs {
+                        leg.state.landed = None;
+                    }
                 }
             }
         }

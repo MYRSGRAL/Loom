@@ -242,7 +242,7 @@ impl BoundRig {
             APPLY if output.len() == self.pose_output_count() => {
                 self.prepare(input)?;
                 self.pending_hits = None;
-                self.rig.finish(None).ok()?;
+                self.rig.finish_allowing_skipped_foot_ik(None).ok()?;
                 self.write_pose(output);
                 Some(())
             }
@@ -272,7 +272,7 @@ impl BoundRig {
         input.empty()?;
         let playback = self
             .rig
-            .step_locomotion(enabled.then_some(config), frame)
+            .step_locomotion_with_frame_interval(enabled.then_some(config), frame)
             .ok()?;
         let state = self.rig.locomotion();
         output[0..3].copy_from_slice(&playback_words(playback));
@@ -377,7 +377,9 @@ impl BoundRig {
         }
         self.pending_hits = None;
         let mut hits = hits.into_iter().take(count);
-        self.rig.finish(Some(&mut |_| hits.next().flatten())).ok()?;
+        self.rig
+            .finish_allowing_skipped_foot_ik(Some(&mut |_| hits.next().flatten()))
+            .ok()?;
         self.write_pose(output);
         Some(())
     }
@@ -546,8 +548,8 @@ mod tests {
         words.extend(frame.scene_wind.map(f32::to_bits));
         words.push(1);
         words.extend(frame.look_target.unwrap().map(f32::to_bits));
-        words.push(1);
-        let ik = frame.foot_ik.unwrap();
+        words.push(u32::from(frame.foot_ik.is_some()));
+        let ik = frame.foot_ik.unwrap_or_default();
         words.extend([ik.weight, ik.max_step].map(f32::to_bits));
         words.extend([
             u32::from(ik.align),
@@ -677,5 +679,86 @@ mod tests {
         assert_eq!(&bindings[..5], &[1, 0, 1, 4, 1]);
         assert!(object_fill(id, REBIND, &input, &mut []));
         assert!(crate::free(id));
+    }
+
+    #[test]
+    fn singular_rig_foot_ik_preserves_look_and_spring_results() {
+        let sampled = make(MAKE, &binding()).id;
+        let no_feet = make(MAKE, &binding()).id;
+        let mut instance = rig_math::IDENTITY_MATRIX;
+        instance[0][0] = 0.0;
+        let mut frame = PoseFrame {
+            instance,
+            dt: 1.0 / 60.0,
+            foot_ik: Some(FootIk::default()),
+            look: Some(LookAt::default()),
+            look_target: Some([1.25, 0.75, 2.0]),
+            ..PoseFrame::default()
+        };
+        let mut queries = [0; 1 + MAX_FEET * 4];
+        assert!(object_fill(
+            sampled,
+            PREPARE,
+            &frame_words(frame),
+            &mut queries
+        ));
+        assert_eq!(queries[0], 1);
+        let hit = [1, 0.2_f32.to_bits(), 0, 1.0_f32.to_bits(), 0];
+        let mut actual = [0; POSE_HEADER + MAX_FEET * LEG_WORDS + 5 * 7 + 4 + 6];
+        assert!(object_fill(sampled, FINISH, &hit, &mut actual));
+
+        frame.foot_ik = None;
+        let mut expected = [0; POSE_HEADER + MAX_FEET * LEG_WORDS + 5 * 7 + 4 + 6];
+        assert!(object_fill(
+            no_feet,
+            APPLY,
+            &frame_words(frame),
+            &mut expected
+        ));
+        assert_eq!(actual, expected);
+        assert_eq!(actual[4], 1.0_f32.to_bits());
+        assert_eq!(actual[POSE_HEADER + MAX_FEET * LEG_WORDS + 5 * 7 + 3], 1);
+        assert!(crate::free(sampled));
+        assert!(crate::free(no_feet));
+    }
+
+    #[test]
+    fn walk_only_rig_measures_motion_over_the_previous_frame_interval() {
+        let frame_step = 1.0 / 60.0;
+        for (long_step, expected_speed) in [
+            (2.0, 3.0 * rig_math::approach(frame_step, 10.0)),
+            (f32::MAX, 0.0),
+        ] {
+            let id = make(MAKE, &binding()).id;
+            let mut output = [0; 12];
+            for (x, dt) in [
+                (0.0, frame_step),
+                (0.0, frame_step),
+                (6.0, long_step),
+                (6.0, frame_step),
+            ] {
+                let mut words = vec![
+                    1,
+                    1.2_f32.to_bits(),
+                    2.8_f32.to_bits(),
+                    1.0_f32.to_bits(),
+                    0,
+                    10.0_f32.to_bits(),
+                ];
+                words.extend([x, 0.0, 0.0].map(f32::to_bits));
+                words.extend(
+                    rig_math::IDENTITY_MATRIX
+                        .into_iter()
+                        .flatten()
+                        .map(f32::to_bits),
+                );
+                words.extend([dt.to_bits(), 1, NONE, 1.0_f32.to_bits(), NONE, 0]);
+                assert!(object_fill(id, LOCOMOTION, &words, &mut output));
+            }
+            assert_eq!(output[6], expected_speed.to_bits());
+            assert_eq!(output[0], if long_step == 2.0 { 3 } else { 2 });
+            assert_eq!(output[2], 0);
+            assert!(crate::free(id));
+        }
     }
 }

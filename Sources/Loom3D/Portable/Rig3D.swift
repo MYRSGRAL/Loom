@@ -353,7 +353,7 @@ final class CharacterRig3D {
         spec = next
         if rebind {
             boundAsset = nil
-        } else if springsChanged, let object {
+        } else if springsChanged, boundAsset != nil, let object {
             var input: [UInt32] = []
             for source in springSources { input.append(spring: next.springs[source]) }
             var output: [UInt32] = []
@@ -366,7 +366,7 @@ final class CharacterRig3D {
     func bind(_ asset: Model3DAsset) {
         let id = ObjectIdentifier(asset)
         guard boundAsset != id else { return }
-        boundAsset = id
+        boundAsset = nil
         legs = []
         chains = []
         springSources = []
@@ -437,22 +437,23 @@ final class CharacterRig3D {
         } else {
             object = Loom3DBridge.make(RigWire.Operation.make.rawValue, input)
         }
-        guard let object else {
+        guard let object, readBindings(object) else {
+            self.object = nil
             legs = []
             active = false
             return
         }
-        readBindings(object)
         pelvisOffset = 0
         springClock = 0
         let poseWords = RigWire.poseHeader + RigSpec.maxFeet * RigWire.legWords + joints.count * 7
         poseOutput = [UInt32](repeating: 0, count: poseWords + chains.reduce(0) { $0 + 4 + $1.axes.count * 6 })
         poseInput.reserveCapacity(38 + joints.count * 10)
+        boundAsset = id
     }
 
-    private func readBindings(_ object: LoomBridgeObject) {
+    private func readBindings(_ object: LoomBridgeObject) -> Bool {
         var output = [UInt32](repeating: 0, count: 1 + RigSpec.maxChains * RigWire.bindingWords)
-        guard Loom3DBridge.fill(object, RigWire.Operation.bindings.rawValue, [], into: &output) else { return }
+        guard Loom3DBridge.fill(object, RigWire.Operation.bindings.rawValue, [], into: &output) else { return false }
         for index in 0 ..< Int(output[0]) {
             let start = 1 + index * RigWire.bindingWords
             let source = springSources[Int(output[start])]
@@ -467,13 +468,14 @@ final class CharacterRig3D {
             chain.joints.append(Int(output[start + 2]))
             chains.append(chain)
         }
+        return true
     }
 
     func step(node: RigNode3D, player: AnimationPlayer3D, dt: Float, docClip: String?) {
         bind(player.asset)
         instance = node.instance
-        pendingDt += dt
         if let object {
+            pendingDt += dt
             stepLocomotion(object, node: node, player: player, dt: dt, docClip: docClip)
         }
         player.markPoseDirty()

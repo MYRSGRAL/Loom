@@ -126,6 +126,23 @@ struct RandomRig3D {
 }
 
 final class RigPoseTests: XCTestCase {
+    private func payload(_ joints: [ModelPreviewPayload.Joint]) -> ModelPreviewPayload {
+        let mesh = ModelPreviewPayload.Mesh(positions: [0, 0, 0, 1, 0, 0, 0, 1, 0], normals: [], texcoords: [], indices: [0, 1, 2], material: -1)
+        return .init(meshes: [mesh], materials: [], textures: [], skeleton: .init(joints: joints),
+                     animations: [.init(name: "walk", duration: 1, tracks: [])])
+    }
+
+    private func fixtureAsset() throws -> Model3DAsset {
+        try Model3DAsset(id: "rig-edges", payload: payload([
+            .init(name: "hips", parentIndex: -1),
+            .init(name: "thigh", parentIndex: 0, bindTranslation: F3(0, 1, 0)),
+            .init(name: "shin", parentIndex: 1, bindTranslation: F3(0, -0.5, 0.125)),
+            .init(name: "foot", parentIndex: 2, bindTranslation: F3(0, -0.5, -0.125)),
+            .init(name: "head", parentIndex: 0, bindTranslation: F3(0, 1.5, 0)),
+            .init(name: "scarf", parentIndex: 4, bindTranslation: F3(0, 0, -0.25)),
+        ]))
+    }
+
     private func bits(_ matrices: [M4]) -> [UInt32] {
         matrices.flatMap { m in (0 ..< 16).map { m[$0 / 4][$0 % 4].bitPattern } }
     }
@@ -198,6 +215,79 @@ final class RigPoseTests: XCTestCase {
             let joints = parents.enumerated().map { ModelPreviewPayload.Joint(name: "j\($0.offset)", parentIndex: $0.element) }
             let mesh = ModelPreviewPayload.Mesh(positions: [0, 0, 0, 1, 0, 0, 0, 1, 0], normals: [], texcoords: [], indices: [0, 1, 2], material: -1)
             XCTAssertThrowsError(try Model3DAsset(id: "bad", payload: .init(meshes: [mesh], materials: [], textures: [], skeleton: .init(joints: joints))), "\(parents)")
+        }
+    }
+
+    func testSpringUpdateWaitsForPendingRebind() throws {
+        let asset = try fixtureAsset()
+        var spec = RigSpec(springs: [.init(joints: ["head", "scarf"]), .init(joints: ["thigh", "shin"])])
+        let rig = CharacterRig3D(spec: spec)
+        rig.bind(asset)
+        XCTAssertEqual(rig.chains.count, 2)
+
+        spec.springs.removeLast()
+        rig.update(spec: spec)
+        spec.springs[0].damping = 0.8
+        rig.update(spec: spec)
+        rig.bind(asset)
+
+        XCTAssertEqual(rig.chains.count, 1)
+        XCTAssertEqual(try XCTUnwrap(rig.chains.first).spec.damping, 0.8)
+    }
+
+    func testRigRetriesBindingTheSameAssetAfterRefusal() throws {
+        let asset = try fixtureAsset()
+        var spec = RigSpec(springs: [.init(joints: ["head", "scarf"], damping: 2)])
+        let rig = CharacterRig3D(spec: spec)
+        rig.bind(asset)
+        XCTAssertTrue(rig.chains.isEmpty)
+
+        spec.springs[0].damping = 0.4
+        rig.update(spec: spec)
+        rig.bind(asset)
+
+        XCTAssertEqual(rig.chains.count, 1)
+        XCTAssertEqual(try XCTUnwrap(rig.chains.first).spec.damping, 0.4)
+    }
+
+    func testSingularRigWithNonzeroGroundKeepsLookAndSprings() throws {
+        let asset = try fixtureAsset()
+        let player = AnimationPlayer3D(asset: asset)
+        let target = F3(1, 1, 2)
+        let rig = CharacterRig3D(spec: RigSpec(footIK: .init(feet: ["foot"]),
+                                               lookAt: .init(point: target, joints: ["head"], smoothing: 0),
+                                               springs: [.init(joints: ["head", "scarf"])]))
+        rig.lookTarget = target
+        var probes = 0
+        rig.probe = { _, _, _, _ in
+            probes += 1
+            return .init(height: 0.2, normal: F3(0, 1, 0))
+        }
+        let instance = M3D.tqs(.zero, RigMath.identity, F3(0, 1, 1))
+        rig.step(node: .init(instance: instance, position: .zero), player: player, dt: 1 / 60, docClip: nil)
+
+        let head = try XCTUnwrap(asset.skeleton?.jointIndex(named: "head"))
+        player.localR[head] = simd_quatf(angle: 0.5, axis: F3(0, 1, 0)).vector
+        let animatedRotation = player.localR[head]
+        player.composeGlobals()
+        rig.apply(to: player)
+
+        XCTAssertEqual(probes, 1)
+        XCTAssertEqual(player.localT[0], .zero)
+        XCTAssertNotEqual(player.localR[head], animatedRotation)
+        XCTAssertEqual(try XCTUnwrap(rig.chains.first).tails.count, 1)
+        XCTAssertTrue(player.globalPose.allSatisfy { matrix in
+            (0 ..< 16).allSatisfy { matrix[$0 / 4][$0 % 4].isFinite }
+        })
+    }
+
+    func testPayloadRefusesMoreThan65535JointsEvenWithRaisedTrustLimit() {
+        let count = Int(UInt16.max) + 1
+        var limits = ModelPreviewLimits.standard
+        limits.maxJoints = count
+        let joints = [ModelPreviewPayload.Joint](repeating: .init(name: "root", parentIndex: -1), count: count)
+        XCTAssertThrowsError(try Model3DAsset(id: "too-many-joints", payload: payload(joints), limits: limits)) {
+            XCTAssertEqual($0 as? ModelPreviewPayloadError, .limitExceeded)
         }
     }
 }
