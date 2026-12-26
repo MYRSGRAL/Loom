@@ -55,6 +55,46 @@ final class SceneParticles3DTests: XCTestCase {
         return still + ".position([\(x - centre.x), \(y - centre.y), 0])"
     }
 
+    func testParticleDiagnosticsWorkForAnEmptyEmitter() {
+        let system = ParticlesGPU(ParticlesSpec3D(nil), count: 0, centre: .zero, windVelocity: .zero, heights: nil)
+        let flight = ParticleFlight3D(system, heights: nil, time: 0, eye: F3(0, 0, 10), right: F3(1, 0, 0), up: F3(0, 1, 0))
+        let particle = flight.particle(0)
+        XCTAssertEqual(particle.hash, 0xb0354bb3)
+        XCTAssertEqual(particle.life, 2)
+        XCTAssertEqual(flight.position(particle, at: particle.age), particle.start)
+        XCTAssertEqual(flight.count, 0)
+        flight.forEachCard(0) { _ in XCTFail("An empty emitter returned a card") }
+    }
+
+    func testAnOutlierInTransformedTerrainDoesNotEraseParticleCollisions() throws {
+        let side = ParticleHeights3D.side
+        let record = LoomRecord(["size": .list([.int(side), .int(side)])])
+        let terrain = TerrainInstance(TerrainAsset(.record(record), record, trust: .app))
+        let scale: Float = 0x1p44
+        var samples = [Float](repeating: 1.5 / scale, count: (side + 1) * (side + 1))
+        for index in [0, 1, side + 1, side + 2] { samples[index] = 1024 }
+        terrain.grid.useHeights(samples)
+        let node = Node3D(Element(node: 0, kind: .rect, scope: .empty))
+        node.kind = .terrain
+        node.terrain = terrain
+        node.size = F3(1, scale, 1)
+        let model = Scene3DModel()
+        model.terrains = [node]
+        let corner = (1 - Float(side)) / 2
+        XCTAssertGreaterThan(try XCTUnwrap(model.terrainSurface(node, x: corner, z: corner)).point.y, 1e15)
+
+        let heights = ParticleHeights3D()
+        XCTAssertTrue(heights.rebuild(scene: model, center: .zero, cell: 1))
+        XCTAssertEqual(heights.height(corner, corner), 0)
+        XCTAssertEqual(heights.height(0, 0), 1.5)
+        let spec = ParticlesSpec3D(.record(LoomRecord(["count": .int(1), "area": .double(0.1), "life": .int(2), "velocity": .int(-2), "collide": .bool(true)])))
+        let system = ParticlesGPU(spec, count: 1, centre: F3(0, 2, 0), windVelocity: .zero, heights: heights)
+        let flight = ParticleFlight3D(system, heights: heights, time: 0.75, eye: F3(0, 0, 10), right: F3(1, 0, 0), up: F3(0, 1, 0))
+        let particle = flight.particle(0)
+        XCTAssertLessThan(try XCTUnwrap(flight.landing(particle)), particle.age)
+        flight.forEachCard(0) { _ in XCTFail("A particle remained visible after landing") }
+    }
+
     func testAParticleIsDrawnAtItsPlaceInItsSizeAndColor() throws {
         let stage = try Stage(scene(try placed(0.5, 0.5)))
         XCTAssertTrue(stage.draw())

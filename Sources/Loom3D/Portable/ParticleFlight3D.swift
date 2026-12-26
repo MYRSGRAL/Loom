@@ -142,16 +142,18 @@ struct ParticleFlight3D {
         var landing: Float?
     }
 
-    private func fill(_ op: UInt32, _ index: Int, extra: [UInt32] = [], into result: inout [UInt32]) -> Bool {
+    private func fill(_ op: UInt32, _ index: Int, diagnostic: Bool = false, extra: [UInt32] = [], into result: inout [UInt32]) -> Bool {
+        guard (0..<ParticlesSpec3D.maxCount).contains(index) else { return false }
         var words = input
-        words[11] = UInt32(truncatingIfNeeded: index)
+        words[11] = UInt32(index)
+        if diagnostic { words[words.count - 3] = max(system.counts.y, UInt32(index + 1)) }
         words.append(contentsOf: extra)
         return Loom3DBridge.fill(op, words, heights?.heights ?? [], into: &result)
     }
 
     func particle(_ index: Int) -> Particle {
         var result = [UInt32](repeating: 0, count: 10)
-        _ = fill(202, index, into: &result)
+        _ = fill(202, index, diagnostic: true, into: &result)
         return Particle(hash: result[0], life: Float(bitPattern: result[1]), age: Float(bitPattern: result[2]),
                         start: result.particleVector(3), velocity: result.particleVector(6), phase: Float(bitPattern: result[9]), landing: nil)
     }
@@ -163,7 +165,7 @@ struct ParticleFlight3D {
         words.append(particle.phase.bitPattern)
         words.append(age.bitPattern)
         var result = [UInt32](repeating: 0, count: 7)
-        if !fill(208, 0, extra: words, into: &result) { result[0] = Float(-1).bitPattern }
+        if !fill(208, 0, diagnostic: true, extra: words, into: &result) { result[0] = Float(-1).bitPattern }
         return result
     }
 

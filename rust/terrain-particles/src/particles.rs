@@ -107,8 +107,10 @@ impl Grid {
         self.validate()?;
         let mut samples: [f32; HEIGHT_COUNT] =
             samples.try_into().map_err(|_| Error::InvalidDimensions)?;
-        if !samples.iter().all(|height| valid_height(*height)) {
-            return Err(Error::InvalidData);
+        for height in &mut samples {
+            if !valid_height(*height) {
+                *height = 0.0;
+            }
         }
         self.apply_obstacles(&mut samples, obstacles);
         Ok(samples)
@@ -1414,6 +1416,41 @@ mod tests {
         assert!(!heights.update([0.0; 2], 24.0, 1.1, |_, _| Some(2.0), &[])?);
         assert_eq!(heights.grid().origin, [-24.0; 2]);
         assert_eq!(heights.height(0.0, 0.0)?, 1.0);
+        Ok(())
+    }
+
+    #[test]
+    fn rebuild_samples_keeps_an_unrelated_bad_cell_from_erasing_collisions() -> Result<(), Error> {
+        let grid = Grid::centered([0.0; 2], 1.0)?;
+        let mut samples = [1.5; HEIGHT_COUNT];
+        samples[0] = 1e16;
+        let heights = grid.rebuild_samples(&samples, [])?;
+        samples[0] = 0.0;
+        assert_eq!(heights, samples);
+        let spec = Spec {
+            count: 1,
+            area: [0.1; 3],
+            velocity_low: [0.0, -2.0, 0.0],
+            velocity_high: [0.0, -2.0, 0.0],
+            collide: true,
+            ..Spec::default()
+        };
+        let systems = [System::prepare(
+            &spec,
+            [0.0, 2.0, 0.0],
+            [0.0; 3],
+            Some(grid),
+        )?];
+        let frame = Frame {
+            time: 0.75,
+            ..Frame::default()
+        };
+        let batch = Batch::new(&systems, &frame, Some(&heights))?;
+        let state = batch.state(0)?;
+        assert!(state.landing.is_some_and(|age| age < state.age));
+        let mut cards = Vec::new();
+        batch.step_range(0..1, &mut cards)?;
+        assert!(cards.is_empty());
         Ok(())
     }
 
