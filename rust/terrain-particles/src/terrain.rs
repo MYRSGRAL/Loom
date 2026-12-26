@@ -1,4 +1,5 @@
 use crate::Error;
+use std::cell::Cell;
 use std::ops::{Range, RangeInclusive};
 
 pub const CHUNK_SIDE: usize = 32;
@@ -231,6 +232,7 @@ pub struct Grid<'a> {
     pub(crate) step: f32,
     pub(crate) blocks: bool,
     pub(crate) heights: &'a [f32],
+    pub(crate) heights_validated: bool,
     pub(crate) origin: [f32; 2],
     stops: [RgbStop; MAX_COLOR_STOPS],
     stop_count: usize,
@@ -245,6 +247,15 @@ pub struct Surface {
 
 impl<'a> Grid<'a> {
     pub fn new(params: GridParams<'_>, heights: &'a [f32]) -> Result<Self, Error> {
+        let mut grid = Self::borrow_samples(params, heights)?;
+        if !heights_valid(heights) {
+            return Err(Error::InvalidData);
+        }
+        grid.heights_validated = true;
+        Ok(grid)
+    }
+
+    pub fn borrow_samples(params: GridParams<'_>, heights: &'a [f32]) -> Result<Self, Error> {
         params.validate(heights.len())?;
         if params.stops.len() > MAX_COLOR_STOPS
             || params
@@ -255,9 +266,6 @@ impl<'a> Grid<'a> {
                 .stops
                 .windows(2)
                 .any(|pair| pair[0].height >= pair[1].height)
-            || !heights.iter().fold(true, |valid, height| {
-                valid & (height.abs() <= MAX_ELEVATION)
-            })
         {
             return Err(Error::InvalidData);
         }
@@ -275,6 +283,7 @@ impl<'a> Grid<'a> {
             step: params.step,
             blocks: params.blocks,
             heights,
+            heights_validated: false,
             origin: params.origin(),
             stops,
             stop_count: params.stops.len(),
@@ -295,7 +304,9 @@ impl<'a> Grid<'a> {
     }
 
     pub fn raw(&self, x: usize, z: usize) -> Option<f32> {
-        (x <= self.width && z <= self.depth).then(|| self.heights[z * (self.width + 1) + x])
+        (x <= self.width && z <= self.depth)
+            .then(|| self.heights[z * (self.width + 1) + x])
+            .filter(|height| height.abs() <= MAX_ELEVATION)
     }
 
     pub fn sample(&self, x: usize, z: usize) -> Option<f32> {
@@ -404,28 +415,32 @@ impl<'a> Grid<'a> {
             (v as usize).min(self.depth - 1),
         );
         let (u, v) = (u - i as f32, v - j as f32);
-        let row = self.width + 1;
-        let index = j * row + i;
-        let a = self.heights[index];
+        let a = self.raw(i, j)?;
         if self.blocks {
             return Some(Surface {
                 height: self.elevation(a),
                 normal: [0.0, 1.0, 0.0],
             });
         }
-        let (b, c) = (self.heights[index + 1], self.heights[index + row]);
+        let (b, c) = (self.raw(i + 1, j)?, self.raw(i, j + 1)?);
         if u + v <= 1.0 {
             return Some(Surface {
                 height: a + (b - a) * u + (c - a) * v,
                 normal: normalize([a - b, self.cell, a - c]),
             });
         }
-        let d = self.heights[index + row + 1];
+        let d = self.raw(i + 1, j + 1)?;
         Some(Surface {
             height: d + (c - d) * (1.0 - u) + (b - d) * (1.0 - v),
             normal: normalize([c - d, self.cell, b - d]),
         })
     }
+}
+
+pub(crate) fn heights_valid(heights: &[f32]) -> bool {
+    heights.iter().fold(true, |valid, height| {
+        valid & (height.abs() <= MAX_ELEVATION)
+    })
 }
 
 fn rgb(color: u32) -> [f32; 3] {
@@ -463,7 +478,43 @@ pub fn sculpt(
     brush: Brush,
     dirty: &mut Vec<usize>,
 ) -> Result<(), Error> {
-    params.validate(heights.len())?;
+    let heights = Cell::from_mut(heights).as_slice_of_cells();
+    sculpt_with(
+        params,
+        heights.len(),
+        brush,
+        dirty,
+        |index| heights[index].get(),
+        |index, height| heights[index].set(height),
+    )
+}
+
+pub fn sculpt_changes(
+    params: GridParams<'_>,
+    heights: &[f32],
+    brush: Brush,
+    dirty: &mut Vec<usize>,
+    edit: impl FnMut(usize, f32),
+) -> Result<(), Error> {
+    sculpt_with(
+        params,
+        heights.len(),
+        brush,
+        dirty,
+        |index| heights[index],
+        edit,
+    )
+}
+
+fn sculpt_with(
+    params: GridParams<'_>,
+    count: usize,
+    brush: Brush,
+    dirty: &mut Vec<usize>,
+    mut read: impl FnMut(usize) -> f32,
+    mut edit: impl FnMut(usize, f32),
+) -> Result<(), Error> {
+    params.validate(count)?;
     dirty.clear();
     if !brush.center.into_iter().all(f32::is_finite)
         || !brush.radius.is_finite()
@@ -520,8 +571,8 @@ pub fn sculpt(
         let row = j * (params.width + 1);
         let mut run: Option<(usize, usize)> = None;
         for i in xs.clone() {
-            let height = &mut heights[row + i];
-            let old = *height;
+            let index = row + i;
+            let old = read(index);
             let elevation = if params.blocks {
                 quantize(old, params.step) * params.step
             } else {
@@ -539,7 +590,7 @@ pub fn sculpt(
             if old == new || !new.is_finite() {
                 continue;
             }
-            *height = new;
+            edit(index, new);
             if params.blocks && quantize(old, params.step) == quantize(new, params.step) {
                 continue;
             }

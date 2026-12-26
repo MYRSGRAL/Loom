@@ -1,6 +1,10 @@
 #![allow(unsafe_code)]
 
-use crate::{DONE, FAILED, FAILED_ANSWER, LoomBridgeAnswer, REFUSED, find, free, read, spelling};
+use crate::{
+    DONE, FAILED, FAILED_ANSWER, LoomBridgeAnswer, REFUSED, find, free, read, spelling,
+    terrain_particles as scene,
+};
+use scene::rules::{self, LoomParticleArea, LoomParticlePoint};
 use std::{
     mem::forget,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -116,6 +120,153 @@ extern "C" fn loom_bridge_free(id: u64) -> bool {
 #[unsafe(no_mangle)]
 extern "C" fn loom_spelling_words(text: *const u16, length: usize) -> LoomBridgeAnswer {
     guard(FAILED_ANSWER, || lend(text, length, spelling::words))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn loom_3d_fill(
+    op: u32,
+    input: *const u32,
+    count: usize,
+    samples: *const f32,
+    sample_count: usize,
+    output: *mut u32,
+    length: usize,
+) -> u32 {
+    fill_from_two(
+        (input, count),
+        (samples, sample_count),
+        (output, length),
+        |input, samples, output| scene::fill(op, input, samples, output),
+    )
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn loom_3d_heights(
+    op: u32,
+    input: *const u32,
+    count: usize,
+    output: *mut f32,
+    length: usize,
+) -> u32 {
+    fill(input, count, output, length, |input, output| {
+        scene::terrain::fill_floats(op, input, output)
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn loom_3d_words(
+    op: u32,
+    input: *const u32,
+    count: usize,
+    samples: *const f32,
+    sample_count: usize,
+    original: *const f32,
+    original_count: usize,
+) -> LoomBridgeAnswer {
+    guard(FAILED_ANSWER, || {
+        lend(input, count, |input| {
+            lend(samples, sample_count, |samples| {
+                lend(original, original_count, |original| {
+                    scene::words(op, input, samples, original)
+                })
+            })
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn loom_3d_voxels(
+    input: *const u32,
+    count: usize,
+    bytes: *const u8,
+    length: usize,
+) -> LoomBridgeAnswer {
+    guard(FAILED_ANSWER, || {
+        lend(input, count, |input| {
+            lend(bytes, length, |bytes| scene::voxels(input, bytes))
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn loom_3d_make(op: u32, input: *const u32, count: usize) -> LoomBridgeAnswer {
+    guard(FAILED_ANSWER, || {
+        lend(input, count, |input| scene::make(op, input))
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn loom_3d_object_fill(
+    id: u64,
+    op: u32,
+    input: *const u32,
+    count: usize,
+    output: *mut u32,
+    length: usize,
+) -> u32 {
+    fill(input, count, output, length, |input, output| {
+        scene::rig::object_fill(id, op, input, output)
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn loom_particle_rules(
+    op: u32,
+    input: *const f64,
+    count: usize,
+    output: *mut f64,
+    length: usize,
+) -> u32 {
+    fill(input, count, output, length, |input, output| {
+        scene::rules::fill(op, input, output)
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn loom_particle_seed(bytes: *const u8, count: usize) -> u64 {
+    guard(0, || lend(bytes, count, |data| data.map_or(0, rules::seed)))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn loom_particle_area(
+    width: f64,
+    height: f64,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+) -> LoomParticleArea {
+    guard(LoomParticleArea::default(), || {
+        rules::area(width, height, x, y, w, h)
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn loom_particle_circle(
+    x: f64,
+    y: f64,
+    width: f64,
+    angle: f64,
+    fraction: f64,
+) -> LoomParticlePoint {
+    guard(LoomParticlePoint::default(), || {
+        rules::circle(x, y, width, angle, fraction)
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn loom_particle_rate_scale(live: f64, limit: f64, single: bool) -> f64 {
+    guard(1.0, || rules::rate_scale(live, limit, single))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn loom_particle_fraction(start: f64, end: f64, progress: f64, single: bool) -> f64 {
+    guard(0.0, || rules::fraction(start, end, progress, single))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn loom_particle_radians(degrees: f64) -> f64 {
+    guard(0.0, || rules::radians(degrees))
 }
 
 #[cfg(test)]
@@ -253,8 +404,54 @@ mod tests {
         let empty = loom_spelling_words(without_provenance(2), 0);
         assert_eq!((empty.length, empty.state), (0, DONE));
         assert!(!loom_bridge_read(empty.id, null_mut(), 0));
-        assert!(loom_bridge_read(empty.id, 1 as *mut u8, 0));
+        assert!(loom_bridge_read(empty.id, std::ptr::dangling_mut(), 0));
         assert!(loom_bridge_free(empty.id));
+    }
+
+    #[test]
+    fn mesh_bytes_use_the_shared_lifetime_and_an_exact_read() {
+        let empty = std::ptr::dangling();
+        let answer = loom_3d_words(100, std::ptr::dangling(), 0, empty, 0, empty, 0);
+        assert_eq!(answer.state, DONE);
+        assert_eq!(answer.length, 4 * (8 + 24 * 5 + 36));
+        let mut bytes = vec![7; answer.length];
+        assert!(!loom_bridge_read(
+            answer.id,
+            bytes.as_mut_ptr(),
+            answer.length - 1
+        ));
+        assert!(!loom_bridge_read(answer.id, null_mut(), answer.length));
+        assert!(bytes.iter().all(|&byte| byte == 7));
+        assert!(loom_bridge_read(answer.id, bytes.as_mut_ptr(), bytes.len()));
+        assert_eq!(bytes[..8], [24, 0, 0, 0, 36, 0, 0, 0]);
+        assert!(loom_bridge_free(answer.id));
+        assert!(!loom_bridge_free(answer.id));
+        assert!(!loom_bridge_read(
+            answer.id,
+            bytes.as_mut_ptr(),
+            bytes.len()
+        ));
+    }
+
+    #[test]
+    fn invalid_scene_inputs_are_refused_without_a_handle() {
+        let empty = std::ptr::dangling();
+        for answer in [
+            loom_3d_words(100, null(), 1, empty, 0, empty, 0),
+            loom_3d_words(100, std::ptr::dangling(), 0, empty, 0, null(), 1),
+            loom_3d_words(u32::MAX, std::ptr::dangling(), 0, empty, 0, empty, 0),
+            loom_3d_voxels([1, 2].as_ptr(), 2, null(), 1),
+            loom_3d_make(300, null(), 0),
+        ] {
+            assert_eq!((answer.state, answer.id, answer.length), (REFUSED, 0, 0));
+        }
+        let mut result = [7; 4];
+        let out = result.as_mut_ptr();
+        assert_eq!(
+            loom_3d_fill(200, [0; 11].as_ptr(), 11, out.cast(), 1, out, 4),
+            REFUSED
+        );
+        assert_eq!(result, [7; 4]);
     }
 
     #[test]

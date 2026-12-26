@@ -3244,6 +3244,7 @@ name = "loom-bridge"
 version = "0.1.0"
 dependencies = [
  "loom-spelling",
+ "loom-terrain-particles",
 ]
 
 [[package]]
@@ -3333,6 +3334,10 @@ version = "0.1.0"
 
 [[package]]
 name = "loom-strings"
+version = "0.1.0"
+
+[[package]]
+name = "loom-terrain-particles"
 version = "0.1.0"
 
 [[package]]

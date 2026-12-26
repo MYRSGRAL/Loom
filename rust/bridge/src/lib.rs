@@ -2,6 +2,7 @@
 
 mod border;
 mod spelling;
+mod terrain_particles;
 
 use std::{
     any::Any,
