@@ -4,6 +4,7 @@ use std::ops::Range;
 
 const SPRING_STEP: f32 = 1.0 / 120.0;
 const MAX_SPRING_STEPS: usize = 8;
+const MAX_LOCOMOTION_DT: f32 = 1.0;
 
 #[derive(Clone, Copy, Debug)]
 pub struct LocalPose {
@@ -24,9 +25,10 @@ impl Default for LocalPose {
 
 impl LocalPose {
     fn valid(self) -> bool {
+        let [x, y, z, w] = self.rotation;
         finite(self.translation)
             && finite(self.scale)
-            && finite(self.rotation)
+            && (x * x + y * y + z * z + w * w).is_finite()
             && self
                 .rotation
                 .iter()
@@ -249,13 +251,12 @@ impl LocomotionState {
                 .into_iter()
                 .flatten()
                 .all(|v| v.is_finite() && v >= 0.0)
-            || (frame.dt > SPRING_STEP && frame.dt - SPRING_STEP == frame.dt)
         {
             return Err(Error::InvalidData);
         }
         let forward = direction(frame.instance, FORWARD);
         let yaw = forward[0].atan2(forward[2]);
-        let dt = frame.dt;
+        let dt = frame.dt.min(MAX_LOCOMOTION_DT);
         if dt > 0.0 {
             let mut measured = [0.0; 3];
             if let (Some(a), Some(b)) = (self.previous_frame_position, self.frame_position) {
@@ -269,14 +270,21 @@ impl LocomotionState {
             self.previous_frame_position = self.frame_position;
             self.previous_frame_dt = dt;
             measured[1] = 0.0;
-            self.velocity = add(
-                self.velocity,
-                scale(sub(measured, self.velocity), approach(dt, 10.0)),
-            );
-            let [x, _, z] = self.velocity;
-            let speed = (x * x + z * z).sqrt();
-            self.acceleration +=
-                ((speed - self.speed) / dt - self.acceleration) * approach(dt, 6.0);
+            let gain = approach(dt, 10.0);
+            let smooth = |measured| add(self.velocity, scale(sub(measured, self.velocity), gain));
+            let planar_speed = |[x, _, z]: Vec3| (x * x + z * z).sqrt();
+            let mut velocity = smooth(measured);
+            let mut speed = planar_speed(velocity);
+            if !speed.is_finite() {
+                velocity = smooth([0.0; 3]);
+                speed = planar_speed(velocity);
+            }
+            self.velocity = velocity;
+            let acceleration = self.acceleration
+                + ((speed - self.speed) / dt - self.acceleration) * approach(dt, 6.0);
+            if acceleration.is_finite() {
+                self.acceleration = acceleration;
+            }
             self.speed = speed;
             if self.heading_ready {
                 let rate = wrap(yaw - self.last_node_yaw) / dt;
@@ -757,7 +765,17 @@ impl Rig {
         {
             return Err(Error::InvalidData);
         }
-        let inv = inverse(frame.instance).ok_or(Error::InvalidData)?;
+        let foot_ik = frame
+            .foot_ik
+            .filter(|ik| !self.legs.is_empty() && ik.weight > 0.0);
+        let look = frame.look.filter(|_| !self.look_joints.is_empty());
+        let look_target = look.and(frame.look_target);
+        let springs = !self.chains.is_empty();
+        let inv = if foot_ik.is_some() || look_target.is_some() || springs {
+            Some(inverse(frame.instance).ok_or(Error::InvalidData)?)
+        } else {
+            None
+        };
         self.pose.local.copy_from_slice(animated);
         self.pose.compose(0..animated.len());
         let mut settled = true;
@@ -767,16 +785,14 @@ impl Rig {
         for leg in &mut self.legs {
             leg.state.landed = None;
         }
-        if let Some(ik) = frame
-            .foot_ik
-            .filter(|ik| !self.legs.is_empty() && ik.weight > 0.0)
-        {
+        if let (Some(ik), Some(inv)) = (foot_ik, inv) {
             settled &= self.solve_feet(ik, frame, inv, probe);
         }
-        if let Some(look) = frame.look {
-            settled &= self.solve_look(look, frame, inv);
+        if let Some(look) = look {
+            let target = look_target.zip(inv).map(|(target, inv)| point(inv, target));
+            settled &= self.solve_look(look, frame.dt, target);
         }
-        if !self.chains.is_empty() {
+        if let Some(inv) = inv.filter(|_| springs) {
             settled &= self.solve_springs(frame, inv);
         }
         self.active = !settled;
@@ -899,18 +915,15 @@ impl Rig {
         settled
     }
 
-    fn solve_look(&mut self, look: LookAt, frame: PoseFrame, inv: Mat4) -> bool {
+    fn solve_look(&mut self, look: LookAt, dt: f32, target: Option<Vec3>) -> bool {
         let Some(head) = self.look_joints.last() else {
             return true;
         };
         let facing = axis_angle(self.locomotion.yaw_offset, UP);
         let (mut yaw, mut pitch, mut want) = (0.0, 0.0, 0.0);
-        if let Some(target) = frame.look_target {
+        if let Some(target) = target {
             let head = translation(self.pose.global[head.joint]);
-            let local = act(
-                inverse_quat(facing),
-                normalized(sub(point(inv, target), head), FORWARD),
-            );
+            let local = act(inverse_quat(facing), normalized(sub(target, head), FORWARD));
             let raw_yaw = local[0].atan2(local[2]);
             let raw_pitch = local[1].clamp(-1.0, 1.0).asin();
             let yaw_limit = look.limits[0] * PI / 180.0;
@@ -927,8 +940,8 @@ impl Rig {
                 weight: want,
             };
             self.look_settled = true;
-        } else if frame.dt > 0.0 {
-            let k = approach(frame.dt, 1.0 / look.smoothing.max(0.01));
+        } else if dt > 0.0 {
+            let k = approach(dt, 1.0 / look.smoothing.max(0.01));
             self.look.yaw += (yaw - self.look.yaw) * k;
             self.look.pitch += (pitch - self.look.pitch) * k;
             self.look.weight += (want - self.look.weight) * k;
@@ -1271,6 +1284,99 @@ mod tests {
     }
 
     #[test]
+    fn rejects_quaternion_norm_overflow_before_composing_pose() -> Result<(), Error> {
+        let parent = [None];
+        let bind = [LocalPose::default()];
+        let mut rig = Rig::new(&parent, &bind, Binding::default())?;
+        for rotation in [[1e20, 0.0, 0.0, 1.0], [1.2e19; 4]] {
+            let invalid = [LocalPose {
+                translation: [1.0, 2.0, 3.0],
+                rotation,
+                ..bind[0]
+            }];
+            assert!(matches!(
+                Rig::new(&parent, &invalid, Binding::default()),
+                Err(Error::InvalidData)
+            ));
+            assert_eq!(
+                rig.apply(&invalid, PoseFrame::default(), None),
+                Err(Error::InvalidData)
+            );
+            assert_eq!(rig.local_pose()[0].rotation, IDENTITY);
+            assert_eq!(rig.global_pose()[0], IDENTITY_MATRIX);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn singular_instance_accepts_pose_without_active_world_to_model_mapping() -> Result<(), Error> {
+        let bind = [LocalPose::default()];
+        let animated = [LocalPose {
+            translation: [1.0, 2.0, 3.0],
+            ..LocalPose::default()
+        }];
+        let instance = compose([0.0; 3], IDENTITY, [0.0, 1.0, 1.0]);
+        let look = Some(LookAt::default());
+        let target = Some([2.0, 0.0, 3.0]);
+        let options = [
+            (Binding::default(), None, None),
+            (
+                Binding {
+                    eyes: &[0],
+                    ..Binding::default()
+                },
+                look,
+                target,
+            ),
+            (
+                Binding {
+                    look_joints: &[0],
+                    ..Binding::default()
+                },
+                look,
+                None,
+            ),
+        ];
+        for (binding, look, look_target) in options {
+            let mut rig = Rig::new(&[None], &bind, binding)?;
+            rig.apply(
+                &animated,
+                PoseFrame {
+                    instance,
+                    look,
+                    look_target,
+                    ..PoseFrame::default()
+                },
+                None,
+            )?;
+            assert_eq!(translation(rig.global_pose()[0]), animated[0].translation);
+        }
+        let mut rig = Rig::new(
+            &[None],
+            &bind,
+            Binding {
+                look_joints: &[0],
+                ..Binding::default()
+            },
+        )?;
+        assert_eq!(
+            rig.apply(
+                &animated,
+                PoseFrame {
+                    instance,
+                    look,
+                    look_target: target,
+                    ..PoseFrame::default()
+                },
+                None
+            ),
+            Err(Error::InvalidData)
+        );
+        assert_eq!(translation(rig.global_pose()[0]), bind[0].translation);
+        Ok(())
+    }
+
+    #[test]
     fn locomotion_delays_velocity_and_releases_playback() -> Result<(), Error> {
         let mut state = LocomotionState::default();
         let config = Some(Locomotion::default());
@@ -1310,6 +1416,54 @@ mod tests {
             Playback::Release { speed: 0.75 }
         );
         assert_eq!(state.step(config, frame)?, Playback::Keep);
+        Ok(())
+    }
+
+    fn unmanaged_frame(x: f32, dt: f32) -> LocomotionFrame {
+        LocomotionFrame {
+            position: [x, 0.0, 0.0],
+            instance: IDENTITY_MATRIX,
+            dt,
+            managed: false,
+            playback_speed: None,
+            walk_duration: None,
+            run_duration: None,
+            idle_available: false,
+        }
+    }
+
+    #[test]
+    fn locomotion_recovers_from_overflowing_velocity_sample() -> Result<(), Error> {
+        let config = Some(Locomotion::default());
+        let mut state = LocomotionState::default();
+        let dt = 1.0 / 60.0;
+        state.step(config, unmanaged_frame(0.0, dt))?;
+        state.step(config, unmanaged_frame(2.0, 1e-20))?;
+        state.step(config, unmanaged_frame(2.0, dt))?;
+        assert_eq!(state.speed(), 0.0);
+        state.step(config, unmanaged_frame(2.0625, dt))?;
+        state.step(config, unmanaged_frame(2.125, dt))?;
+        assert!(state.speed().is_finite() && state.speed() > 0.0);
+        assert!(finite(state.lean()));
+        Ok(())
+    }
+
+    #[test]
+    fn locomotion_bounds_oversized_dt_to_a_scene_frame() -> Result<(), Error> {
+        let config = Some(Locomotion {
+            face: true,
+            ..Locomotion::default()
+        });
+        let mut state = LocomotionState::default();
+        state.step(config, unmanaged_frame(0.0, 1.0 / 60.0))?;
+        state.step(config, unmanaged_frame(0.0625, 1.0 / 60.0))?;
+        let mut expected = state;
+        expected.step(config, unmanaged_frame(0.125, 1.0))?;
+        state.step(config, unmanaged_frame(0.125, 200_000.0))?;
+        assert_eq!(state.previous_frame_dt, 1.0);
+        assert_eq!(state.velocity(), expected.velocity());
+        assert_eq!(state.heading(), expected.heading());
+        assert_eq!(state.lean(), expected.lean());
         Ok(())
     }
 

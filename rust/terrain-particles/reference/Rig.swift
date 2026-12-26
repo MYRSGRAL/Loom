@@ -159,9 +159,37 @@ private func writeRigFrames(_ writer: inout CompareWriter, _ rng: inout CompareR
     }
 }
 
+private func writeRigSingularInstance(_ writer: inout CompareWriter) throws {
+    let mesh = ModelPreviewPayload.Mesh(positions: [0, 0, 0, 1, 0, 0, 0, 1, 0], normals: [], texcoords: [], indices: [0, 1, 2], material: -1)
+    let asset = try Model3DAsset(id: "rig-singular-instance", payload: .init(
+        meshes: [mesh], materials: [], textures: [], skeleton: .init(joints: [.init(name: "root", parentIndex: -1)])
+    ))
+    let player = AnimationPlayer3D(asset: asset)
+    let target = F3(2, 0, 3)
+    let rig = CharacterRig3D(spec: RigSpec(
+        lookAt: RigLookAt(point: target, joints: ["missing"], eyes: ["root"]),
+        locomotion: RigLocomotion(walk: "walk", leanJoint: "root", face: true)
+    ))
+    rig.lookTarget = target
+    let positions: [Float] = [0, 0.0625, 0.125]
+    for (i, x) in positions.enumerated() {
+        let position = F3(x, 0, 0)
+        let instance = M3D.tqs(position, RigMath.identity, F3(0, 1, 1))
+        rig.step(node: RigNode3D(instance: instance, position: position), player: player, dt: 1.0 / 60, docClip: nil)
+        player.localT[0] = F3(1 + x, 2, 3)
+        player.composeGlobals()
+        rig.apply(to: player)
+        let name = "singular-instance.\(i)"
+        try writer.floats("\(name).global", rigFloats(player.globalPose[0]))
+        try writer.floats("\(name).locomotion", [rig.yawOffset, rig.speed])
+        try writer.word("\(name).active", rig.active ? 1 : 0)
+    }
+}
+
 func writeRig(_ writer: inout CompareWriter, _ rng: inout CompareRNG) throws {
     try writeRigMath(&writer, &rng)
     for scenario in ["ordinary-pose", "random-pose", "degenerate-pose"] {
         try writeRigFrames(&writer, &rng, scenario)
     }
+    try writeRigSingularInstance(&writer)
 }

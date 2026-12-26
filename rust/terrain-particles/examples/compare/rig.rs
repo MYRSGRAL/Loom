@@ -387,6 +387,73 @@ fn write_frames(
     Ok(())
 }
 
+fn write_singular_instance(writer: &mut CompareWriter<impl Write>) -> io::Result<()> {
+    let bind = [LocalPose::default()];
+    let mut rig = Rig::new(
+        &[None],
+        &bind,
+        Binding {
+            root: Some(0),
+            lean_joint: Some(0),
+            eyes: &[0],
+            ..Binding::default()
+        },
+    )
+    .map_err(io::Error::other)?;
+    for (i, x) in [0.0, 0.0625, 0.125].into_iter().enumerate() {
+        let position = [x, 0.0, 0.0];
+        let instance = compose(position, IDENTITY, [0.0, 1.0, 1.0]);
+        let dt = 1.0 / 60.0;
+        rig.step_locomotion(
+            Some(Locomotion {
+                face: true,
+                ..Locomotion::default()
+            }),
+            LocomotionFrame {
+                position,
+                instance,
+                dt,
+                managed: true,
+                playback_speed: None,
+                walk_duration: None,
+                run_duration: None,
+                idle_available: false,
+            },
+        )
+        .map_err(io::Error::other)?;
+        let animated = [LocalPose {
+            translation: [1.0 + x, 2.0, 3.0],
+            ..bind[0]
+        }];
+        rig.apply(
+            &animated,
+            PoseFrame {
+                instance,
+                dt,
+                look: Some(LookAt::default()),
+                look_target: Some([2.0, 0.0, 3.0]),
+                ..PoseFrame::default()
+            },
+            None,
+        )
+        .map_err(io::Error::other)?;
+        let name = format!("singular-instance.{i}");
+        writer.floats(
+            &format!("{name}.global"),
+            rig.global_pose()[0]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>(),
+        )?;
+        writer.floats(
+            &format!("{name}.locomotion"),
+            [rig.locomotion().yaw_offset(), rig.locomotion().speed()],
+        )?;
+        writer.word(&format!("{name}.active"), u32::from(rig.active()))?;
+    }
+    Ok(())
+}
+
 pub(super) fn write(
     writer: &mut CompareWriter<impl Write>,
     rng: &mut CompareRng,
@@ -395,5 +462,5 @@ pub(super) fn write(
     for case in ["ordinary-pose", "random-pose", "degenerate-pose"] {
         write_frames(writer, rng, case)?;
     }
-    Ok(())
+    write_singular_instance(writer)
 }
