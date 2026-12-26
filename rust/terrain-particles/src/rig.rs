@@ -5,6 +5,12 @@ use std::ops::Range;
 const SPRING_STEP: f32 = 1.0 / 120.0;
 const MAX_SPRING_STEPS: usize = 8;
 const MAX_LOCOMOTION_DT: f32 = 1.0;
+const MAX_JOINTS: usize = u16::MAX as usize;
+const MAX_FEET: usize = 4;
+const MAX_CHAINS: usize = 8;
+const MAX_CHAIN_JOINTS: usize = 12;
+const MAX_LOOK_JOINTS: usize = 4;
+const MAX_EYES: usize = 2;
 
 #[derive(Clone, Copy, Debug)]
 pub struct LocalPose {
@@ -509,6 +515,7 @@ pub struct LegState {
     pub landed: Option<Vec3>,
 }
 
+#[derive(Clone, Copy)]
 struct Leg {
     foot: usize,
     knee: usize,
@@ -581,6 +588,18 @@ impl Rig {
         bind: &[LocalPose],
         binding: Binding<'_>,
     ) -> Result<Self, Error> {
+        if parent.len() > MAX_JOINTS
+            || binding.feet.len() > MAX_FEET
+            || binding.look_joints.len() > MAX_LOOK_JOINTS
+            || binding.eyes.len() > MAX_EYES
+            || binding.chains.len() > MAX_CHAINS
+            || binding
+                .chains
+                .iter()
+                .any(|chain| chain.joints.len() > MAX_CHAIN_JOINTS)
+        {
+            return Err(Error::InvalidDimensions);
+        }
         let pose = Pose::new(parent, bind)?;
         let valid = |j| j < parent.len();
         if ![binding.pelvis, binding.root, binding.lean_joint]
@@ -772,10 +791,18 @@ impl Rig {
         let look_target = look.and(frame.look_target);
         let springs = !self.chains.is_empty();
         let inv = if foot_ik.is_some() || look_target.is_some() || springs {
-            Some(inverse(frame.instance).ok_or(Error::InvalidData)?)
+            inverse(frame.instance)
         } else {
             None
         };
+        let previous = (inv.is_none() && foot_ik.is_some() && self.pelvis.is_some()).then(|| {
+            (
+                self.pose.local.clone(),
+                self.legs.clone(),
+                self.pelvis_offset,
+                self.feet_ready,
+            )
+        });
         self.pose.local.copy_from_slice(animated);
         self.pose.compose(0..animated.len());
         let mut settled = true;
@@ -785,14 +812,25 @@ impl Rig {
         for leg in &mut self.legs {
             leg.state.landed = None;
         }
-        if let (Some(ik), Some(inv)) = (foot_ik, inv) {
-            settled &= self.solve_feet(ik, frame, inv, probe);
+        if let Some(ik) = foot_ik {
+            match self.solve_feet(ik, frame, inv, probe) {
+                Ok(feet_settled) => settled &= feet_settled,
+                Err(error) => {
+                    if let Some((local, legs, pelvis_offset, feet_ready)) = previous {
+                        self.pose.local = local;
+                        self.pose.compose(0..animated.len());
+                        self.legs = legs;
+                        self.pelvis_offset = pelvis_offset;
+                        self.feet_ready = feet_ready;
+                    }
+                    return Err(error);
+                }
+            }
         }
         if let Some(look) = look {
-            let target = look_target.zip(inv).map(|(target, inv)| point(inv, target));
-            settled &= self.solve_look(look, frame.dt, target);
+            settled &= self.solve_look(look, frame.dt, look_target, inv);
         }
-        if let Some(inv) = inv.filter(|_| springs) {
+        if springs {
             settled &= self.solve_springs(frame, inv);
         }
         self.active = !settled;
@@ -832,9 +870,9 @@ impl Rig {
         &mut self,
         ik: FootIk,
         frame: PoseFrame,
-        inv: Mat4,
+        inv: Option<Mat4>,
         mut probe: Option<&mut dyn FnMut(GroundQuery) -> Option<GroundHit>>,
-    ) -> bool {
+    ) -> Result<bool, Error> {
         let k = approach(frame.dt, 16.0);
         let mut lowest = f32::MAX;
         let mut settled = true;
@@ -856,9 +894,11 @@ impl Rig {
                     bottom: flat - ik.max_step * 2.0 - 0.05,
                 });
                 (offset, normal) = (0.0, UP);
-                if let Some(hit) = hit.filter(|hit| hit.height.is_finite() && finite(hit.normal)) {
+                if let Some(hit) = hit.filter(|hit| hit.height.is_finite()) {
                     offset = (hit.height - flat).clamp(-ik.max_step, ik.max_step) * ik.weight;
-                    normal = normalized(direction(inv, hit.normal), UP);
+                    normal = inv
+                        .filter(|_| finite(hit.normal))
+                        .map_or(UP, |inv| normalized(direction(inv, hit.normal), UP));
                     if normal[1] < 0.0 {
                         normal = normal.map(|v| -v);
                     }
@@ -887,6 +927,7 @@ impl Rig {
         }
         settled &= (target - self.pelvis_offset).abs() <= 0.002;
         if let Some(pelvis) = self.pelvis.filter(|_| self.pelvis_offset.abs() > 1e-6) {
+            let inv = inv.ok_or(Error::InvalidData)?;
             self.pose
                 .translate_global(pelvis, direction(inv, [0.0, self.pelvis_offset, 0.0]));
             self.pose.compose_subtree(pelvis);
@@ -899,7 +940,7 @@ impl Rig {
                 [0.0, leg.state.offset, 0.0],
             );
             self.pose
-                .solve_two_bone(leg, point(inv, target_world), hint);
+                .solve_two_bone(leg, inv.map(|inv| point(inv, target_world)), hint);
             self.pose.compose_subtree(leg.hip);
             if ik.align {
                 let tilt = limited(from_to(UP, leg.state.normal), max_tilt * ik.weight);
@@ -912,10 +953,16 @@ impl Rig {
                 leg.update_contact(frame.instance, translation(self.pose.global[leg.foot]));
             }
         }
-        settled
+        Ok(settled)
     }
 
-    fn solve_look(&mut self, look: LookAt, dt: f32, target: Option<Vec3>) -> bool {
+    fn solve_look(
+        &mut self,
+        look: LookAt,
+        dt: f32,
+        target: Option<Vec3>,
+        inv: Option<Mat4>,
+    ) -> bool {
         let Some(head) = self.look_joints.last() else {
             return true;
         };
@@ -923,7 +970,10 @@ impl Rig {
         let (mut yaw, mut pitch, mut want) = (0.0, 0.0, 0.0);
         if let Some(target) = target {
             let head = translation(self.pose.global[head.joint]);
-            let local = act(inverse_quat(facing), normalized(sub(target, head), FORWARD));
+            let direction = inv.map_or(FORWARD, |inv| {
+                normalized(sub(point(inv, target), head), FORWARD)
+            });
+            let local = act(inverse_quat(facing), direction);
             let raw_yaw = local[0].atan2(local[2]);
             let raw_pitch = local[1].clamp(-1.0, 1.0).asin();
             let yaw_limit = look.limits[0] * PI / 180.0;
@@ -984,7 +1034,7 @@ impl Rig {
         settled
     }
 
-    fn solve_springs(&mut self, frame: PoseFrame, inv: Mat4) -> bool {
+    fn solve_springs(&mut self, frame: PoseFrame, inv: Option<Mat4>) -> bool {
         self.animated_rotation.clear();
         self.animated_rotation
             .extend(self.pose.local.iter().map(|pose| pose.rotation));
@@ -1061,7 +1111,7 @@ impl Rig {
 #[derive(Clone, Copy)]
 struct SpringContext<'a> {
     frame: PoseFrame,
-    inv: Mat4,
+    inv: Option<Mat4>,
     wind: Vec3,
     animated: &'a [Quat],
 }
@@ -1100,7 +1150,9 @@ impl Chain {
                 state.previous = tail;
                 state.tail = add(head, scale(normalized(sub(next, head), rest), length));
             }
-            let wanted = normalized(direction(context.inv, sub(state.tail, head)), rest_model);
+            let wanted = context.inv.map_or(rest_model, |inv| {
+                normalized(direction(inv, sub(state.tail, head)), rest_model)
+            });
             let q = unit_quat(mul_quat(from_to(rest_model, wanted), animated_global));
             pose.set_global_rotation(j, q, parent);
             if let Some((next, _)) = links.peek() {
@@ -1131,7 +1183,7 @@ impl Leg {
 }
 
 impl Pose {
-    fn solve_two_bone(&mut self, leg: &Leg, target: Vec3, hint: Vec3) {
+    fn solve_two_bone(&mut self, leg: &Leg, target: Option<Vec3>, hint: Vec3) {
         let (a, b, c) = (
             translation(self.global[leg.hip]),
             translation(self.global[leg.knee]),
@@ -1144,13 +1196,16 @@ impl Pose {
         if !(lab > 1e-5 && lcb > 1e-5) {
             return;
         }
-        let at = sub(target, a);
-        let lat = 1e-3_f32.max(length(at).min(lab + lcb - 1e-3));
+        let epsilon = 1e-3_f32;
+        let at = target.map(|target| sub(target, a));
+        let lat = at.map_or(epsilon, |at| {
+            epsilon.max(length(at).min(lab + lcb - epsilon))
+        });
         let ac = normalized(sub(c, a), DOWN);
         let ab = normalized(ab, DOWN);
         let ba = normalized(sub(a, b), UP);
         let bc = normalized(bc, DOWN);
-        let at = normalized(at, ac);
+        let at = at.map_or(ac, |at| normalized(at, ac));
         let acos = |c: f32| c.clamp(-1.0, 1.0).acos();
         let ac_ab0 = acos(dot(ac, ab));
         let ba_bc0 = acos(dot(ba, bc));
@@ -1261,6 +1316,65 @@ mod tests {
     }
 
     #[test]
+    fn enforces_skeleton_and_resolved_binding_limits() {
+        let parent: [Option<usize>; 13] = std::array::from_fn(|j| j.checked_sub(1));
+        let bind = [LocalPose {
+            translation: [0.0, -0.5, 0.0],
+            ..LocalPose::default()
+        }; 13];
+        let joints: [usize; 13] = std::array::from_fn(|j| j);
+        let chain = ChainBinding {
+            joints: &joints[..12],
+            spring: Spring::default(),
+        };
+        let chains = [chain; 9];
+        let long = [ChainBinding {
+            joints: &joints,
+            ..chain
+        }];
+        let supported = Binding {
+            feet: &[2, 3, 4, 5],
+            look_joints: &[0, 1, 2, 3],
+            eyes: &[4, 5],
+            chains: &chains[..8],
+            ..Binding::default()
+        };
+        assert!(Rig::new(&parent, &bind, supported).is_ok());
+        for binding in [
+            Binding {
+                feet: &[2, 3, 4, 5, 6],
+                ..supported
+            },
+            Binding {
+                look_joints: &[0, 1, 2, 3, 4],
+                ..supported
+            },
+            Binding {
+                eyes: &[4, 5, 6],
+                ..supported
+            },
+            Binding {
+                chains: &chains,
+                ..supported
+            },
+            Binding {
+                chains: &long,
+                ..supported
+            },
+        ] {
+            assert!(matches!(
+                Rig::new(&parent, &bind, binding),
+                Err(Error::InvalidDimensions)
+            ));
+        }
+        let roots = vec![None; usize::from(u16::MAX) + 1];
+        assert!(matches!(
+            Rig::new(&roots, &[], Binding::default()),
+            Err(Error::InvalidDimensions)
+        ));
+    }
+
+    #[test]
     fn recomposes_shuffled_hierarchy_and_preserves_pose_on_invalid_input() -> Result<(), Error> {
         let parent = [Some(2), Some(0), None, None];
         let bind = [LocalPose {
@@ -1309,7 +1423,7 @@ mod tests {
     }
 
     #[test]
-    fn singular_instance_accepts_pose_without_active_world_to_model_mapping() -> Result<(), Error> {
+    fn singular_instance_accepts_pose_and_uses_forward_look_fallback() -> Result<(), Error> {
         let bind = [LocalPose::default()];
         let animated = [LocalPose {
             translation: [1.0, 2.0, 3.0],
@@ -1319,7 +1433,7 @@ mod tests {
         let look = Some(LookAt::default());
         let target = Some([2.0, 0.0, 3.0]);
         let options = [
-            (Binding::default(), None, None),
+            (Binding::default(), None, None, 0.0),
             (
                 Binding {
                     eyes: &[0],
@@ -1327,6 +1441,7 @@ mod tests {
                 },
                 look,
                 target,
+                0.0,
             ),
             (
                 Binding {
@@ -1335,9 +1450,19 @@ mod tests {
                 },
                 look,
                 None,
+                0.0,
+            ),
+            (
+                Binding {
+                    look_joints: &[0],
+                    ..Binding::default()
+                },
+                look,
+                target,
+                1.0,
             ),
         ];
-        for (binding, look, look_target) in options {
+        for (binding, look, look_target, weight) in options {
             let mut rig = Rig::new(&[None], &bind, binding)?;
             rig.apply(
                 &animated,
@@ -1350,29 +1475,94 @@ mod tests {
                 None,
             )?;
             assert_eq!(translation(rig.global_pose()[0]), animated[0].translation);
+            assert_eq!(rig.local_pose()[0].rotation, IDENTITY);
+            assert_eq!(rig.look().yaw, 0.0);
+            assert_eq!(rig.look().pitch, 0.0);
+            assert_eq!(rig.look().weight, weight);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_singular_pelvis_translation_without_mutating_pose_or_feet() -> Result<(), Error> {
+        let bind = [LocalPose {
+            translation: [0.0, -0.5, 0.0],
+            ..LocalPose::default()
+        }; 4];
         let mut rig = Rig::new(
-            &[None],
+            &[None, Some(0), Some(1), Some(2)],
             &bind,
             Binding {
-                look_joints: &[0],
+                pelvis: Some(0),
+                feet: &[3],
                 ..Binding::default()
             },
         )?;
+        let frame = PoseFrame {
+            instance: compose([0.0; 3], IDENTITY, [0.0, 1.0, 1.0]),
+            foot_ik: Some(FootIk::default()),
+            dt: 1.0 / 60.0,
+            ..PoseFrame::default()
+        };
+        rig.apply(&bind, frame, None)?;
+        let global = rig.global_pose().to_vec();
+        let mut animated = bind;
+        animated[0].translation = [1.0, 2.0, 3.0];
         assert_eq!(
             rig.apply(
                 &animated,
-                PoseFrame {
-                    instance,
-                    look,
-                    look_target: target,
-                    ..PoseFrame::default()
-                },
-                None
+                frame,
+                Some(&mut |_| Some(GroundHit {
+                    height: 0.25,
+                    normal: UP
+                })),
             ),
             Err(Error::InvalidData)
         );
-        assert_eq!(translation(rig.global_pose()[0]), bind[0].translation);
+        assert_eq!(rig.global_pose(), global);
+        assert_eq!(rig.local_pose()[0].translation, bind[0].translation);
+        assert_eq!(rig.pelvis_offset(), 0.0);
+        assert_eq!(rig.legs().next().map(|leg| leg.offset), Some(0.0));
+        rig.apply(&animated, frame, None)?;
+        assert_eq!(translation(rig.global_pose()[0]), animated[0].translation);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_ground_height_is_ignored_and_invalid_normal_keeps_finite_height() -> Result<(), Error>
+    {
+        let bind = [LocalPose {
+            translation: [0.0, -0.5, 0.0],
+            ..LocalPose::default()
+        }; 3];
+        for (height, normal, offset) in [
+            (f32::NAN, UP, 0.0),
+            (f32::INFINITY, UP, 0.0),
+            (f32::NEG_INFINITY, UP, 0.0),
+            (0.25, [f32::NAN, 1.0, 0.0], 0.25),
+            (0.25, [0.0, f32::INFINITY, 0.0], 0.25),
+            (0.25, [f32::MAX; 3], 0.25),
+        ] {
+            let mut rig = Rig::new(
+                &[None, Some(0), Some(1)],
+                &bind,
+                Binding {
+                    feet: &[2],
+                    ..Binding::default()
+                },
+            )?;
+            rig.apply(
+                &bind,
+                PoseFrame {
+                    foot_ik: Some(FootIk::default()),
+                    ..PoseFrame::default()
+                },
+                Some(&mut |_| Some(GroundHit { height, normal })),
+            )?;
+            let leg = rig.legs().next().ok_or(Error::InvalidData)?;
+            assert_eq!(leg.offset, offset);
+            assert_eq!(leg.normal, UP);
+        }
         Ok(())
     }
 
@@ -1430,6 +1620,37 @@ mod tests {
             run_duration: None,
             idle_available: false,
         }
+    }
+
+    #[test]
+    fn locomotion_holds_motion_at_speeds_between_start_and_stop() -> Result<(), Error> {
+        for (walk_speed, start) in [(1.25, 0.25_f32), (0.1, 0.08)] {
+            let config = Some(Locomotion {
+                walk_speed,
+                ..Locomotion::default()
+            });
+            let frame = unmanaged_frame(0.0, 0.0);
+            let mut state = LocomotionState {
+                speed: start,
+                ..LocomotionState::default()
+            };
+            state.step(config, frame)?;
+            assert!(!state.moving());
+            state.speed = start.next_up();
+            state.step(config, frame)?;
+            assert!(state.moving());
+            let stop = start * 0.5;
+            state.speed = stop.next_up();
+            state.step(config, frame)?;
+            assert!(state.moving());
+            state.speed = stop;
+            state.step(config, frame)?;
+            assert!(!state.moving());
+            state.speed = stop.next_up();
+            state.step(config, frame)?;
+            assert!(!state.moving());
+        }
+        Ok(())
     }
 
     #[test]

@@ -117,6 +117,7 @@ fn write_frames(
 ) -> io::Result<()> {
     let random = case == "random-pose";
     let degenerate = case == "degenerate-pose";
+    let singular = case == "singular-modifiers";
     let bind = std::array::from_fn::<_, 18, _>(|j| LocalPose {
         translation: if degenerate && (j == 1 || j == 14) {
             [0.0; 3]
@@ -180,6 +181,8 @@ fn write_frames(
             q,
             if random {
                 [1.125, 0.875, 1.25]
+            } else if singular {
+                [0.0, 1.0, 1.0]
             } else {
                 [1.0; 3]
             },
@@ -251,7 +254,14 @@ fn write_frames(
         let mut queries = Vec::new();
         let mut probe = |query: GroundQuery| {
             queries.extend([query.x, query.z, query.top, query.bottom]);
-            sample_ground(query, i, degenerate)
+            if singular {
+                Some(GroundHit {
+                    height: 0.0,
+                    normal: [0.25, 1.0, -0.5],
+                })
+            } else {
+                sample_ground(query, i, degenerate)
+            }
         };
         rig.apply(
             &animated,
@@ -347,7 +357,7 @@ fn write_frames(
                 .flatten()
                 .collect();
             if i == 6 && footsteps.is_empty() {
-                return Err(io::Error::other("нет приземления после подъёма на кадре 6"));
+                return Err(io::Error::other("no footstep after the lift on frame 6"));
             }
             writer.floats(&format!("{name}.footsteps"), footsteps)?;
         }
@@ -471,7 +481,12 @@ pub(super) fn write(
     rng: &mut CompareRng,
 ) -> io::Result<()> {
     math(writer, rng)?;
-    for case in ["ordinary-pose", "random-pose", "degenerate-pose"] {
+    for case in [
+        "ordinary-pose",
+        "random-pose",
+        "degenerate-pose",
+        "singular-modifiers",
+    ] {
         write_frames(writer, rng, case)?;
     }
     write_singular_instance(writer)

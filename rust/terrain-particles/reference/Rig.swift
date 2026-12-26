@@ -56,6 +56,7 @@ private func rigStateFloat(_ object: Any, _ name: String) throws -> Float {
 private func writeRigFrames(_ writer: inout CompareWriter, _ rng: inout CompareRNG, _ scenario: String) throws {
     let random = scenario == "random-pose"
     let degenerate = scenario == "degenerate-pose"
+    let singular = scenario == "singular-modifiers"
     let bind = rigOffsets.enumerated().map { j, v in degenerate && (j == 1 || j == 14) ? F3.zero : v }
     let joints = zip(rigParents, bind).enumerated().map { j, pair in
         ModelPreviewPayload.Joint(name: "j\(j)", parentIndex: pair.0, bindTranslation: pair.1)
@@ -92,7 +93,8 @@ private func writeRigFrames(_ writer: inout CompareWriter, _ rng: inout CompareR
         time += dt
         let position = F3(x, 0, z)
         let q = simd_quatf(angle: i >= 8 ? -3 : x * 0.375, axis: F3(0, 1, 0))
-        let instance = M3D.tqs(position, q, random ? F3(1.125, 0.875, 1.25) : F3(repeating: 1))
+        let scale = random ? F3(1.125, 0.875, 1.25) : (singular ? F3(0, 1, 1) : F3(repeating: 1))
+        let instance = M3D.tqs(position, q, scale)
         rig.time = time
         rig.sceneWind = F3(0.125, 0, 0.25)
         switch i {
@@ -127,6 +129,7 @@ private func writeRigFrames(_ writer: inout CompareWriter, _ rng: inout CompareR
         var queries: [Float] = []
         rig.probe = { x, z, top, bottom in
             queries += [x, z, top, bottom]
+            if singular { return CharacterRig3D.GroundHit(height: 0, normal: F3(0.25, 1, -0.5)) }
             guard i != 2 else { return nil }
             let level: Float = i % 3 == 0 ? 0.1875 : -0.0625
             let normal = degenerate ? .zero : (i == 5 ? F3(-0.25, -1, 0.5) : F3(0.25, 1, -0.5))
@@ -197,7 +200,7 @@ private func writeRigSingularInstance(_ writer: inout CompareWriter) throws {
 
 func writeRig(_ writer: inout CompareWriter, _ rng: inout CompareRNG) throws {
     try writeRigMath(&writer, &rng)
-    for scenario in ["ordinary-pose", "random-pose", "degenerate-pose"] {
+    for scenario in ["ordinary-pose", "random-pose", "degenerate-pose", "singular-modifiers"] {
         try writeRigFrames(&writer, &rng, scenario)
     }
     try writeRigSingularInstance(&writer)
