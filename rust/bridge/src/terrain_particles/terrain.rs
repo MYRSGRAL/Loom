@@ -10,6 +10,7 @@ use loom_terrain_particles::tiles::{
 const ENTRY_WORDS: usize = 8;
 const MESH_ENTRY_WORDS: usize = ENTRY_WORDS + 2;
 const MAX_PAGE_TILES: usize = 32;
+const PARALLEL_SAMPLES: usize = 256 * 256;
 
 struct TerrainInput {
     width: usize,
@@ -95,14 +96,23 @@ pub(crate) fn fill_floats(op: u32, input: &[u32], output: &mut [f32]) -> bool {
     let Some((noise, [width, depth, cell])) = noise(input) else {
         return false;
     };
-    noise
-        .heights(
-            *width as usize,
-            *depth as usize,
-            f32::from_bits(*cell),
-            output,
-        )
-        .is_ok()
+    let (width, depth, cell) = (*width as usize, *depth as usize, f32::from_bits(*cell));
+    if output.len() <= PARALLEL_SAMPLES {
+        return noise.heights(width, depth, cell, output).is_ok();
+    }
+    if width > loom_terrain_particles::terrain::MAX_CELLS
+        || depth > loom_terrain_particles::terrain::MAX_CELLS
+        || output.len() != (width + 1) * (depth + 1)
+    {
+        return false;
+    }
+    let middle = depth.div_ceil(2);
+    let (top, bottom) = output.split_at_mut((width + 1) * middle);
+    let (a, b) = super::together(
+        || noise.heights_rows(width, depth, cell, 0..middle, top),
+        || noise.heights_rows(width, depth, cell, middle..depth + 1, bottom),
+    );
+    a.is_ok() && b.is_ok()
 }
 
 pub(crate) fn fill(op: u32, input: &[u32], samples: &[f32], output: &mut [u32]) -> bool {
@@ -350,6 +360,37 @@ pub(crate) fn words(op: u32, input: &[u32], samples: &[f32], original: &[f32]) -
 mod tests {
     use super::*;
     use loom_terrain_particles::terrain::{CHUNK_SIDE, sculpt};
+
+    #[test]
+    fn height_ranges_preserve_global_rows_and_check_dimensions() {
+        let args = [
+            93,
+            28.0_f32.to_bits(),
+            37.0_f32.to_bits(),
+            5,
+            512,
+            512,
+            0.75_f32.to_bits(),
+        ];
+        let mut expected = vec![0.0; 513 * 513];
+        noise(&args)
+            .unwrap()
+            .0
+            .heights(512, 512, 0.75, &mut expected)
+            .unwrap();
+        let mut actual = vec![0.0; expected.len()];
+        assert!(fill_floats(1, &args, &mut actual));
+        assert!(
+            actual
+                .iter()
+                .zip(expected)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+        assert!(!fill_floats(1, &args, &mut actual[1..]));
+        let mut invalid = args;
+        invalid[4] = u32::MAX;
+        assert!(!fill_floats(1, &invalid, &mut actual));
+    }
 
     fn input(width: u32, depth: u32, blocks: bool) -> Vec<u32> {
         vec![

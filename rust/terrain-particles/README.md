@@ -42,4 +42,6 @@ Run `python3 rust/terrain-particles/compare.py --replay <file>` to repeat the co
 
 ## Measuring the kernels
 
+The bridge divides a height map above 65,536 samples or a batch of at least 8,192 particles with a collision grid between the caller and one scoped worker. Page building starts after height generation and keeps the existing Swift limit of four builders. The two particle ranges write to disjoint parts of the same Swift buffer. The second range moves next to the first in system order before the call returns. Small scenes and particle batches without a collision grid stay on the calling thread.
+
 Build the Release examples for this package and add `--build-bench --build-dir <dir>` to the comparison command to create `<dir>/swift-bench`. Use separate build directories for the baseline and current tree. Run `python3 rust/terrain-particles/bench.py <rust-bench> --against <swift-bench> --warmup 10 --samples 101`. Use `LOOM_BENCH_THREADS` to compare 1, 2 and 4 Rust workers, and `LOOM_BENCH_SMALL=1` for the smaller scenes. The drivers compare output sizes and checksums outside the timed interval. Peak RSS is available on Linux. The current Swift benchmark includes calls across the Rust bridge in the timed interval. The benchmarks exclude rendering.

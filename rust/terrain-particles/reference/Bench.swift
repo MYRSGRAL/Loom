@@ -295,7 +295,12 @@ private enum Bench {
             let size = small ? 32 : 512
             let grid = terrainGrid(size: size)
             let parallel = workload == .terrainParallel
-            let threads = parallel ? min(terrainParallelBuilders, terrainPageCount(grid.chunksX * grid.chunksZ)) : 1
+            let builders = parallel ? min(terrainParallelBuilders, terrainPageCount(grid.chunksX * grid.chunksZ)) : 1
+            #if LOOM_TERRAIN_BRIDGE
+            let threads = max(builders, small ? 1 : 2)
+            #else
+            let threads = builders
+            #endif
             measurement = measure(warmup, count, threads: threads, run: { buildTerrain(grid, parallel: parallel) },
                                   summarize: { $0.summarize(size: size) })
         case .collision, .control, .obstacles:
@@ -305,7 +310,12 @@ private enum Bench {
             var cards: [ParticleCard3D] = []
             cards.reserveCapacity(capacity)
             let work = ParticleWork()
-            measurement = measure(warmup, count, prepare: { cards.removeAll(keepingCapacity: true) }, run: {
+            #if LOOM_TERRAIN_BRIDGE
+            let threads = !small && collide ? 2 : 1
+            #else
+            let threads = 1
+            #endif
+            measurement = measure(warmup, count, threads: threads, prepare: { cards.removeAll(keepingCapacity: true) }, run: {
                 work.run(system, heights: heights, into: &cards)
                 return cards
             }, summarize: { summarizeParticles($0, collide: collide) })

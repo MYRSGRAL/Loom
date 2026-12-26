@@ -7,6 +7,7 @@ use loom_terrain_particles::particles::{
 const FRAME_WORDS: usize = 11;
 const SYSTEM_WORDS: usize = 60;
 const CARD_WORDS: usize = 13;
+const PARALLEL_PARTICLES: usize = 8192;
 
 pub(crate) fn fill(op: u32, input: &[u32], samples: &[f32], output: &mut [u32]) -> bool {
     match op {
@@ -80,15 +81,44 @@ fn step(input: &[u32], samples: &[f32], output: &mut [u32]) -> Option<()> {
         remaining = remaining.saturating_sub(count);
     }
     let batch = Batch::new(&systems, &frame(head), heights(samples)).ok()?;
-    write_cards(&batch, 0..batch.len(), output)
+    let parallel = !samples.is_empty() && batch.len() >= PARALLEL_PARTICLES;
+    write_cards(&batch, 0..batch.len(), output, parallel)
 }
 
-fn write_cards(batch: &Batch<'_>, range: std::ops::Range<usize>, output: &mut [u32]) -> Option<()> {
+fn write_cards(
+    batch: &Batch<'_>,
+    range: std::ops::Range<usize>,
+    output: &mut [u32],
+    parallel: bool,
+) -> Option<()> {
     let (count, output) = output.split_first_mut()?;
     let (rows, _) = output.as_chunks_mut::<CARD_WORDS>();
     if rows.len() < batch.card_capacity(range.clone()).ok()? {
         return None;
     }
+    let written = if parallel {
+        let middle = range.start + range.len() / 2;
+        let split = batch.card_capacity(range.start..middle).ok()?;
+        let (left, right) = rows.split_at_mut_checked(split)?;
+        let (first, last) = super::together(
+            || write_range(batch, range.start..middle, left),
+            || write_range(batch, middle..range.end, right),
+        );
+        let (first, last) = (first?, last?);
+        rows.copy_within(split..split + last, first);
+        first + last
+    } else {
+        write_range(batch, range, rows)?
+    };
+    *count = u32::try_from(written).ok()?;
+    Some(())
+}
+
+fn write_range(
+    batch: &Batch<'_>,
+    range: std::ops::Range<usize>,
+    rows: &mut [[u32; CARD_WORDS]],
+) -> Option<usize> {
     let mut rows = rows.iter_mut();
     let mut count_cards = 0;
     batch
@@ -99,8 +129,7 @@ fn write_cards(batch: &Batch<'_>, range: std::ops::Range<usize>, output: &mut [u
             }
         })
         .ok()?;
-    *count = count_cards;
-    Some(())
+    Some(count_cards)
 }
 
 fn write_card(card: Card, output: &mut [u32; CARD_WORDS]) {
@@ -121,7 +150,7 @@ fn inspect(op: u32, input: &[u32], samples: &[f32], output: &mut [u32]) -> Optio
     let batch = Batch::new(&systems, &frame(head), heights(samples)).ok()?;
     let index = index as usize;
     match (op, tail) {
-        (201, []) => write_cards(&batch, index..index.checked_add(1)?, output),
+        (201, []) => write_cards(&batch, index..index.checked_add(1)?, output, false),
         (202, []) => {
             let state = batch.particle(index).ok()?;
             let [x, y, z] = state.start.map(f32::to_bits);
@@ -487,6 +516,48 @@ mod tests {
                 .iter()
                 .all(|word| *word == u32::MAX)
         );
+    }
+
+    #[test]
+    fn parallel_step_compacts_unequal_outputs_in_system_order() {
+        let frame = Frame {
+            time: 4096.25,
+            ..Frame::default()
+        };
+        let grid = Grid::centered([0.0; 2], 0.75).unwrap();
+        let heights = [0.0; HEIGHT_COUNT];
+        let mut input = packet(frame);
+        let mut systems = Vec::new();
+        for (index, count) in [2000, 9001, 2000].into_iter().enumerate() {
+            let spec = Spec {
+                seed: index as u32 + 1,
+                count,
+                collide: index != 2,
+                splash_count: if index == 1 { 3 } else { 0 },
+                velocity_low: [-1.0, -8.0, -0.5],
+                velocity_high: [1.0, -4.0, 0.5],
+                lit: index != 1,
+                ..Spec::default()
+            };
+            let row = gpu(&spec, spec.collide.then_some(grid));
+            systems.push(system(&row, MAX_PARTICLES).unwrap());
+            input.extend(row);
+        }
+        let batch = Batch::new(&systems, &frame, Some(&heights)).unwrap();
+        let range = 0..batch.len();
+        let mut expected = Vec::new();
+        batch.step_range(range.clone(), &mut expected).unwrap();
+        let mut output = vec![0; 1 + CARD_WORDS * batch.card_capacity(range).unwrap()];
+        assert!(fill(200, &input, &heights, &mut output));
+        assert_eq!(output[0] as usize, expected.len());
+        for (card, words) in expected
+            .into_iter()
+            .zip(output[1..].as_chunks::<CARD_WORDS>().0)
+        {
+            let mut reference = [0; CARD_WORDS];
+            write_card(card, &mut reference);
+            assert_eq!(*words, reference);
+        }
     }
 
     #[test]

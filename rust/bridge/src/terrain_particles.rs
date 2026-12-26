@@ -8,6 +8,19 @@ pub(crate) mod rig;
 pub(crate) mod rules;
 pub(crate) mod terrain;
 
+fn together<T: Send>(first: impl FnOnce() -> T, mut second: impl FnMut() -> T + Send) -> (T, T) {
+    let (a, b) = std::thread::scope(|scope| {
+        let task = std::thread::Builder::new().spawn_scoped(scope, &mut second);
+        (first(), task.ok().map(|worker| worker.join()))
+    });
+    let b = match b {
+        Some(Ok(value)) => value,
+        Some(Err(panic)) => std::panic::resume_unwind(panic),
+        None => second(),
+    };
+    (a, b)
+}
+
 pub(crate) fn fill(op: u32, input: &[u32], samples: &[f32], output: &mut [u32]) -> bool {
     match op {
         0..100 => terrain::fill(op, input, samples, output),
