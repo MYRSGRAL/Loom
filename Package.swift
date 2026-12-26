@@ -10,13 +10,17 @@ let demoOnAndroid = ProcessInfo.processInfo.environment["LOOM_ANDROID"] != nil
 let hosts: TargetDependencyCondition? = .when(platforms: demoOnAndroid ? [.macOS, .linux, .windows] : [.macOS, .linux, .windows, .android])
 let physicsLibrary = Context.environment["LOOM_PHYSICS_LIBRARY"] ?? Context.packageDirectory + "/rust/target/release"
 let hostLibrary = Context.environment["LOOM_HOST_LIBRARY"]
-let bridgeLibrary = hostLibrary ?? Context.environment["LOOM_BRIDGE_LIBRARY"] ?? Context.packageDirectory + "/rust/target/release"
-let bridgeLinkerSettings: [LinkerSetting] = [
-    .unsafeFlags(["-L", bridgeLibrary]), .linkedLibrary(hostLibrary == nil ? "loom_bridge" : "loom_gpui")
-] + ["ntdll", "userenv", "ws2_32", "dbghelp", "bcrypt"].map { .linkedLibrary($0, .when(platforms: [.windows])) }
-let planToolLinkerSettings: [LinkerSetting] = hostLibrary.map {
-    [.unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", $0], .when(platforms: [.linux, .macOS]))]
-} ?? []
+let bridgeLinkerSettings: [LinkerSetting] = {
+    if let hostLibrary {
+        return [
+            .unsafeFlags(["-L", hostLibrary]), .linkedLibrary("loom_gpui"),
+            .unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", hostLibrary], .when(platforms: [.linux, .macOS])),
+        ]
+    }
+    let path = Context.environment["LOOM_BRIDGE_LIBRARY"] ?? Context.packageDirectory + "/rust/target/release"
+    return [.unsafeFlags(["-L", path]), .linkedLibrary("loom_bridge")]
+        + ["ntdll", "userenv", "ws2_32", "dbghelp", "bcrypt"].map { .linkedLibrary($0, .when(platforms: [.windows])) }
+}()
 #if os(Linux)
 let physicsLinkerSettings: [LinkerSetting] = [.unsafeFlags(["-L", physicsLibrary]), .linkedLibrary("loom_physics_ffi"), .linkedLibrary("pthread"), .linkedLibrary("dl"), .linkedLibrary("m")]
 #elseif os(Windows)
@@ -79,7 +83,7 @@ let package = Package(
         .testTarget(name: "LoomAsepriteImportTests", dependencies: ["LoomAsepriteImport", "LoomGame", "LoomCore", "LoomCompiler"]),
         .target(name: "LoomCore", dependencies: ["LoomCoreAnimation", "LoomGeometry", "LoomSIMD", "LoomGame", "LoomWireBytes", "CLoomBridge", "LoomBridge"]),
         .target(name: "LoomCompiler", dependencies: ["LoomGeometry", "LoomCore", "LoomGame", "LoomTiledImport", "LoomAsepriteImport"], resources: [.copy("Docs")], swiftSettings: onAndroid ? [.define("LOOM_WITHOUT_METAL")] : []),
-        .executableTarget(name: "loom-plans", dependencies: ["LoomCompiler", "LoomCore"], linkerSettings: planToolLinkerSettings),
+        .executableTarget(name: "loom-plans", dependencies: ["LoomCompiler", "LoomCore"]),
         .plugin(name: "LoomPlans", capability: .buildTool(), dependencies: ["loom-plans"]),
         .target(name: "LoomLayoutPlans", dependencies: ["LoomCore"], exclude: ["Plans"], plugins: [.plugin(name: "LoomPlans")]),
         .target(name: "LoomGlassHosting", dependencies: ["LoomGeometry"]),
