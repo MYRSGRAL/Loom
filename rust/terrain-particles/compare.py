@@ -1,5 +1,6 @@
 import argparse
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -213,12 +214,25 @@ def main() -> int:
         help="каталог объектов Release из той же рабочей копии Loom, собранных с поддержкой "
         "@testable (например, swift test -c release)",
     )
+    reference.add_argument(
+        "--replay",
+        type=Path,
+        metavar="PATH",
+        help="повторить сравнение без Swift с тем же --domain. Используйте эталон, полученный "
+        "на той же платформе и с той же версией математической библиотеки (libm). "
+        "После изменения исходников Swift сохраните эталон заново",
+    )
+    parser.add_argument(
+        "--save", type=Path, metavar="PATH", help="сохранить сверенный поток Swift в новый файл"
+    )
     parser.add_argument("--swift-tree", type=Path, help="рабочая копия Loom для сборки Swift")
     parser.add_argument("--swift-module-map", type=Path, help="путь к Loom2DAtomics.modulemap")
     parser.add_argument("--rust", type=Path, help="готовый Rust-драйвер")
     parser.add_argument("--build-dir", type=Path, help="повторно используемый каталог сборки")
     parser.add_argument("--domain", choices=DOMAINS, help="проверить один домен")
     args = parser.parse_args()
+    if args.replay and args.save:
+        parser.error("--save несовместим с --replay")
     domains = (args.domain,) if args.domain else DOMAINS
     selection = ["--domain", args.domain] if args.domain else []
     try:
@@ -227,28 +241,41 @@ def main() -> int:
             work.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=work, prefix="compare-") as temporary:
             build = work or Path(temporary)
-            swift = (
-                args.swift.resolve()
-                if args.swift
-                else build_swift(
-                    (args.swift_tree or HERE.parents[1]).resolve(),
-                    args.swift_products.resolve(),
-                    args.swift_module_map.resolve() if args.swift_module_map else None,
-                    build,
+            swift = None
+            if not args.replay:
+                swift = (
+                    args.swift.resolve()
+                    if args.swift
+                    else build_swift(
+                        (args.swift_tree or HERE.parents[1]).resolve(),
+                        args.swift_products.resolve(),
+                        args.swift_module_map.resolve() if args.swift_module_map else None,
+                        build,
+                    )
                 )
-            )
             rust = args.rust.resolve() if args.rust else build_rust(build)
             with (
-                tempfile.TemporaryFile(dir=temporary) as swift_out,
+                (
+                    args.replay.open("rb") if args.replay else tempfile.TemporaryFile(dir=temporary)
+                ) as swift_out,
                 tempfile.TemporaryFile(dir=temporary) as rust_out,
             ):
-                capture(swift, selection, swift_out, "Swift")
+                if swift is not None:
+                    capture(swift, selection, swift_out, "Swift")
                 capture(rust, selection, rust_out, "Rust")
                 fields, words = compare(swift_out, rust_out, domains)
+                if args.save:
+                    swift_out.seek(0)
+                    with args.save.open("xb") as saved:
+                        shutil.copyfileobj(swift_out, saved, CHUNK_WORDS * WORD.size)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(error, file=sys.stderr)
         return 1
     print(f"Совпали все поля ({fields}) и 32-битные слова ({words})")
+    if args.replay:
+        print(f"Сравнение с файлом Swift {args.replay}")
+    elif args.save:
+        print(f"Эталон Swift сохранён в {args.save}")
     return 0
 
 
