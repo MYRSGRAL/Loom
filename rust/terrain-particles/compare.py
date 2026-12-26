@@ -207,7 +207,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Сравнить полные результаты Swift и Rust.")
     reference = parser.add_mutually_exclusive_group(required=True)
     reference.add_argument("--swift", type=Path, help="готовый Swift-драйвер")
-    reference.add_argument("--swift-products", type=Path, help="каталог объектов SwiftPM или Xcode")
+    reference.add_argument(
+        "--swift-products",
+        type=Path,
+        help="каталог объектов Release из той же рабочей копии Loom, собранных с поддержкой "
+        "@testable (например, swift test -c release)",
+    )
     parser.add_argument("--swift-tree", type=Path, help="рабочая копия Loom для сборки Swift")
     parser.add_argument("--swift-module-map", type=Path, help="путь к Loom2DAtomics.modulemap")
     parser.add_argument("--rust", type=Path, help="готовый Rust-драйвер")

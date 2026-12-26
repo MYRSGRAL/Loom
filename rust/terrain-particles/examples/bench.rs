@@ -128,7 +128,7 @@ impl TerrainOutput {
             steep: Some(0xff60_6b79),
         };
         let grid = Grid::new(params, &self.heights)?;
-        let pages_per_lane = self.pages.len().div_ceil(self.scratch.len());
+        let pages_per_lane = self.pages_per_lane();
         let jobs = self.pages.chunks_mut(pages_per_lane).zip(&mut self.scratch);
         run_jobs(jobs.enumerate(), |(lane, (pages, scratch))| {
             let start = lane * pages_per_lane * PAGE_SIZE;
@@ -146,6 +146,10 @@ impl TerrainOutput {
             }
             Ok(())
         })
+    }
+
+    fn pages_per_lane(&self) -> usize {
+        self.pages.len().div_ceil(self.scratch.len())
     }
 
     fn summarize(&self) -> String {
@@ -281,7 +285,7 @@ fn benchmark(
     small: bool,
     warmup: usize,
     samples: usize,
-) -> Result<(Vec<u128>, String), Error> {
+) -> Result<(Vec<u128>, String, usize), Error> {
     if matches!(workload, "terrain" | "terrain-parallel") {
         let size = if small { CHUNK_SIDE } else { 512 };
         let mut output = TerrainOutput::new(size, threads);
@@ -290,7 +294,8 @@ fn benchmark(
             black_box(&output);
             Ok(())
         })?;
-        return Ok((times, output.summarize()));
+        let threads = output.pages.len().div_ceil(output.pages_per_lane());
+        return Ok((times, output.summarize(), threads));
     }
     let count: usize = if small { 128 } else { 20_000 };
     let collide = workload == "particles-collision";
@@ -322,7 +327,7 @@ fn benchmark(
         black_box(&cards);
         Ok(())
     })?;
-    Ok((times, summarize_particles(&cards)))
+    Ok((times, summarize_particles(&cards), lanes.len().max(1)))
 }
 
 fn main() -> ExitCode {
@@ -350,9 +355,11 @@ fn main() -> ExitCode {
 
     let small = env::var("LOOM_BENCH_SMALL").as_deref() == Ok("1");
     match benchmark(workload, threads, small, warmup, samples) {
-        Ok((times, result)) => {
+        Ok((times, result, threads)) => {
             let rss = peak_rss().map_or_else(|| "null".to_owned(), |value| value.to_string());
-            println!(r#"{{"samples_ns":{times:?},"peak_rss_kib":{rss},"result":{result}}}"#);
+            println!(
+                r#"{{"samples_ns":{times:?},"peak_rss_kib":{rss},"threads":{threads},"result":{result}}}"#
+            );
             ExitCode::SUCCESS
         }
         Err(error) => {
@@ -366,6 +373,9 @@ fn usage() -> ExitCode {
     eprintln!(
         "Использование: bench <terrain|terrain-parallel|particles-collision|particles-control> <warmup> <samples>"
     );
-    eprintln!("LOOM_BENCH_THREADS: 1, 2 или 4. LOOM_BENCH_SMALL=1: малая сцена.");
+    eprintln!(
+        "LOOM_BENCH_THREADS задаёт лимит потоков Rust: 1, 2 или 4. По умолчанию 4 для terrain-parallel, 1 для остальных."
+    );
+    eprintln!("LOOM_BENCH_SMALL=1: малая сцена.");
     ExitCode::from(2)
 }

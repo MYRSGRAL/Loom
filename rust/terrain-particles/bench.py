@@ -12,6 +12,7 @@ WORKLOADS = ("terrain", "terrain-parallel", "particles-collision", "particles-co
 
 class Report(TypedDict):
     samples: int
+    threads: int
     median_ms: float
     p95_ms: float
     max_ms: float
@@ -29,6 +30,9 @@ def run(binary: Path, workload: str, warmup: int, samples: int) -> Report:
     measurement: object = json.loads(process.stdout)
     if not isinstance(measurement, dict):
         raise ValueError(f"{workload}: ожидался JSON-объект")
+    threads: object = measurement.get("threads")
+    if type(threads) is not int or not 1 <= threads <= 4:
+        raise ValueError(f"{workload}: неверное значение threads")
     timings: object = measurement.get("samples_ns")
     if (
         not isinstance(timings, list)
@@ -58,6 +62,7 @@ def run(binary: Path, workload: str, warmup: int, samples: int) -> Report:
     ordered = sorted(timings)
     return Report(
         samples=samples,
+        threads=threads,
         median_ms=median(ordered) / 1_000_000,
         p95_ms=ordered[(95 * samples + 99) // 100 - 1] / 1_000_000,
         max_ms=ordered[-1] / 1_000_000,
@@ -67,9 +72,22 @@ def run(binary: Path, workload: str, warmup: int, samples: int) -> Report:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Сводка замеров Release по независимым процессам.")
+    parser = argparse.ArgumentParser(
+        description="Сводка замеров Release по независимым процессам.",
+        epilog=(
+            "LOOM_BENCH_THREADS (1, 2 или 4) задаёт лимит потоков только для Rust. "
+            "В Swift лимит равен 4 для terrain-parallel и 1 для остальных нагрузок. "
+            "В Rust действуют те же значения по умолчанию. Поле threads показывает лимит "
+            "одновременных задач с учётом числа страниц рельефа. "
+            "Если threads различается, замеры относятся к режимам с разным параллелизмом. "
+            "Для последовательного сравнения выберите terrain или нагрузку частиц и задайте "
+            "LOOM_BENCH_THREADS=1."
+        ),
+    )
     parser.add_argument("binary", type=Path, help="исполняемый файл бенчмарка")
-    parser.add_argument("--against", type=Path, help="эталонный исполняемый файл")
+    parser.add_argument(
+        "--against", type=Path, help="эталонный файл для сверки результата нагрузки"
+    )
     parser.add_argument("--warmup", type=int, default=3, help="прогревов на нагрузку")
     parser.add_argument("--samples", type=int, default=21, help="замеров на нагрузку")
     parser.add_argument("--workload", choices=WORKLOADS, help="одна выбранная нагрузка")

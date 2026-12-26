@@ -3,6 +3,9 @@ import Foundation
 @testable import Loom3D
 import LoomCore
 
+private let terrainPageSize = 16
+private let terrainParallelBuilders = 4
+
 private enum Workload: String, CaseIterable {
     case terrain
     case terrainParallel = "terrain-parallel"
@@ -23,6 +26,7 @@ private struct Result: Encodable {
 private struct Measurement: Encodable {
     let samples_ns: [UInt64]
     let peak_rss_kib: Int?
+    let threads: Int
     let result: Result
 }
 
@@ -120,22 +124,25 @@ private func buildTerrainPage(_ grid: TerrainGrid, _ indices: Range<Int>) -> Ter
     return TerrainPage(words: words, tiles: tiles)
 }
 
+private func terrainPageCount(_ chunks: Int) -> Int {
+    (chunks + terrainPageSize - 1) / terrainPageSize
+}
+
 @inline(never)
 private func buildTerrain(_ input: TerrainGrid, parallel: Bool) -> TerrainOutput {
     var prepared = input
     let heights = prepared.makeHeights()
     prepared.useHeights(heights)
     let grid = prepared
-    let chunks = grid.chunksX * grid.chunksZ, pageSize = 16
-    let pageCount = (chunks + pageSize - 1) / pageSize
+    let chunks = grid.chunksX * grid.chunksZ
+    let pageCount = terrainPageCount(chunks)
     func page(_ index: Int) -> TerrainPage {
-        let start = index * pageSize
-        return buildTerrainPage(grid, start..<min(start + pageSize, chunks))
+        let start = index * terrainPageSize
+        return buildTerrainPage(grid, start..<min(start + terrainPageSize, chunks))
     }
     if parallel {
         let pages = TerrainPages(count: pageCount)
-        let activeBatches = 2, pagesPerBatch = 2
-        let builders = activeBatches * pagesPerBatch
+        let builders = terrainParallelBuilders
         for start in stride(from: 0, to: pageCount, by: builders) {
             DispatchQueue.concurrentPerform(iterations: min(builders, pageCount - start)) { lane in
                 let index = start + lane
@@ -215,7 +222,7 @@ private func peakRSS() -> Int? {
     return line.split(whereSeparator: \.isWhitespace).dropFirst().first.flatMap { Int($0) }
 }
 
-private func measure<Output>(_ warmup: Int, _ count: Int, prepare: () -> Void = {},
+private func measure<Output>(_ warmup: Int, _ count: Int, threads: Int = 1, prepare: () -> Void = {},
                              run: () -> Output, summarize: (Output) -> Result) -> Measurement {
     var samples: [UInt64] = []
     samples.reserveCapacity(count)
@@ -227,7 +234,7 @@ private func measure<Output>(_ warmup: Int, _ count: Int, prepare: () -> Void = 
         if index >= warmup { samples.append(elapsed) }
         if samples.count == count {
             let result = summarize(output)
-            return Measurement(samples_ns: samples, peak_rss_kib: peakRSS(), result: result)
+            return Measurement(samples_ns: samples, peak_rss_kib: peakRSS(), threads: threads, result: result)
         }
     }
     preconditionFailure("Требуется хотя бы один замер")
@@ -252,7 +259,9 @@ private enum Bench {
             let size = small ? 32 : 512
             let grid = terrainGrid(size: size)
             let parallel = workload == .terrainParallel
-            measurement = measure(warmup, count, run: { buildTerrain(grid, parallel: parallel) }, summarize: { $0.summarize(size: size) })
+            let threads = parallel ? min(terrainParallelBuilders, terrainPageCount(grid.chunksX * grid.chunksZ)) : 1
+            measurement = measure(warmup, count, threads: threads, run: { buildTerrain(grid, parallel: parallel) },
+                                  summarize: { $0.summarize(size: size) })
         case .collision, .control:
             let collide = workload == .collision
             let flight = particleFlight(collide: collide, count: small ? 128 : 20_000)
