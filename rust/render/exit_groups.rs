@@ -273,9 +273,6 @@ impl Groups {
             .filter(|s| s.sinks == sinks && s.before == before && belongs(s))
         {
             let pose = sample.pose;
-            let rect = sample.frame;
-            let x = pose.offset.x + (1. - pose.scale) * (rect.x + rect.width * 0.5);
-            let y = pose.offset.y + (1. - pose.scale) * (rect.y + rect.height * 0.5);
             for (source, record) in self
                 .previous
                 .iter()
@@ -284,7 +281,22 @@ impl Groups {
                 let Some(items) = record.items.get(source.items.clone()) else {
                     continue;
                 };
+                let geometry = sample.geometry.filter(|_| items.iter().all(|item| {
+                    matches!(&item.shape, Shape::Image(image) if image.radii == Default::default() && covers(&item.clip, &item.shape))
+                }));
+                let rect = geometry.map_or(sample.frame, |geometry| geometry.frame);
+                let x = pose.offset.x + (1. - pose.scale) * (rect.x + rect.width * 0.5);
+                let y = pose.offset.y + (1. - pose.scale) * (rect.y + rect.height * 0.5);
                 batch.spend(items.len())?;
+                if geometry.is_some()
+                    && source.skip.is_empty()
+                    && source.matched.is_empty()
+                    && source.fades.is_empty()
+                    && source.joined.is_empty()
+                    && shadowed_image(batch, items, sample)
+                {
+                    continue;
+                }
                 let blur = pose.blur_radius > 0.;
                 let transformed = x != 0. || y != 0. || pose.scale != 1.;
                 let lens = |index: usize| source.lenses.iter().find(|(at, _)| *at == index).map(|(_, lens)| lens);
@@ -314,7 +326,7 @@ impl Groups {
                     soft::loom_blur_begin();
                 }
                 let zoom = sample.zoom.filter(|(factor, _)| {
-                    *factor != 1.
+                    geometry.is_none() && *factor != 1.
                         && items.iter().all(|i| {
                             matches!(i.shape, Shape::Quad(..) | Shape::Text(..) | Shape::Image(_))
                         })
@@ -326,8 +338,9 @@ impl Groups {
                         crate::desktop::glass::loom_glass(bytes.as_slice().into());
                     }
                     stage(|s| {
-                        let seen = s.visible_clip(None).filter(|_| scales);
-                        if scales && seen.is_none() {
+                        let repositions = scales || geometry.is_some();
+                        let seen = s.visible_clip(None).filter(|_| repositions);
+                        if repositions && seen.is_none() {
                             return Ok(());
                         }
                         let has_skipped = !scene.exits.skipped.is_empty()
@@ -349,6 +362,19 @@ impl Groups {
                             let mut shape = copy_shape(&item.shape, record, &mut s.frame, 0, Default::default())?;
                             if let Some((factor, center)) = zoom {
                                 rescale(&mut shape, factor, center);
+                            }
+                            if let Some(geometry) = geometry
+                                && let Shape::Image(image) = &mut shape
+                            {
+                                let placement = geometry.delta;
+                                let place = |bounds: &mut gpui::Bounds<gpui::Pixels>| {
+                                    bounds.origin.x = gpui::px((f64::from(f32::from(bounds.origin.x)) * placement.a + placement.tx) as f32);
+                                    bounds.origin.y = gpui::px((f64::from(f32::from(bounds.origin.y)) * placement.d + placement.ty) as f32);
+                                    bounds.size.width *= placement.a as f32;
+                                    bounds.size.height *= placement.d as f32;
+                                };
+                                place(&mut image.bounds);
+                                place(&mut image.image);
                             }
                             while fades.peek().is_some_and(|(span, _)| span.end <= index) {
                                 fades.next();
@@ -374,13 +400,15 @@ impl Groups {
                                 }
                             }
                             let mut clip = item.clip;
-                            if let Some(seen) = &seen {
+                            if let Some(seen) = &seen && scales {
                                 let place = |value: f32, axis: usize| (f64::from(value) * pose.scale + [x, y][axis]) as f32;
                                 stretch(&mut shape, pose.scale, place);
                                 if let Shape::Text(_, _, _, _, scale, zooms, ..) = &mut shape {
                                     *zooms = s.zooms(*scale);
                                 }
-                                clip = if covers(&item.clip, &item.shape) { *seen } else { stretched(&clip, pose.scale, place).intersect(seen) };
+                                clip = if geometry.is_some() || covers(&item.clip, &item.shape) { *seen } else { stretched(&clip, pose.scale, place).intersect(seen) };
+                            } else if let Some(seen) = seen {
+                                clip = seen;
                             }
                             s.frame.items.push(Item {
                                 clip,
@@ -422,6 +450,67 @@ impl Groups {
         }
         Ok(())
     }
+}
+
+fn shadowed_image(batch: &Batch<'_>, items: &[Item], sample: &drawing::ExitSample) -> bool {
+    let [item] = items else { return false };
+    let Shape::Image(image) = &item.shape else { return false };
+    let Some(geometry) = sample.geometry else { return false };
+    let Some(shadow) = geometry.shadow else { return false };
+    let color = loom_render::runtime::packed(shadow.color, 1.);
+    let t = geometry.placed;
+    if color & 255 == 0 || sample.pose.scale != 1. || sample.pose.blur_radius != 0.
+        || image.bounds != image.image || image.opacity != 1.
+    {
+        return false;
+    }
+    let paint = |[x, y, w, h]: [f32; 4], scale: f64, opacity: f64| {
+        super::super::loom_shadow(
+            x, y, w, h, 0., 0., 0., 0.,
+            (shadow.offset[0] * scale) as f32,
+            (shadow.offset[1] * scale) as f32,
+            (shadow.radius * scale) as f32, 0., false,
+            loom_render::runtime::packed(shadow.color, opacity),
+        );
+        let bounds = super::super::rect(x, y, w, h);
+        let mut draw = crate::desktop::media::Draw::whole(bounds, image.data.clone());
+        draw.opacity = opacity as f32;
+        stage(|s| s.push(Some(bounds), Shape::Image(draw)));
+    };
+    if (t.a - t.d).abs() <= t.a * 1e-4 {
+        let frame = t.bounds(shadow.frame);
+        let frame = [frame.x + sample.pose.offset.x, frame.y + sample.pose.offset.y, frame.width, frame.height].map(|v| v as f32);
+        let magnitude = (t.a * t.d).sqrt();
+        let opacity = sample.pose.opacity;
+        if opacity != 1. && super::layer::loom_fade_begin() {
+            paint(frame, magnitude, 1.);
+            if super::layer::loom_fade_end(opacity as f32) {
+                return true;
+            }
+        }
+        paint(frame, magnitude, opacity);
+        return true;
+    }
+    let detail = (t.a * t.d).sqrt().max(t.a.max(t.d).min(1.));
+    let raster = ((detail * 16.).round() / 16.).max(1. / 16.);
+    let frame = shadow.frame;
+    if !soft::loom_turn_begin() {
+        return false;
+    }
+    paint([frame.x, frame.y, frame.width, frame.height].map(|v| (v * raster) as f32), raster, 1.);
+    let scale = stage(|s| f64::from(s.scale));
+    for clip in &batch.clips[..batch.depth] {
+        let shape = clip.points(scale);
+        let [x, y, w, h] = super::placement(shape.frame);
+        let [a, b, c, d] = shape.radii;
+        soft::loom_turn_clip(x, y, w, h, a, b, c, d);
+    }
+    soft::loom_turn_end(
+        (t.a / raster) as f32, 0., 0., (t.d / raster) as f32,
+        (t.tx + sample.pose.offset.x) as f32,
+        (t.ty + sample.pose.offset.y) as f32,
+        sample.pose.opacity as f32,
+    )
 }
 
 fn mask_parts(items: &[Item]) -> Vec<Range<usize>> {
@@ -783,6 +872,7 @@ mod tests {
                 blur_own: 0.,
             },
             zoom: None,
+            geometry: None,
             time: 0.05,
         };
         scene.exits.samples.push(sample);

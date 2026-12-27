@@ -534,6 +534,34 @@ impl Movers {
         playing.has(|c| c == channel).then(|| playing.clone())
     }
 
+    pub(super) fn exit_geometry(&self, e: u32, traits: &Traits) -> Option<ExitGeometry> {
+        let motion = self.motions.get(&e).filter(|motion| motion.paint == self.paint)?;
+        let straight = |turn: Turn| turn.angle == 0. && turn.scale.into_iter().all(|v| v.is_finite() && v > 0.);
+        if self.lag != 0. || self.tail != 0. || motion.settling.is_some()
+            || !straight(motion.turn.target) || motion.turn.start.is_some_and(|(turn, _)| !straight(turn))
+        {
+            return None;
+        }
+        let playing = motion.playing.as_ref();
+        if playing.is_some_and(|track| {
+            track.source.is_sampled || track.source.follows_timeline()
+                || track.has(|channel| matches!(channel, Channel::Rotation | Channel::Width | Channel::Height))
+        }) {
+            return None;
+        }
+        let keyed = playing.is_some_and(|track| track.has(|channel| {
+            matches!(channel, Channel::X | Channel::Y | Channel::ScaleX | Channel::ScaleY)
+        }));
+        (keyed || motion.size.runs() || motion.center.runs() || motion.turn.runs()).then(|| ExitGeometry {
+            center: motion.center,
+            size: motion.size,
+            turn: motion.turn,
+            playing: playing.cloned(),
+            flips: traits.flips,
+            mirrored: traits.is_mirrored,
+        })
+    }
+
     pub fn shown(&self, e: u32) -> Option<Shown> {
         self.motions.get(&e).filter(|motion| motion.paint == self.paint)?.shown
     }
@@ -560,6 +588,30 @@ impl Movers {
         {
             self.painted -= 1;
         }
+    }
+}
+
+pub(super) struct ExitGeometry {
+    center: Track<[f64; 2]>,
+    size: Track<Lengths<2>>,
+    turn: Track<Turn>,
+    playing: Option<Playing>,
+    flips: bool,
+    mirrored: bool,
+}
+
+impl ExitGeometry {
+    pub fn at(&self, time: f64) -> (Frame, Turn) {
+        let [x, y] = self.center.value(time);
+        let [width, height] = self.size.value(time).0;
+        let frame = Frame { x: x - width / 2.0, y: y - height / 2.0, width, height };
+        let mut turn = self.turn.value(time);
+        if let Some(track) = &self.playing
+            && let Some(progress) = track.progress(time)
+        {
+            keyframe_turn(&mut turn, |channel| track.value(channel, progress), self.flips, self.mirrored);
+        }
+        (frame, turn)
     }
 }
 
@@ -596,6 +648,25 @@ fn held(origin: f64, length: f64, shown: Option<f64>, anchor: f64, moves_anchor:
     (origin + (length - shown) * anchor + shift, shown)
 }
 
+fn keyframe_turn(turn: &mut Turn, sample: impl Fn(Channel) -> Option<f64>, flips: bool, mirrored: bool) {
+    if let Some(angle) = sample(Channel::Rotation) {
+        turn.angle = angle;
+    }
+    let scale = sample(Channel::Scale);
+    if let Some(across) = sample(Channel::ScaleX).or(scale) {
+        turn.scale[0] = if flips { -across } else { across };
+    }
+    if let Some(down) = sample(Channel::ScaleY).or(scale) {
+        turn.scale[1] = down;
+    }
+    if let Some(across) = sample(Channel::X) {
+        turn.offset[0] = if mirrored { -across } else { across };
+    }
+    if let Some(down) = sample(Channel::Y) {
+        turn.offset[1] = down;
+    }
+}
+
 fn play(playing: &Playing, traits: &Traits, shown: &mut Shown, theme: &Theme, blur_limit: f64, progress: f64) -> bool {
     let has_shadow = shown.shadow.is_some();
     let glides = |channel| playing.source.is_sampled && matches!(channel, Channel::Opacity | Channel::X | Channel::Y);
@@ -625,16 +696,7 @@ fn play(playing: &Playing, traits: &Traits, shown: &mut Shown, theme: &Theme, bl
         shown.blur = Some(blur.clamp(0.0, blur_limit));
     }
     shown.shadow_opacity = sample(Channel::ShadowOpacity).map(|opacity| opacity.clamp(0.0, 1.0));
-    if let Some(angle) = sample(Channel::Rotation) {
-        shown.turn.angle = angle;
-    }
-    let scale = sample(Channel::Scale);
-    if let Some(across) = sample(Channel::ScaleX).or(scale) {
-        shown.turn.scale[0] = if traits.flips { -across } else { across };
-    }
-    if let Some(down) = sample(Channel::ScaleY).or(scale) {
-        shown.turn.scale[1] = down;
-    }
+    keyframe_turn(&mut shown.turn, sample, traits.flips, traits.is_mirrored);
     let (width, height) = (sample(Channel::Width), sample(Channel::Height));
     let Frame { x, y, .. } = shown.frame;
     let (x, across) = held(x, shown.frame.width, width, traits.anchor[0], traits.moves_anchor);
@@ -648,12 +710,6 @@ fn play(playing: &Playing, traits: &Traits, shown: &mut Shown, theme: &Theme, bl
     }
     if let Some(opacity) = sample(Channel::Opacity) {
         shown.opacity = opacity.clamp(0.0, 1.0);
-    }
-    if let Some(across) = sample(Channel::X) {
-        shown.turn.offset[0] = if traits.is_mirrored { -across } else { across };
-    }
-    if let Some(down) = sample(Channel::Y) {
-        shown.turn.offset[1] = down;
     }
     true
 }
