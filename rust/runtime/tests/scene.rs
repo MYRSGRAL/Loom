@@ -15,6 +15,8 @@ const VIEWPORT: Size = Size { width: 300.0, height: 600.0 };
 
 struct Cells;
 
+impl loom_runtime::access::AccessHost for Cells {}
+
 impl TextHost for Cells {
     fn text(&mut self, item: TextItem<'_>, _: f64) -> TextAnswer {
         TextAnswer {
@@ -264,4 +266,127 @@ fn chart_commands_resolve_live_samples_for_the_shared_plotter() {
             page.draw(VIEWPORT);
         }
     }
+}
+
+#[test]
+fn surface_groups_limit_replication_and_backdrop_filters_by_document_trust() {
+    use loom_runtime::page::{Page as LivePage, Surface};
+    let bytes = hex_bytes(include_str!("fixtures/surface-filters.txt"));
+    for (trust, limit, blur) in [(Trust::App, 1000, 200.), (Trust::Untrusted, 64, 30.)] {
+        let surface = Surface { viewport: VIEWPORT, ..Surface::default() };
+        let mut page = LivePage::open_bytes(&bytes, trust, &[], &[], surface, &mut Cells).unwrap();
+        let snap = page.snapshot().unwrap();
+        let mut scene = Scene::default();
+        assert!(snap.layout.display_scene(snap.display, &mut scene));
+        let (copies, inside) = scene.commands.iter().enumerate().find_map(|(i, c)| match c.step {
+            Step::Group { effect: Effect::Replicate { copies, .. }, end } => Some((copies, i + 1..end as usize)),
+            _ => None,
+        }).unwrap();
+        assert!(scene.commands[inside].iter().any(|c| matches!(c.step, Step::Fill { .. })));
+        assert_eq!((copies.count, copies.offset, copies.scale, copies.delay), (limit, [3., 0.], 0.5, 0.1));
+        assert_eq!(copies.rotation, std::f64::consts::PI);
+        assert_eq!([0, 1, 4, 9].map(|i| copies.opacity(i)), [1., 0.75, 0., 0.]);
+        let filter = scene.commands.iter().find_map(|c| match c.step {
+            Step::Backdrop { filter, .. } => Some(filter), _ => None,
+        }).unwrap();
+        assert_eq!((filter.blur, filter.saturation, filter.brightness), (blur, 1.5, -0.25));
+        let next = page.step(&[Event::Set(SlotId(0), Input::Int(-3))], &[], surface, &mut Cells).unwrap();
+        assert!(next.layout.display_scene(next.display, &mut scene));
+        assert!(!scene.commands.iter().any(|c| matches!(c.step, Step::Group { effect: Effect::Replicate { .. }, .. })));
+    }
+}
+
+#[test]
+fn reducing_transparency_invalidates_the_glass_panel_once() {
+    let bytes = hex_bytes(include_str!("fixtures/glass-surface.txt"));
+    let mut page = Page::open(&bytes);
+    page.scene.set_reduced_transparency(true);
+    assert!(page.draw(VIEWPORT));
+    let (range,_) = page.scene.glass[0];
+    assert!(range.slice(&page.scene.commands).unwrap().iter().any(|c|matches!(c.step,Step::Fill{color,..} if color[3]==1.)));
+    assert!(!page.draw(VIEWPORT));
+}
+
+#[test]
+fn ink_replay_culls_clips_and_moves_damage_into_the_source_space() {
+    use loom_runtime::{display::{Affine, InkPlan, InkStep, Shell}, model::Frame};
+    let rect = |x: f64| Frame {x, y:0., width:10., height:10.};
+    let shell = |x| Shell {frame:rect(x), radii:[0.;4], smooth:false};
+    let paint = |x| Step::Fill {shell:shell(x),color:[1.;4]};
+    let mut scene=Scene::default();
+    scene.commands=[paint(80.), Step::Group{effect:Effect::Transform(Affine::moved(80.,0.)),end:5},
+        Step::Group{effect:Effect::Clip(shell(0.)),end:5},paint(0.),paint(30.),paint(80.)].map(|step| Command{element:0,instance:0,step}).to_vec();
+    use InkStep::*;
+    let mut plan=InkPlan::default();
+    assert_eq!(plan.replay(&scene,rect(80.)).unwrap(), &[Paint(0),Begin(1),Begin(2),Paint(3),End(2),End(1),Paint(5)]);
+    assert_eq!(plan.replay(&scene,rect(30.)).unwrap(), &[]);
+}
+
+#[test]
+fn ink_replay_keeps_the_whole_stencil_and_rejects_crossing_groups() {
+    use loom_runtime::{display::{InkPlan, InkStep, MaskOperand, Shell}, model::Frame};
+    let bounds=Frame{x:0.,y:0.,width:100.,height:10.};
+    let paint=|x| Step::Fill {shell:Shell{frame:Frame{x,width:10.,..bounds},radii:[0.;4],smooth:false},color:[1.;4]};
+    let mut scene=Scene::default();
+    scene.masks.push(MaskOperand::Shape(MaskKind::Content));
+    scene.commands=[Step::Group{effect:Effect::Mask{kind:MaskKind::Content,bounds,stencil:3,operand:0},end:5},
+        paint(0.),paint(80.),paint(0.),paint(80.)].map(|step| Command{element:0,instance:0,step}).to_vec();
+    use InkStep::*;
+    let mut plan=InkPlan::default();
+    assert_eq!(plan.replay(&scene,Frame{width:10.,..bounds}).unwrap(), &[Begin(0),Paint(1),Stencil(0),Paint(3),Paint(4),End(0)]);
+    scene.commands[1].step=Step::Group{effect:Effect::Opacity(0.5),end:4};
+    assert!(plan.replay(&scene,bounds).is_err());
+    scene.commands.clear();
+    assert!(plan.replay(&scene,bounds).unwrap().is_empty());
+}
+
+#[test]
+fn projective_groups_preserve_affine_columns_perspective_and_the_pivot() {
+    let bytes = hex_bytes(include_str!("fixtures/surface-matrix.txt"));
+    let mut page = Page::open(&bytes);
+    fn matrix(page: &Page<'_>) -> ([f64;16], [f64;2]) {
+        page.groups().into_iter().find_map(|(_, effect, _)| match effect {
+            Effect::Project{matrix,anchor}=>Some((page.scene.matrices[matrix as usize].0,anchor)), _=>None
+        }).unwrap()
+    }
+    let (m, anchor) = matrix(&page);
+    assert_eq!(m,[1.,0.,0.,0.,0.,1.,0.,0.,0.,0.,1.,0.,0.,12.,0.,1.]);
+    assert!(anchor.iter().all(|p| p.is_finite()));
+    let full = [1.,0.,0.,0.,0.,1.,0.,0.,0.,0.,1.,-0.002,8.,9.,10.,1.];
+    page.set(0,Input::Record(&[("matrix", Input::List(&full.map(Input::Double)))]));
+    assert_eq!(matrix(&page),(full,anchor));
+    page.set(0,Input::List(&[]));
+    assert!(page.scene.matrices.is_empty());
+    page.set(1,Input::Double(90.));
+    let (m,still)=matrix(&page);
+    assert_eq!(still,anchor);
+    assert!((m[6]-1.).abs()<1e-12);
+    assert!((m[7]+1./400.).abs()<1e-12);
+    assert_eq!(m[15],1.);
+}
+
+#[test]
+fn chart_selection_follows_ranges_series_ids_and_boolean_lists() {
+    let bytes = hex_bytes(include_str!("fixtures/chart-selection.txt"));
+    let mut page = Page::open(&bytes);
+    let state = |page: &Page<'_>| {
+        let chart = page.scene.commands.iter().find_map(|cmd| cmd.chart(&page.session, &page.layout).unwrap()).unwrap();
+        let data = chart.data(9).unwrap();
+        let selection = chart.selection(&data).unwrap();
+        (data, selection)
+    };
+    let (data, selection) = state(&page);
+    assert_eq!(selection.range, loom_charts::Span::new(0.2,0.8));
+    assert!(selection.dual_axis);
+    assert_eq!(selection.visible,[false,true]);
+    assert_eq!(selection.pie(&data,None,None).iter().map(|s|s.series).collect::<Vec<_>>(),[1]);
+    page.session.step(&[Event::Set(SlotId(0),Input::List(&[Input::Text("unknown")])),
+        Event::Set(SlotId(1),Input::Record(&[("min",Input::Double(1.)),("end",Input::Double(1.))]))]).unwrap();
+    page.draw(VIEWPORT);
+    let (_, selection) = state(&page);
+    assert_eq!(selection.range, loom_charts::Span::new(0.9,1.));
+    assert_eq!(selection.visible,[true,true]);
+    page.session.step(&[Event::Set(SlotId(0),Input::List(&[Input::Bool(false),Input::Bool(false)]))]).unwrap();
+    page.draw(VIEWPORT);
+    assert_eq!(state(&page).1.visible,[false,false]);
 }

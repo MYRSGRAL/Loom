@@ -129,10 +129,12 @@ pub(crate) struct DesktopPage {
     revisions: HostedRevisions,
     presenter: Presenter,
     pending: Option<Scene>,
+    last: Option<(Surface, Revision)>,
 }
 
 impl DesktopPage {
     pub(crate) fn begin(&mut self) {
+        self.pending = None;
         self.used = 0;
     }
     pub(crate) fn child(&mut self, name: &str, handle: u64) -> bool {
@@ -147,9 +149,11 @@ impl DesktopPage {
             return false;
         }
         if self.used == self.children.len() {
+            self.last = None;
             self.children
                 .push((name.to_owned(), handle, NativePage::default()));
         } else if self.children[self.used].0 != name || self.children[self.used].1 != handle {
+            self.last = None;
             self.children[self.used] = (name.to_owned(), handle, NativePage::default());
         }
         self.used += 1;
@@ -157,9 +161,24 @@ impl DesktopPage {
     }
 
     pub(crate) fn draw(&mut self, handle: u64, surface: Surface) -> Result<(), Error> {
-        self.children.truncate(self.used);
+        if self.children.len() != self.used {
+            self.last = None;
+            self.children.truncate(self.used);
+        }
         self.pending = None;
         loom_bridge::with_page_snapshot(handle, |snapshot| {
+            let stamp = (surface, Revision::from(&snapshot));
+            if self.last == Some(stamp)
+                && self.children.iter().all(|(_, id, page)| {
+                    loom_bridge::with_page_snapshot(*id, |s| {
+                        page.resources.text.revision() == Some((&s).into())
+                    }) == Some(true)
+                })
+            {
+                self.pending = self.presenter.scene.clone();
+                return Ok(());
+            }
+            self.last = None;
             self.root.prepare(&snapshot)?;
             let paint = PagePaint::new(snapshot.session);
             let mut slots = Vec::new();
@@ -195,11 +214,93 @@ impl DesktopPage {
                     .track_children(&mut self.revisions, &stamps)?;
                 self.presenter
                     .update(surface, scene.revision(), scene.frame())?;
+                self.last = Some(stamp);
                 self.pending = self.presenter.scene.clone();
                 Ok(())
             })
         })
         .ok_or(Error::Resource)?
+    }
+
+    pub(crate) fn place(
+        &mut self,
+        handle: u64,
+        surface: Surface,
+        x: f32,
+        y: f32,
+        background: u32,
+    ) -> Result<(), Error> {
+        if !x.is_finite() || !y.is_finite() {
+            return Err(Error::Geometry);
+        }
+        self.draw(handle, surface)?;
+        let scene = self.take().ok_or(Error::Resource)?;
+        let by = gpui::point(gpui::px(x), gpui::px(y));
+        super::stage(|stage| {
+            if !stage.is_painting || stage.blend.is_some() {
+                return Err(Error::Effect);
+            }
+            let outer = *stage.clips.last().ok_or(Error::Geometry)?;
+            let before = stage.frame.items.len();
+            let stops = stage.frame.stops.len();
+            let specks = scene.frame.as_ref().map_or(0, |f| f.specks);
+            if before + scene.items().len() + usize::from(background & 255 != 0)
+                > super::super::MAX_ITEMS
+                || stage.frame.specks + specks > super::super::MAX_ITEMS
+            {
+                return Err(Error::Limit);
+            }
+            if background & 255 != 0 {
+                let bounds = super::rect(x, y, surface.width, surface.height);
+                stage.frame.items.push(super::Item {
+                    clip: outer.intersect(&bounds),
+                    shape: super::Shape::Quad(
+                        bounds,
+                        Default::default(),
+                        super::Fill::Solid(super::rgba(background).into()),
+                        Default::default(),
+                        Default::default(),
+                    ),
+                    curve: gpui::CornerCurve::Circular,
+                });
+            }
+            for item in scene.items() {
+                let clip = (item.clip + by).intersect(&outer);
+                let shape = match &item.shape {
+                    super::Shape::Specks(items) => Some(super::Shape::Specks(
+                        items
+                            .iter()
+                            .map(|s| super::LoomSpeck {
+                                x: s.x + x,
+                                y: s.y + y,
+                                ..*s
+                            })
+                            .collect(),
+                    )),
+                    super::Shape::Group(..) => None,
+                    shape => super::super::replay::moved(shape, by, |at, len| {
+                        let next = stage.frame.stops.len() as u32;
+                        stage.frame.stops.extend_from_slice(
+                            &scene.stops()[at as usize..at as usize + len as usize],
+                        );
+                        next
+                    }),
+                };
+                let Some(shape) = shape else {
+                    stage.frame.items.truncate(before);
+                    stage.frame.stops.truncate(stops);
+                    return Err(Error::Effect);
+                };
+                stage.frame.items.push(super::Item {
+                    clip,
+                    shape,
+                    curve: item.curve,
+                });
+            }
+            stage.frame.specks += specks;
+            stage.frame.page_text.push(self.presenter.blocks.clone());
+            Ok(())
+        })
     }
 
     pub(crate) fn take(&mut self) -> Option<Scene> {

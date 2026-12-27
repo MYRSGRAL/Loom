@@ -1,4 +1,5 @@
 use super::{
+    caret_places::CaretPlaces,
     field::TextEdit,
     field_display::{FieldGeometry, FieldSpot},
 };
@@ -15,7 +16,12 @@ pub struct Line {
 
 pub trait ShapedField {
     fn glyph_x(&self, line: usize, byte: usize) -> f64;
-    fn caret_x(&self, line: usize, unit: usize) -> Option<f64>;
+    fn caret_places(&self, _line: usize) -> Option<&CaretPlaces> {
+        None
+    }
+    fn caret_x(&self, line: usize, unit: usize) -> Option<f64> {
+        self.caret_places(line)?.place(unit).map(|place| place.x)
+    }
     fn extents(&self, line: usize, bytes: Range<usize>, emit: impl FnMut(RangeInclusive<f64>));
 }
 

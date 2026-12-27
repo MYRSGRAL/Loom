@@ -28,13 +28,14 @@ static BOOL beganFrame;
 
 @implementation LoomMacDisplay {
     uint64_t _handle;
+    BOOL _enabled;
     CALayer *_root;
     NSMutableDictionary<NSNumber *,CALayer *> *_layers;
     NSMutableDictionary<NSNumber *,CALayer *> *_prepared;
     NSString *_fallbackReason;
 }
 
-+ (void)performFrame:(void (^)(void))updates {
++ (void)performFrame:(void (NS_NOESCAPE ^)(void))updates {
     if (!NSThread.isMainThread) { updates(); return; }
     frameDepth++;
     @try { updates(); }
@@ -49,6 +50,8 @@ static BOOL beganFrame;
 
 - (instancetype)initWithRoot:(CALayer *)root {
     if ((self = [super init])) {
+        NSDictionary *env = NSProcessInfo.processInfo.environment;
+        _enabled = [env[@"TG_RUST_UI"] isEqual:@"1"] && [env[@"TG_ISOLATED_PROFILE"] length];
         _root = root;
         _layers = [NSMutableDictionary new];
         _prepared = [NSMutableDictionary new];
@@ -97,6 +100,9 @@ static bool apply(uintptr_t context, uint32_t event, uint64_t identifier, uint64
         case 4: [display->_layers[key] removeFromSuperlayer]; [display->_layers removeObjectForKey:key]; return true;
         case 5: if (!frameDepth) { [CATransaction commit]; beganFrame = NO; } [display->_prepared removeAllObjects]; return true;
         case 6: [display->_prepared removeAllObjects]; return true;
+        case 7:
+            display->_fallbackReason = [[NSString alloc] initWithBytes:bytes length:length encoding:NSUTF8StringEncoding];
+            return true;
     }
     CALayer *layer = display->_layers[key];
     if (!layer) {
@@ -104,7 +110,7 @@ static bool apply(uintptr_t context, uint32_t event, uint64_t identifier, uint64
         layer.anchorPoint = CGPointZero;
         display->_layers[key] = layer;
     }
-    BOOL group = s->kind >= 4 && s->kind <= 8;
+    BOOL group = (s->kind >= 4 && s->kind <= 8) || s->kind == 14;
     CGRect bounds = (CGRect){group ? frame.origin : CGPointZero,frame.size};
     layer.bounds = bounds;
     layer.position = frame.origin;
@@ -144,6 +150,15 @@ static bool apply(uintptr_t context, uint32_t event, uint64_t identifier, uint64
             }
             break;
         }
+        case 14: {
+            CAShapeLayer *mask = (CAShapeLayer *)layer.mask ?: CAShapeLayer.layer;
+            mask.frame = bounds;
+            CGPathRef path = CGPathCreateWithRoundedRect((CGRect){CGPointZero,bounds.size},s->radii[0],s->radii[0],NULL);
+            mask.path = path;
+            CGPathRelease(path);
+            layer.mask = mask;
+            break;
+        }
         case 5: layer.opacity = s->args[0]; break;
         case 6: layer.affineTransform = CGAffineTransformMake(s->args[0],s->args[1],s->args[2],s->args[3],s->args[4],s->args[5]); break;
         case 8: {
@@ -176,8 +191,7 @@ static bool apply(uintptr_t context, uint32_t event, uint64_t identifier, uint64
 - (LoomMacDisplayResult)presentPage:(uint64_t)page scale:(CGFloat)scale {
     _fallbackReason = nil;
 #if DEBUG
-    NSDictionary *env = NSProcessInfo.processInfo.environment;
-    if (![env[@"TG_RUST_UI"] isEqual:@"1"] || ![env[@"TG_ISOLATED_PROFILE"] length]) _fallbackReason = @"Rust UI requires an isolated Debug profile";
+    if (!_enabled) _fallbackReason = @"Rust UI requires an isolated Debug profile";
     else if (!NSThread.isMainThread) _fallbackReason = @"Core Animation requires the main thread";
     else if (!loom_ca_open || !loom_ca_present || !loom_bridge_free) _fallbackReason = @"Mac display bridge is unavailable";
     else {

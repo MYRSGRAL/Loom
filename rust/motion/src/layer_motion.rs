@@ -154,3 +154,133 @@ impl MatchedViews {
         self.indexed = false;
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PixelAxis {
+    PositionX,
+    PositionY,
+    TranslationX,
+    TranslationY,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct PixelKey {
+    axis: PixelAxis,
+    from: f64,
+    to: f64,
+    scale: f64,
+    curve: Curve,
+}
+
+#[derive(Default)]
+pub struct PixelSteps {
+    tracks: Vec<(PixelKey, std::sync::Arc<PixelStepTrack>)>,
+}
+
+pub enum PixelAction {
+    Discrete(PixelAxis, std::sync::Arc<PixelStepTrack>),
+    Transform(Matrix),
+}
+
+impl PixelSteps {
+    pub const CACHE_LIMIT: usize = 64;
+
+    pub fn track(
+        &mut self,
+        axis: PixelAxis,
+        from: f64,
+        to: f64,
+        scale: f64,
+        curve: Curve,
+    ) -> Option<std::sync::Arc<PixelStepTrack>> {
+        let key = PixelKey { axis, from, to, scale, curve };
+        if let Some((_, track)) = self.tracks.iter().find(|(k, _)| *k == key) {
+            return Some(track.clone());
+        }
+        let made = std::sync::Arc::new(PixelStepTrack::new(from, to, scale, || match curve.kind {
+            crate::CurveKind::Bezier(points) => points,
+            crate::CurveKind::Preset(p) => p.control_points().map(|n| f64::from(n as f32)),
+            crate::CurveKind::Spring { .. } => [0., 0., 1., 1.],
+        })?);
+        if self.tracks.len() >= Self::CACHE_LIMIT {
+            self.tracks.clear();
+        }
+        self.tracks.push((key, made.clone()));
+        Some(made)
+    }
+
+    pub fn position(&mut self, from: Point, to: Point, scale: f64, curve: Curve, mut put: impl FnMut(PixelAction)) {
+        if matches!(curve.kind, crate::CurveKind::Spring { .. }) {
+            return;
+        }
+        for (axis, a, b) in [(PixelAxis::PositionX, from.x, to.x), (PixelAxis::PositionY, from.y, to.y)] {
+            if let Some(t) = self.track(axis, a, b, scale, curve) {
+                put(PixelAction::Discrete(axis, t))
+            }
+        }
+    }
+
+    pub fn transform(&mut self, from: Matrix, to: Matrix, scale: f64, curve: Curve, mut put: impl FnMut(PixelAction)) {
+        if matches!(curve.kind, crate::CurveKind::Spring { .. }) {
+            return;
+        }
+        let mut aligned = from;
+        aligned.0[12..14].copy_from_slice(&to.0[12..14]);
+        if aligned != to {
+            put(PixelAction::Transform(from));
+            return;
+        }
+        for (i, axis) in [(12, PixelAxis::TranslationX), (13, PixelAxis::TranslationY)] {
+            if let Some(t) = self.track(axis, from.0[i], to.0[i], scale, curve) {
+                put(PixelAction::Discrete(axis, t))
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct LayerGeometry {
+    pub bounds: Rect,
+    pub transform: bool,
+    pub children_transformed: bool,
+    pub placement: Placement,
+}
+
+#[derive(Clone, Copy)]
+pub enum Placement {
+    Model { position: Point, anchor: Point },
+    Native(Rect),
+}
+
+pub fn plain_origin(chain: &[LayerGeometry], ancestor_origin: Option<Point>) -> Option<Point> {
+    if ancestor_origin? != Point::default() {
+        return None;
+    }
+    let mut origin = Point::default();
+    for layer in chain {
+        if layer.bounds.origin != Point::default() || layer.transform || layer.children_transformed {
+            return None;
+        }
+        match layer.placement {
+            Placement::Native(frame) => {
+                origin.x += frame.min_x();
+                origin.y += frame.min_y();
+            }
+            Placement::Model { position, anchor } => {
+                origin.x += position.x - layer.bounds.width() * anchor.x;
+                origin.y += position.y - layer.bounds.height() * anchor.y;
+            }
+        }
+    }
+    Some(origin)
+}
+
+pub fn mirror_sign(track: &str, layer_scale: f64, scale: f64, x: f64, y: f64) -> f64 {
+    let side = match track {
+        "scale" | "rotation" => 1.,
+        "scaleX" => scale * x,
+        "scaleY" => scale * y,
+        _ => return 1.,
+    };
+    if (layer_scale < 0.) == (side < 0.) { 1. } else { -1. }
+}

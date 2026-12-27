@@ -7,7 +7,7 @@ use crate::{
         batch::{Change, Controls, TimedInput},
         page::ControlPage,
     },
-    display::{Display, Grid, Theme},
+    display::{Display, Grid},
     document::decode,
     layout::{
         box_model::Size,
@@ -506,11 +506,11 @@ impl<'doc> Page<'doc> {
         self.layout.row_keep = surface.row_keep;
         let theme_changed = surface.dark != self.surface.dark;
         if self.revision == 0 {
-            self.layout.theme = Theme::standard(surface.dark);
-        } else if theme_changed {
+            self.layout.theme = self.session.theme(surface.dark);
+        } else if theme_changed || environment_changed {
             self.layout.sync(&self.session)?;
             self.layout
-                .wear(Theme::standard(surface.dark), &self.session)?;
+                .wear(self.session.theme(surface.dark), &self.session)?;
         }
         if self.revision == 0
             || environment_changed

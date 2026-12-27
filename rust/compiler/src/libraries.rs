@@ -22,6 +22,7 @@ pub struct Function {
     pub optional: usize,
     pub kind: FunctionKind,
     pub waits: bool,
+    pub return_type: Option<String>,
     pub access: crate::Trust,
 }
 
@@ -93,7 +94,8 @@ impl Library {
                     _ => return Err(format!("{full}: unknown access")),
                 },
             };
-            functions.push(Function { name: full, parameters, optional, kind, waits, access });
+            let return_type = f.get("returnType").and_then(Value::as_str).map(str::to_owned);
+            functions.push(Function { name: full, parameters, optional, kind, waits, access, return_type });
         }
         let mut modifiers = Vec::new();
         for m in record.get("modifiers").and_then(Value::as_list).unwrap_or_default() {
@@ -119,6 +121,7 @@ impl Library {
                 optional,
                 kind: FunctionKind::Pure,
                 waits: false,
+                return_type: None,
                 access: crate::Trust::App,
             });
         }

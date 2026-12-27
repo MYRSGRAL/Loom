@@ -50,6 +50,7 @@ struct Presenter {
     next: u64,
     previous: Tree,
     scene: Scene,
+    reason: String,
 }
 
 fn open() -> LoomBridgeAnswer {
@@ -76,10 +77,16 @@ fn send(sink: Sink, context: usize, event: u32, id: u64, node: &Node) -> bool {
 
 impl Presenter {
     fn collect(&mut self, s: Snapshot<'_, '_>, scale: f64) -> Option<Tree> {
-        if !s.layout.display_scene(s.display, &mut self.scene)
-            || self.scene.guarded
-            || !self.scene.missing.is_empty()
-        {
+        if !s.layout.display_scene(s.display, &mut self.scene) {
+            self.reason = "Incomplete display scene".into();
+            return None;
+        }
+        if self.scene.guarded {
+            self.reason = "Scene requires capture protection".into();
+            return None;
+        }
+        if let Some((element, properties)) = self.scene.missing.first() {
+            self.reason = format!("Missing display operands {properties:#x} at element {element}");
             return None;
         }
         let (size, _) = s.display.surface()?;
@@ -116,6 +123,10 @@ impl Presenter {
                 }
                 Step::Border { shell, stroke } => {
                     if stroke.dash.count != 0 || stroke.trim.is_some() {
+                        self.reason = format!(
+                            "Unsupported dashed or trimmed border at element {}",
+                            cmd.element
+                        );
                         return None;
                     }
                     style.kind = 2;
@@ -162,7 +173,31 @@ impl Presenter {
                             style.kind = 8;
                             style.args[0] = r;
                         }
-                        _ => return None,
+                        Effect::Mask { kind, bounds, .. } => {
+                            if let Some(shell) = kind.shell(bounds) {
+                                style.kind = 14;
+                                style.shell(shell);
+                            } else {
+                                self.reason =
+                                    format!("Unsupported {kind:?} mask at element {}", cmd.element);
+                                return None;
+                            }
+                        }
+                        Effect::Project { .. } | Effect::Replicate { .. } => {
+                            let kind = if matches!(effect, Effect::Project { .. }) { "projective transform" } else { "replica group" };
+                            self.reason = format!("Unsupported {kind} at element {}", cmd.element);
+                            return None;
+                        }
+                        Effect::Mix(mode) => {
+                            self.reason =
+                                format!("Unsupported {mode:?} blend at element {}", cmd.element);
+                            return None;
+                        }
+                        other => {
+                            self.reason =
+                                format!("Unsupported effect {other:?} at element {}", cmd.element);
+                            return None;
+                        }
                     }
                 }
                 Step::Content(op) => {
@@ -269,7 +304,13 @@ impl Presenter {
                             style.args[0] = picture as f64;
                             style.color = tint.unwrap_or(color);
                         }
-                        _ => return None,
+                        Op::Corners { .. } | Op::Stroke { .. } => {
+                            self.reason = format!(
+                                "Unsupported content stroke or corners at element {}",
+                                cmd.element
+                            );
+                            return None;
+                        }
                     }
                 }
                 Step::Control { kind, frame } => {
@@ -291,7 +332,16 @@ impl Presenter {
                     style.flags = kind as u32;
                     node.resource = s.resources;
                 }
-                _ => return None,
+                step => {
+                    let kind = match step {
+                        Step::Path { .. } => "path",
+                        Step::Shade { .. } => "gradient",
+                        Step::Backdrop { .. } => "backdrop",
+                        _ => "drawing command",
+                    };
+                    self.reason = format!("Unsupported {kind} at element {}", cmd.element);
+                    return None;
+                }
             }
             if !style
                 .frame
@@ -332,13 +382,24 @@ fn present(handle: u64, page: u64, scale: f64, ctx: usize, sink: Sink) -> Option
     }
     let state = find::<Mutex<Presenter>>(handle)?;
     let mut state = state.try_lock().ok()?;
-    let (stamp, next) = with_page_snapshot(page, |s| {
+    state.reason.clear();
+    let snapshot = with_page_snapshot(page, |s| {
         let stamp = (s.session_id, s.revision, s.resources, scale.to_bits());
         if Some(stamp) == state.stamp {
             return Some((stamp, None));
         }
         Some((stamp, Some(state.collect(s, scale)?)))
-    })??;
+    })?;
+    let Some((stamp, next)) = snapshot else {
+        if !state.reason.is_empty() {
+            let failure = Node {
+                name: std::mem::take(&mut state.reason),
+                ..Node::default()
+            };
+            send(sink, ctx, 7, 0, &failure);
+        }
+        return None;
+    };
     let Some(next) = next else { return Some(0) };
     let old: HashMap<_, _> = state
         .previous

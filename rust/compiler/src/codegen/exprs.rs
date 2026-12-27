@@ -920,8 +920,8 @@ impl Codegen<'_> {
         if let Ast::Ident(name, _) = e {
             let mut current = scope.lookup_param(name)?;
             loop {
-                match &current.0 {
-                    Ast::Lambda(..) => return Some(current),
+                match current.0.as_ref() {
+                    Ast::Lambda(..) => return Some((Rc::unwrap_or_clone(current.0), current.1)),
                     Ast::Ident(next, _) => current = current.1.lookup_param(next)?,
                     _ => return None,
                 }
@@ -1015,7 +1015,9 @@ impl Codegen<'_> {
             frame.bind_local("$arguments", false);
             frame.set_local_count(caller.local_count() + EachOp::Map.frame() as i32);
             let body_scope = frame.child();
-            body_scope.set_params(bindings);
+            for (name, (value, origin)) in bindings {
+                body_scope.set_param(&name, value, origin);
+            }
             for (index, name) in parameters.iter().enumerate() {
                 let argument = Ast::Index(
                     Box::new(Ast::Ident("$arguments".into(), loc)),

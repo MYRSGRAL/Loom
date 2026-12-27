@@ -152,3 +152,60 @@ fn testATrackThatMovesOnOneAxisUsesTheScalarKeyPath() {
     t.feed(Value::new(Kind::Point, 3., 9.));
     assert_eq!(t.key_path(), "position");
 }
+
+#[test]
+fn pixel_cache_keeps_64_successful_tracks_and_handles_a_nondiscrete_transform() {
+    use std::sync::Arc;
+    let mut cache = PixelSteps::default();
+    let curve = Curve::named("easeOut", 0.2, 0.);
+    let a = cache.track(PixelAxis::PositionX, 0., 2., 2., curve).unwrap();
+    assert!(Arc::ptr_eq(&a, &cache.track(PixelAxis::PositionX, 0., 2., 2., curve).unwrap()));
+    for i in 1..64 {
+        cache.track(PixelAxis::PositionX, i as f64, i as f64 + 1., 1., curve);
+    }
+    assert!(cache.track(PixelAxis::PositionX, 0., 0., 1., curve).is_none());
+    assert!(Arc::ptr_eq(&a, &cache.track(PixelAxis::PositionX, 0., 2., 2., curve).unwrap()));
+    cache.track(PixelAxis::TranslationX, 1., 3., 1., curve);
+    assert!(!Arc::ptr_eq(&a, &cache.track(PixelAxis::PositionX, 0., 2., 2., curve).unwrap()));
+    let mut to = Matrix::IDENTITY;
+    to.0[0] = 2.;
+    let mut fallback = false;
+    cache.transform(Matrix::IDENTITY, to, 1., curve, |action| {
+        fallback = matches!(action, PixelAction::Transform(Matrix::IDENTITY))
+    });
+    assert!(fallback);
+}
+
+#[test]
+fn swipe_attachments_and_native_children_follow_the_row_once() {
+    let origin = Point { x: 9., y: 12. };
+    let size = loom_motion::Size { width: 31., height: 22. };
+    for masked in [false, true] {
+        for flat in [false, true] {
+            for contents in [false, true] {
+                let a = Attachments::new(masked, flat, contents, origin, size, 2.);
+                assert_eq!(a.strip, if masked { Attachment::AboveRow } else { Attachment::RowFront });
+                let follows = !masked && !flat && !contents;
+                assert_eq!(a.surface, if follows { Attachment::RowBack } else { Attachment::BelowRow });
+                assert_eq!(a.surface_frame.min_x(), if follows { 2. } else { 11. });
+                assert_eq!(a.surface_frame.size, loom_motion::Size { width: 27., height: 18. });
+            }
+        }
+    }
+    let mut p = NativePlacements::default();
+    assert!(p.sync(&[(1, 10.), (2, 20.)], 3., |_| panic!()));
+    assert!(!p.sync(&[(1, 11.), (2, 21.)], 4., |_| panic!()));
+    let mut places = Vec::new();
+    p.place(7., |id| (id == 1).then_some(5.), |k, v| places.push((k, v)));
+    assert_eq!(places, [(1, Point { x: 14., y: 5. })]);
+    let mut removed = Vec::new();
+    assert!(p.sync(&[], 0., |k| removed.push(k)));
+    assert_eq!(removed, [1, 2]);
+}
+
+#[test]
+fn a_constant_track_retains_the_last_signed_zero() {
+    let t = track(&[0., -0.]);
+    assert!(!t.animates());
+    assert_eq!(t.final_value().components[0].to_bits(), (-0.0_f64).to_bits());
+}

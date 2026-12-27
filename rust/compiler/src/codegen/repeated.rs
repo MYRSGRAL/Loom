@@ -33,7 +33,7 @@ enum Part {
 }
 
 enum Reference {
-    Param(Expr, Scope, Scope),
+    Param(Rc<Expr>, Scope, Scope),
     Local(i32),
 }
 

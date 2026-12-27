@@ -17,6 +17,8 @@ mod modules;
 mod pixels;
 mod repair;
 mod repeated;
+mod row_effects;
+mod row_height;
 mod scans;
 mod scene3d;
 mod shaders;
@@ -59,7 +61,7 @@ pub(crate) struct ScopeData {
     let_values: RefCell<HashMap<String, Ast>>,
     locals: RefCell<HashMap<String, i32>>,
     local_types: RefCell<HashMap<String, LoomType>>,
-    params: RefCell<HashMap<String, (Ast, Scope)>>,
+    params: RefCell<HashMap<String, (Rc<Ast>, Scope)>>,
     value_numbers: RefCell<HashMap<String, i32>>,
     component_slots: RefCell<Option<Rc<ComponentSlots>>>,
     caller: RefCell<Option<Scope>>,
@@ -137,14 +139,14 @@ impl Scope {
     }
 
     pub(crate) fn set_param(&self, name: &str, value: Ast, scope: Scope) {
-        self.0.params.borrow_mut().insert(name.to_owned(), (value, scope));
+        self.0.params.borrow_mut().insert(name.to_owned(), (Rc::new(value), scope));
     }
 
-    pub(crate) fn params(&self) -> HashMap<String, (Ast, Scope)> {
+    pub(crate) fn params(&self) -> HashMap<String, (Rc<Ast>, Scope)> {
         self.0.params.borrow().clone()
     }
 
-    pub(crate) fn set_params(&self, params: HashMap<String, (Ast, Scope)>) {
+    pub(crate) fn set_params(&self, params: HashMap<String, (Rc<Ast>, Scope)>) {
         *self.0.params.borrow_mut() = params;
     }
 
@@ -228,7 +230,7 @@ impl Scope {
         self.0.parent.as_ref().is_some_and(|p| p.declares_own(name))
     }
 
-    pub(crate) fn lookup_param(&self, name: &str) -> Option<(Ast, Scope)> {
+    pub(crate) fn lookup_param(&self, name: &str) -> Option<(Rc<Ast>, Scope)> {
         if self.0.locals.borrow().contains_key(name) {
             return None;
         }
@@ -577,7 +579,7 @@ pub(crate) fn compile<'a>(
     let scans = performance_checks && options.lints && !source.as_bytes().contains(&1);
     let (mut codegen, original) = codegen(source, options, options.lints, scans, source_map.is_some())?;
     codegen.retain_expressions = source_map.is_some();
-    if codegen.retain_expressions || (performance_checks && options.lints) {
+    if codegen.retain_expressions || (options.lints && (performance_checks || source.contains("for") || codegen.modules.is_some())) {
         codegen.view_sites = Some(ViewSites::new(options, codegen.modules.as_deref()));
     }
     let before_codegen = codegen.warnings.len();
@@ -1133,12 +1135,13 @@ impl<'a> Codegen<'a> {
             }
             handlers.push(crate::Handler { name: h.name.as_str().into(), parameters: h.params.len(), action });
         }
-        let host_lists = matches!(self.module_values.get("@prelude.growingLists"), Some(Value::List(_)));
-        if (!host_lists || self.performance_checks) && !self.dynamic_repeat_warnings.is_empty() {
-            let written = written_slots(&self.actions);
+        if self.performance_checks || !self.dynamic_repeat_warnings.is_empty() {
+            let written = if self.dynamic_repeat_warnings.is_empty() { HashSet::new() } else { written_slots(&self.actions) };
             let growing = self.module_values.get("@prelude.growingLists").and_then(Value::as_list)
-                .map(|words| growing_lists::places(&self.file, self.modules.as_deref(), words));
-            self.warn_about_eager_repeats(root, &written, growing.as_ref());
+                .map(|words| if self.performance_checks && !self.dynamic_repeat_warnings.is_empty() {
+                    growing_lists::places(&self.file, self.modules.as_deref(), words)
+                } else { HashSet::new() });
+            self.warn_about_rows(root, &written, growing.as_ref(), &state, &sources);
         }
         if self.performance_checks {
             self.warn_about_timeline_ends(root);
@@ -1507,25 +1510,7 @@ impl<'a> Codegen<'a> {
         index
     }
 
-    fn warn_about_eager_repeats(&mut self, root: i32, written: &HashSet<i32>, growing: Option<&HashSet<String>>) {
-        let mut pending: Vec<(i32, Option<NodeKind>)> = vec![(root, None)];
-        let mut warned: HashSet<String> = HashSet::new();
-        while let Some((index, parent)) = pending.pop() {
-            let node = &self.nodes[index as usize];
-            if parent != Some(NodeKind::List)
-                && parent != Some(NodeKind::Hlist)
-                && let Some(warning) = self.dynamic_repeat_warnings.get(&index)
-            {
-                let constant = self.constant_repeat_slots.get(&index).is_none_or(|s| written.contains(s));
-                let site = format!("{}:{}:{}", warning.file.as_deref().unwrap_or(""), warning.line, warning.column);
-                if constant && growing.is_none_or(|places| places.contains(&site)) && warned.insert(site) {
-                    self.warnings.push(warning.clone());
-                }
-            }
-            let container = if node.kind.is_transparent() { parent } else { Some(node.kind) };
-            pending.extend(node.children.iter().rev().map(|&c| (c, container)));
-        }
-    }
+
 }
 
 pub(crate) fn written_slots(actions: &[Action]) -> HashSet<i32> {

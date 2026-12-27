@@ -259,6 +259,10 @@ fn environment(
     std::sync::Arc<library::Library>,
     loom_runtime::environment::Environment<'static>,
 )> {
+    let (fields, palette) = match fields.split_last() {
+        Some((Input::Record(tokens), rest)) => (rest, Some(*tokens)),
+        _ => (fields, None),
+    };
     let (replies, translations) = match fields {
         [replies @ .., source] if replies.len() == 2 => (
             replies,
@@ -273,6 +277,18 @@ fn environment(
         discover,
     )?);
     let mut env = library.environment();
+    if let Some(palette) = palette {
+        let colors = palette
+            .iter()
+            .map(|&(name, value)| {
+                let &[r, g, b, a] = list(value)? else {
+                    return None;
+                };
+                Some((name, [number(r)?, number(g)?, number(b)?, number(a)?]))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        env = env.with_palette(colors).ok()?;
+    }
     if let Some(translations) = translations {
         env = env.with_translations(translations);
     }

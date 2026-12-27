@@ -8,6 +8,8 @@ The four-byte magic LPI1 precedes one value. Integers, doubles, lengths and fixe
 
 An opening packet is the list [surface, measurements, bindings, slots]. The surface fields in order are viewport width, height, time in seconds, scale factor, backing scale, flags, row-keep multiplier or null, and resource revision. Flag bits 1, 2, 4 and 8 select dark, right-to-left, reduced motion and accessibility. A binding is [name, kind, minimumTrust, minimumArity, maximumArity]. Kinds 0 through 3 mean pure, action, source and async. A slot is [compiledSlotIndex, initialValue].
 
+Open, requirements discovery and environment refresh accept an optional final record of host theme overrides. Each key names a token and each value is an sRGB list [red, green, blue, alpha] in 0…1. The runtime resolves the remaining tokens from the surface appearance. Send the complete set of overrides on each environment refresh, and supply the same palette to hosted child pages.
+
 Measurements come from the host in one batch. A text entry is [0, instance, text, lineLimit, offeredWidth, measuredWidth, measuredHeight, reusable]. An image entry is [1, name, width, height]. Missing required measurements refuse the frame. Advance the resource revision when resource measurements change.
 
 A step packet is [surface, measurements, events, scrolls]. Each scroll is [instance, distance]. Event lists are [0, slot, newValue], [1, handlerName, arguments], [2, time], [3, instance, property, arguments], [4, slot, generation, sourceValue], [5, request, branch, success, replyValue] or [6, instance, fromRow, toRow]. An idle tick accepts the four-byte magic LPI0 followed by binary64 time.

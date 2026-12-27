@@ -29,6 +29,7 @@ def prepare(swift, row, directory, profile):
 
 def host_environment(swift, bundle, directory, strings=None):
     env = dict(os.environ, TZ="UTC", LC_ALL="C")
+    env.setdefault("LOOM_PROOF_LOCALE_HOST", str(swift.resolve()))
     if strings:
         env["LOOM_PROOF_STRINGS"] = str(strings)
     mock = bundle / "page.mock.json"
@@ -70,10 +71,13 @@ def main():
     parser.add_argument("--manifest", type=Path, default=OUT / "proof/all/results.jsonl")
     parser.add_argument("--swift", type=Path, default=OUT / "swift/release/loom-runtime-record")
     parser.add_argument("--rust", type=Path, default=OUT / "rust/release/examples/proof-session")
+    parser.add_argument("--locale-host", type=Path, help="native formatter executable for this platform")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--prepare-only", action="store_true")
     modes.add_argument("--prepared", action="store_true")
     args = parser.parse_args()
+    if args.locale_host:
+        os.environ["LOOM_PROOF_LOCALE_HOST"] = str(args.locale_host.resolve(strict=True))
     folder = args.manifest.parent
     rows = [r for r in map(json.loads, args.manifest.read_text().splitlines()) if r["recorded"]]
     if not rows:

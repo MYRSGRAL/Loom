@@ -11,11 +11,8 @@ extension ImageLayer: LoomPostponableImage {
 extension LoomLayer: LoomThemeBoundLayer {}
 
 final class Renderer {
-    private var _theme: LoomTheme
     var theme: LoomTheme {
-        _read { yield _theme }
-        set {
-            _theme = newValue
+        didSet {
             wallpaperColors = nil
             themeWallpaperColors = nil
             resolvedWallpaper = nil
@@ -506,7 +503,7 @@ final class Renderer {
     }
 
     init(theme: LoomTheme, root: CALayer) {
-        self._theme = theme
+        self.theme = theme
         self.root = root
         LoomCaches.watchMemoryPressure()
     }
@@ -1142,7 +1139,7 @@ final class Renderer {
             return f.nativeBackground ? .solid : .bare
         }
         guard !e.style.transition.isEmpty, e.renderObject == nil || e.renderObject is FlatLayer else { return .none }
-        let kind = Flattener.textCellKind(e, theme: _theme)
+        let kind = Flattener.textCellKind(e, theme: theme)
         return animation > 0 && changesBackground(e, to: kind) ? .none : kind
     }
 
@@ -1151,7 +1148,7 @@ final class Renderer {
         switch kind {
         case .none: return false
         case .bare: return f.nativeBackground
-        case .solid: return !f.nativeBackground || f.appliedBackground != _theme.colorOrNil(e.style.background)
+        case .solid: return !f.nativeBackground || f.appliedBackground != theme.colorOrNil(e.style.background)
         }
     }
 
@@ -2984,7 +2981,7 @@ final class Renderer {
         let cs = child.style
         guard !cs.hidden, cs.background == nil, cs.borderWidth == 0, cs.opacity == 1,
               let box = LoomTheme.text(child, refreshedBy: textSystem), !box.key.secret else { return false }
-        let color = _theme.color(child.effectiveForeground, default: "text")
+        let color = theme.color(child.effectiveForeground, default: "text")
         let inset = cs.padding
         let align = cs.textAlign
         #if (DEBUG || LOOM_BENCH) && os(macOS)
@@ -3096,7 +3093,7 @@ final class Renderer {
         let clip = e.style.clip
         if l.modelMasksToBounds != clip { l.masksToBounds = clip }
         if nativeBackground {
-            let bg = _theme.colorOrNil(e.style.background)
+            let bg = theme.colorOrNil(e.style.background)
             if l.appliedBackground != bg {
                 l.backgroundColor = bg
                 l.appliedBackground = bg
@@ -3632,18 +3629,18 @@ final class Renderer {
         if bits.contains(.flat), let f = l as? FlatLayer {
             guard LoomThemedText.keepsAllLines(in: e, takesColors: takesColors) else { return false }
             if f.nativeBackground {
-                let bg = _theme.colorOrNil(s.background)
+                let bg = theme.colorOrNil(s.background)
                 if f.appliedBackground != bg {
                     f.backgroundColor = bg
                     f.appliedBackground = bg
                 }
                 if f.bareTextCell && paintSingleBareText(e, f, size: f.bounds.size) { return true }
-            } else if f.bareTextCell, s.background == nil || (_theme.colorOrNil(s.background)?.alpha ?? 0) == 0,
+            } else if f.bareTextCell, s.background == nil || (theme.colorOrNil(s.background)?.alpha ?? 0) == 0,
                       paintSingleBareText(e, f, size: f.bounds.size) {
                 return true
             }
             f.resetContentsRect()
-            f.paint(Flattener.plan(e, theme: _theme, scale: scale, interfaceScale: interfaceScale, text: textSystem, lift: isSourceImage, skipRootBackground: f.nativeBackground), size: f.bounds.size, scale: scale, async: false)
+            f.paint(Flattener.plan(e, theme: theme, scale: scale, interfaceScale: interfaceScale, text: textSystem, lift: isSourceImage, skipRootBackground: f.nativeBackground), size: f.bounds.size, scale: scale, async: false)
             return true
         }
         var ok = true

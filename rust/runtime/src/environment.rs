@@ -94,6 +94,7 @@ impl Translations {
 
 #[derive(Default)]
 pub struct Environment<'a> {
+    pub(crate) palette: HashMap<String, crate::display::Rgba>,
     integers: Option<&'a LocaleInteger>,
     pub(crate) synchronous_sources: bool,
     pub(crate) library_host: Option<std::sync::Arc<dyn crate::host::LibraryHost>>,
@@ -126,6 +127,28 @@ impl<'a> Environment<'a> {
             env.facts.entry(fact.opcode).or_default().push(*fact);
         }
         Ok(env)
+    }
+
+    pub fn with_palette<'s>(
+        mut self,
+        colors: impl IntoIterator<Item = (&'s str, crate::display::Rgba)>,
+    ) -> Result<Self> {
+        let mut remaining = STATE_BYTES;
+        let mut palette = HashMap::new();
+        for (name, rgba) in colors {
+            if palette.len() == COLLECTION_LIMIT {
+                return Err(Error::Limit("theme entries"));
+            }
+            charge_string(name, "", &mut remaining)?;
+            if name.is_empty()
+                || !rgba.iter().all(|c| (0.0..=1.0).contains(c))
+                || palette.insert(name.to_owned(), rgba).is_some()
+            {
+                return Err(Error::InvalidReference);
+            }
+        }
+        self.palette = palette;
+        Ok(self)
     }
 
     pub fn with_translations(mut self, translations: std::sync::Arc<Translations>) -> Self {

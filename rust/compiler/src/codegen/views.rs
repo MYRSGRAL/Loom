@@ -53,7 +53,9 @@ pub(super) fn literal_member(e: &Ast, scope: &Scope, depth: usize) -> Option<(As
     };
     let (mut value, mut origin) = (base.as_ref().clone(), scope.clone());
     while let Ast::Ident(name, _) = &value {
-        (value, origin) = origin.lookup_param(name)?;
+        let (resolved, caller) = origin.lookup_param(name)?;
+        value = Rc::unwrap_or_clone(resolved);
+        origin = caller;
     }
     if let Some(pair) = literal_member(&value, &origin, depth + 1) {
         (value, origin) = pair;

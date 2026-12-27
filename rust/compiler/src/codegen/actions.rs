@@ -326,12 +326,12 @@ impl Codegen<'_> {
 fn bound_state(name: &str, scope: &Scope) -> Option<String> {
     let (mut value, mut scope) = scope.lookup_param(name)?;
     while let Some((member, origin)) = super::views::literal_member(&value, &scope, 0) {
-        value = member;
+        value = member.into();
         scope = origin;
     }
-    match value {
-        Ast::Binding(state, _) if scope.lookup_param(&state).is_none() => Some(state),
-        Ast::Ident(next, _) | Ast::Binding(next, _) => bound_state(&next, &scope),
+    match value.as_ref() {
+        Ast::Binding(state, _) if scope.lookup_param(state).is_none() => Some(state.clone()),
+        Ast::Ident(next, _) | Ast::Binding(next, _) => bound_state(next, &scope),
         _ => None,
     }
 }
@@ -352,7 +352,7 @@ fn bound_item(name: &str, scope: &Scope) -> Option<BoundItem> {
         };
         Some(BoundItem { state, index: index.cloned(), field: field.map(str::to_owned), scope })
     };
-    match &value {
+    match value.as_ref() {
         Ast::Ident(next, _) | Ast::Binding(next, _) => bound_item(next, &scope),
         Ast::Index(base, index) => match &**base {
             Ast::Binding(state, _) => item(state, Some(index), None, scope),

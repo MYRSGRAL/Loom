@@ -110,6 +110,7 @@ pub(super) struct Bound {
     pub(super) node: u32,
     pub(super) instance: u32,
     pub(super) content: u64,
+    new_for_drawing: bool,
 }
 
 pub struct TextItem<'a> {
@@ -137,6 +138,7 @@ pub struct PageLayout {
     pub(crate) reaches: Vec<[f32; 4]>,
     pub(crate) effects: EffectTable,
     pub(crate) movers: Movers,
+    pub(crate) entrances: crate::display::Entrances,
     pub(crate) limits: MotionLimits,
     pub(crate) poses: Map<u32, Pose>,
     pub(crate) pictures: usize,
@@ -181,6 +183,7 @@ impl Default for PageLayout {
             reaches: Vec::new(),
             effects: EffectTable::default(),
             movers: Movers::default(),
+            entrances: Default::default(),
             limits: MotionLimits::TRUSTED,
             poses: Map::default(),
             pictures: 0,
@@ -609,7 +612,7 @@ impl PageLayout {
         self.bound[element as usize].node
     }
 
-    pub(super) fn identity(&self, element: u32) -> InstanceId {
+    pub(crate) fn identity(&self, element: u32) -> InstanceId {
         self.bound[element as usize].identity
     }
 
@@ -796,6 +799,7 @@ impl PageLayout {
             node: instance.node.0,
             instance: 0,
             content: 0,
+            new_for_drawing: self.entrances.observes(),
         };
         if e as usize == self.bound.len() {
             self.bound.push(bound);
@@ -821,6 +825,7 @@ impl PageLayout {
             self.poses.remove(&e);
             self.effects.remove(&e);
             self.movers.forget(e);
+            self.entrances.forget(e);
             self.layout.legends.remove(&e);
             self.layout.tree.remove(e);
         }
@@ -861,6 +866,14 @@ impl PageLayout {
         let tree = &mut self.layout.tree;
         let kind = tree.n(e).kind;
         let next = describe(session, &mut self.theme, kind, props, &self.limits)?;
+        if self.bound[e as usize].new_for_drawing {
+            self.bound[e as usize].new_for_drawing = false;
+            if let Some(prop) = props.iter().find(|p| p.key == 51)
+                && let Value::String(id) = prop.value
+            {
+                self.entrances.inserted(e, session.values().string(id)?);
+            }
+        }
         let clipped = std::mem::replace(&mut self.paints[e as usize], next.paint).clips;
         let still = next.pose.is_still();
         let old = if still { self.poses.remove(&e) } else { self.poses.insert(e, next.pose) };

@@ -60,7 +60,7 @@ impl Library {
             let (kind, access) = (field("kind")?, field("access")?);
             field("summary")?;
             optional(fields, "permission")?;
-            optional(fields, "returnType")?;
+            let return_type = optional(fields, "returnType")?.map(str::to_owned);
             if fields.get("examples").is_some_and(|v| !matches!(v, Value::Null)) {
                 strings(fields, "examples")?;
             }
@@ -98,6 +98,7 @@ impl Library {
                 kind,
                 access,
                 waits: false,
+                return_type,
             });
         }
         Ok(Self { name: name.into(), summary, binding, functions, modifiers: Vec::new() })

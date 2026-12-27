@@ -25,6 +25,7 @@ pub(crate) mod key {
     pub const MASK: u16 = 79;
     pub const PATH_DATA: u16 = 80;
     pub const PARTICLES: u16 = 82;
+    pub const REPLICATE: u16 = 83;
     pub const TRANSFORM: u16 = 84;
     pub const ANCHOR: u16 = 85;
     pub const BLEND: u16 = 86;
@@ -143,6 +144,29 @@ pub struct Line {
     pub join: Join,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BackdropFilter {
+    pub blur: f64,
+    pub saturation: f64,
+    pub brightness: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Replicas {
+    pub count: u16,
+    pub offset: [f64; 2],
+    pub rotation: f64,
+    pub scale: f64,
+    pub delay: f64,
+    pub opacity_step: f64,
+}
+
+impl Replicas {
+    pub fn opacity(self, copy: u16) -> f64 {
+        (1.0 + f64::from(copy) * self.opacity_step).clamp(0., 1.)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Effects {
     pub shadow: Option<Shadow>,
@@ -158,7 +182,9 @@ pub struct Effects {
     pub even_odd: bool,
     pub original_size: bool,
     pub anchor: Option<Anchor>,
-    pub backdrop: bool,
+    pub backdrop: Option<BackdropFilter>,
+    pub replicas: Option<Replicas>,
+    pub matrix: Option<std::sync::Arc<loom_motion::transforms::Matrix>>,
     pub glass: Option<super::GlassStyle>,
     pub guarded: bool,
     pub missing: u16,
@@ -326,6 +352,43 @@ fn gradient(fields: &Fields<'_>, theme: &mut Theme) -> Result<Option<Shades>> {
     let mut stops: Vec<_> = places.into_iter().zip(inks).collect();
     stops.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
     Ok(Some(Shades { shape, stops }))
+}
+
+fn surface_matrix(fields: &Fields<'_>) -> Result<Option<loom_motion::transforms::Matrix>> {
+    use loom_motion::transforms::{Affine, Matrix};
+    let list = match fields.record {
+        Value::List(range) => fields.values.list(range)?,
+        Value::Record(_) => match fields.find("matrix")?.or(fields.find("value")?) {
+            Some(Value::List(range)) => fields.values.list(range)?,
+            _ => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    let number = |i| fields.values.double(list[i]).unwrap_or(0.);
+    Ok(match list.len() {
+        6 => Some(Matrix::affine(Affine(std::array::from_fn(number)))),
+        16 => Some(Matrix(std::array::from_fn(number))),
+        _ => None,
+    })
+}
+
+fn rotation_3d(fields: &Fields<'_>) -> Result<Option<loom_motion::transforms::Matrix>> {
+    use loom_motion::transforms::Matrix;
+    let raw = fields.find("value")?.or(fields.find("angle")?).unwrap_or(fields.record);
+    let Some(angle) = fields.values.double(raw).filter(|n| n.is_finite() && *n != 0.) else {
+        return Ok(None);
+    };
+    let mut axis = [0.; 3];
+    let name = fields.input("axis")?;
+    let name = name.text().unwrap_or("y");
+    let i = if name.eq_ignore_ascii_case("x") { 0 } else if name.eq_ignore_ascii_case("z") { 2 } else { 1 };
+    axis[i] = angle;
+    let distance = fields.find("perspective")?.and_then(|v| fields.values.double(v)).unwrap_or(500.);
+    let mut matrix = Matrix::IDENTITY;
+    if distance.is_normal() && distance > 0. {
+        matrix.0[11] = -1. / distance;
+    }
+    Ok(Some(matrix.rotated(angle.abs() / 180. * std::f64::consts::PI, axis)))
 }
 
 fn corners(fields: &Fields<'_>, radius: f64) -> Result<Option<Corners>> {
@@ -600,6 +663,7 @@ impl Effects {
                 | key::KEYFRAMES..=key::MATCHED_GEOMETRY
                 | key::GRADIENT..=key::PATH_DATA
                 | key::PARTICLES
+                | key::REPLICATE
                 | key::TRANSFORM..=key::MASK_CONTENT
                 | key::CORNERS
                 | key::BORDER_SIDES
@@ -633,6 +697,8 @@ impl Effects {
     ) -> Result<Option<Self>> {
         let mut found = Self::default();
         let (mut plain, mut radius) = (0.0, 0.0);
+        let mut matrix = None;
+        let mut spin = None;
         let mut bends = None;
         let mut scrub = None;
         for prop in props.iter().filter(|p| p.action.is_none()) {
@@ -698,10 +764,34 @@ impl Effects {
                 key::PATH_DATA => found.path = value.text().filter(|s| !s.is_empty()).map(Into::into),
                 key::BLEND => found.mixing = mixing(value.text().unwrap_or("")),
                 key::BACKDROP => {
-                    found.backdrop = prop.value != Value::Null;
+                    let material = fields.find("material")?;
+                    found.glass = None;
+                    found.backdrop = None;
                     if fields.input("material")?.text() == Some("glass") || value.text() == Some("glass") {
                         found.glass = Some(glass(&fields, theme)?);
+                    } else if material.is_some() {
+                        found.missing = key::BACKDROP;
+                    } else if prop.value != Value::Null {
+                        let finite = |v| values.double(v).filter(|v| v.is_finite());
+                        let number = |key| -> Result<_> { Ok(fields.find(key)?.and_then(finite)) };
+                        let blur = number("blur")?.or(number("value")?).or_else(|| finite(prop.value)).unwrap_or(20.);
+                        found.backdrop = Some(BackdropFilter {
+                            blur: blur.clamp(0., limits.blur),
+                            saturation: number("saturation")?.unwrap_or(1.),
+                            brightness: number("brightness")?.unwrap_or(0.),
+                        });
                     }
+                }
+                key::REPLICATE if prop.value != Value::Null => {
+                    let count = fields.length("count")?.or(fields.length("value")?).or(value.double()).unwrap_or(1.);
+                    found.replicas = Some(Replicas {
+                        count: count.max(1.).min(f64::from(limits.replicas)) as u16,
+                        offset: [fields.length("x")?.unwrap_or(0.), fields.length("y")?.unwrap_or(0.)],
+                        rotation: fields.length("rotation")?.unwrap_or(0.) * std::f64::consts::PI / 180.,
+                        scale: fields.length("scale")?.unwrap_or(1.),
+                        delay: fields.length("delay")?.unwrap_or(0.),
+                        opacity_step: fields.length("opacity")?.or(fields.length("alpha")?).unwrap_or(0.),
+                    });
                 }
                 key::STROKE => found.line.trim = Some(trim(&fields, value)?),
                 key::DASH => dash(&mut found.line, &fields)?,
@@ -733,9 +823,9 @@ impl Effects {
                     found.anchor = Some(anchor(&fields, value)?);
                 }
                 key::PREVENTS_CAPTURE => found.guarded = value.truthy(),
-                key::ROTATION_3D
-                | key::PARTICLES
-                | key::TRANSFORM
+                key::ROTATION_3D => spin = rotation_3d(&fields)?,
+                key::TRANSFORM if kind != Kind::Scene3D => matrix = surface_matrix(&fields)?,
+                key::TRANSFORM | key::PARTICLES
                 | key::SHADER
                 | key::MATCHED_GEOMETRY
                 | key::SPEED
@@ -748,6 +838,10 @@ impl Effects {
         if let Some(record) = bends {
             found.corners = corners(&Fields { values, record }, radius)?;
         }
+        found.matrix = match (matrix, spin) {
+            (Some(base), Some(rotation)) => Some(base.concat(rotation)),
+            (matrix, spin) => matrix.or(spin),
+        }.map(std::sync::Arc::new);
         found.plain_shadow = plain;
         if found.shadow.is_none() && plain > 0.0 {
             found.shadow = Some(Shadow {

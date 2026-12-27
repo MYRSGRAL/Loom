@@ -1,7 +1,7 @@
 use crate::{list::Error, sampling::bytes};
 use loom_pixels::{Clip, Image, Page};
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct PictureBitmap {
     width: usize,
     height: usize,
@@ -67,15 +67,38 @@ impl PictureBitmap {
             }
         }
         let stride = width * 4;
+        let mut bitmap = Self::from_bgra(width, height, stride, pixels)?;
+        bitmap.apply(opaque, program, images, clip)?;
+        Ok(bitmap)
+    }
+
+    pub fn painted(
+        &self,
+        opaque: bool,
+        program: &[f64],
+        images: &[Image<'_>],
+        clip: &Clip<'_>,
+    ) -> Result<Self, Error> {
+        let mut next = self.clone();
+        next.apply(opaque, program, images, Some(clip))?;
+        Ok(next)
+    }
+
+    fn apply(
+        &mut self,
+        opaque: bool,
+        program: &[f64],
+        images: &[Image<'_>],
+        clip: Option<&Clip<'_>>,
+    ) -> Result<(), Error> {
         let page = Page {
-            width,
-            height,
-            bytes_per_row: stride,
+            width: self.width,
+            height: self.height,
+            bytes_per_row: self.stride,
             is_opaque: opaque,
         };
-        loom_pixels::draw(&mut pixels, &page, program, images, clip)
-            .map_err(|_| Error::Resource)?;
-        Self::from_bgra(width, height, stride, pixels)
+        loom_pixels::draw(&mut self.pixels, &page, program, images, clip)
+            .map_err(|_| Error::Resource)
     }
 }
 

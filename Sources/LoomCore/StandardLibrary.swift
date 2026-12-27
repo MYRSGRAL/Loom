@@ -603,92 +603,77 @@ extension VM {
         let timeZone = env?.loomTimeZone ?? LoomEnvironmentDefaults.timeZone
         switch fn {
         case .formatNumber, .formatCurrency:
-            let currencyCode: String?
-            let maxFractionDigits: Int?
+            let currencyCode = fn == .formatCurrency ? option.asString : nil
             if fn == .formatCurrency {
-                guard let code = option.asString, code.utf8.count == 3,
-                      code.utf8.allSatisfy({ (65...90).contains($0) }) else { return .null }
-                currencyCode = code
-                maxFractionDigits = nil
-            } else {
-                currencyCode = nil
-                maxFractionDigits = option.asInt.map { max(0, min($0, 12)) }
+                guard let code = currencyCode, code.utf8.count == 3, code.utf8.allSatisfy({ (65...90).contains($0) }) else { return .null }
             }
+            let maxFractionDigits = currencyCode == nil ? option.asInt.map { max(0, min($0, 12)) } : nil
             if currencyCode == nil, let whole = LoomFormatters.wholeNumber(input),
                let text = LoomFormatters.formatInteger(whole, locale: locale) { return string(text) }
             let number: NSNumber
             if case let .int(integer) = input { number = LoomFormatters.exactNumber(Int64(integer)) } else { number = NSNumber(value: value) }
             return LoomFormatters.formatNumber(number, locale: locale, currencyCode: currencyCode, maxFractionDigits: maxFractionDigits).map(string) ?? .null
+        case .formatDate, .relativeDate:
+            return LoomFormatters.dateLabel(fn, value: value, args: args, locale: locale, timeZone: timeZone)
+        case .formatFileSize:
+            guard value >= 0 else { return .null }
+            if #available(macOS 10.15, *) {
+                return LoomFormatters.formatFileSize(value, locale: locale).map(string) ?? .null
+            }
+            return string(ByteCountFormatter.string(fromByteCount: input.asInt.map(Int64.init) ?? Int64.max, countStyle: .file))
+        case .formatDuration:
+            if option.asString == "full" {
+                guard value >= 0, value <= 253_402_300_799 else { return .null }
+                return LoomFormatters.formatFullDuration(value, locale: locale).map(string) ?? .null
+            }
+            return LoomFormatters.durationLabel(value, locale: locale)
+        default: return .null
+        }
+    }
+
+}
+
+struct FormatterKey<Context: Hashable, Option: Hashable>: Hashable {
+    let context: Context
+    let option: Option
+}
+
+enum LoomFormatters {
+    static func dateLabel(_ fn: Builtin, value: Double, args: ValueBuffer, locale: Locale, timeZone: TimeZone) -> Value {
+        let option = args.count > 1 ? args[1] : .null
+        switch fn {
         case .formatDate:
             guard value.magnitude <= 253_402_300_799,
                   let zoned = LoomLocaleFormatters.locale(args.count > 2 ? args[2] : nil, fallback: locale),
                   let zone = LoomLocaleFormatters.timeZone(args.count > 3 ? args[3] : nil, fallback: timeZone) else { return .null }
             if case let .record(format) = option {
                 guard let fixed = LoomFormatters.FixedDate(format) else { return .null }
-                return string(LoomFormatters.formatDate(Date(timeIntervalSince1970: value), locale: zoned, timeZone: zone, fixed: fixed))
+                return VM.string(LoomFormatters.formatDate(Date(timeIntervalSince1970: value), locale: zoned, timeZone: zone, fixed: fixed))
             }
             let name = option.isNull ? "medium" : option.asString ?? ""
-            if let style = LoomFormatters.DateStyle(name) {
-                return string(LoomFormatters.formatDate(Date(timeIntervalSince1970: value), locale: zoned, timeZone: zone, style: style))
+            if let style = LoomFormatters.DateStyle(rawValue: name) {
+                return VM.string(LoomFormatters.formatDate(Date(timeIntervalSince1970: value), locale: zoned, timeZone: zone, style: style))
             }
             guard LoomLocaleFormatters.isTemplate(name) else { return .null }
-            return string(LoomLocaleFormatters.formatTemplate(Date(timeIntervalSince1970: value), template: name, locale: zoned, timeZone: zone))
+            return VM.string(LoomLocaleFormatters.formatTemplate(Date(timeIntervalSince1970: value), template: name, locale: zoned, timeZone: zone))
         case .relativeDate:
             guard let reference = option.asDouble, reference.isFinite,
                   reference.magnitude <= 253_402_300_799, value.magnitude <= 253_402_300_799 else { return .null }
-            #if canImport(Darwin)
             if #available(macOS 10.15, *) {
-                return string(LoomFormatters.formatRelativeDate(Date(timeIntervalSince1970: value), relativeTo: Date(timeIntervalSince1970: reference), locale: locale, timeZone: timeZone))
+                return VM.string(LoomFormatters.formatRelativeDate(Date(timeIntervalSince1970: value), relativeTo: Date(timeIntervalSince1970: reference), locale: locale, timeZone: timeZone))
             }
-            return duration(abs(value - reference), locale: locale)
-            #else
-            return string(LoomFormatters.formatRelativeDate(Date(timeIntervalSince1970: value), relativeTo: Date(timeIntervalSince1970: reference), locale: locale, timeZone: timeZone))
-            #endif
-        case .formatFileSize:
-            guard value >= 0 else { return .null }
-            #if canImport(Darwin)
-            if #available(macOS 10.15, *) {
-                return LoomFormatters.formatFileSize(value, locale: locale).map(string) ?? .null
-            }
-            return string(ByteCountFormatter.string(fromByteCount: input.asInt.map(Int64.init) ?? Int64.max, countStyle: .file))
-            #else
-            return LoomFormatters.formatFileSize(value, locale: locale).map(string) ?? .null
-            #endif
-        case .formatDuration:
-            if option.asString == "full" {
-                guard value >= 0, value <= 253_402_300_799 else { return .null }
-                return LoomFormatters.formatFullDuration(value, locale: locale).map(string) ?? .null
-            }
-            return duration(value, locale: locale)
+            return durationLabel(abs(value - reference), locale: locale)
         default: return .null
         }
     }
 
-    private static func duration(_ seconds: Double, locale: Locale) -> Value {
+    static func durationLabel(_ seconds: Double, locale: Locale) -> Value {
         guard seconds >= 0, seconds <= 253_402_300_799 else { return .null }
-        return LoomFormatters.formatDuration(seconds, locale: locale).map(string) ?? .null
+        return formatDuration(seconds, locale: locale).map(VM.string) ?? .null
     }
-}
 
-enum LoomFormatters {
-    enum DateStyle: Hashable {
+    enum DateStyle: String {
         case short, medium, long, full, time, dateTime, shortDateTime, longDateTime, mediumDateTime, dateTimeSeconds
-
-        init?(_ raw: String) {
-            switch raw {
-            case "short": self = .short
-            case "medium": self = .medium
-            case "long": self = .long
-            case "full": self = .full
-            case "time": self = .time
-            case "dateTime": self = .dateTime
-            case "shortDateTime": self = .shortDateTime
-            case "longDateTime": self = .longDateTime
-            case "mediumDateTime": self = .mediumDateTime
-            case "dateTimeSeconds": self = .dateTimeSeconds
-            default: return nil
-            }
-        }
     }
 
     struct FixedDate: Hashable {
@@ -696,26 +681,21 @@ enum LoomFormatters {
         let style: DateStyle
         let gregorian: Bool
 
+        init(style: DateStyle) {
+            self.style = style
+            self.gregorian = false
+        }
+
         init?(_ record: LoomRecord) {
             guard record.allSatisfy({ ["pattern", "style", "calendar"].contains($0.0) }) else { return nil }
-            switch record["calendar"] ?? .null {
-            case .null: gregorian = false
-            case .string("gregorian"): gregorian = true
-            default: return nil
-            }
-            switch (record["pattern"] ?? .null, record["style"] ?? .null) {
-            case let (.string(text), .null) where !text.isEmpty && text.utf8.count <= 64:
-                pattern = text
-                style = .medium
-            case (.null, .null):
-                pattern = nil
-                style = .medium
-            case let (.null, .string(name)):
-                guard let named = DateStyle(name) else { return nil }
-                pattern = nil
-                style = named
-            default: return nil
-            }
+            let calendar = record["calendar"] ?? .null
+            guard calendar.isNull || calendar == .string("gregorian") else { return nil }
+            gregorian = !calendar.isNull
+            let format = record["pattern"] ?? .null, named = record["style"] ?? .null
+            guard format.isNull || (named.isNull && format.asString.map { !$0.isEmpty && $0.utf8.count <= 64 } == true),
+                  let style = named.isNull ? DateStyle.medium : named.asString.flatMap(DateStyle.init(rawValue:)) else { return nil }
+            self.pattern = format.asString
+            self.style = style
         }
     }
 
@@ -725,24 +705,14 @@ enum LoomFormatters {
         let format: FixedDate
     }
 
-    private struct BoundedCache<Key: Hashable, Entry> {
+    struct BoundedCache<Key: Hashable, Entry> {
         private var entries: [Key: Entry] = [:]
-        private let limit: Int
-
-        init(limit: Int = 64) {
-            self.limit = limit
-        }
-
         mutating func value(for key: Key, make: () -> Entry) -> Entry {
-            if let existing = entries[key] { return existing }
-            if entries.count >= limit { entries.removeAll(keepingCapacity: true) }
-            let created = make()
-            entries[key] = created
-            return created
+            update(for: key, make: make) { $0 }
         }
 
         mutating func update<Result>(for key: Key, make: () -> Entry, _ body: (inout Entry) -> Result) -> Result {
-            if entries[key] == nil, entries.count >= limit { entries.removeAll(keepingCapacity: true) }
+            if entries[key] == nil, entries.count >= 64 { entries.removeAll(keepingCapacity: true) }
             return body(&entries[key, default: make()])
         }
     }
@@ -753,39 +723,22 @@ enum LoomFormatters {
         let maxFractionDigits: Int?
     }
 
-    private struct DateKey: Hashable {
-        let locale: Locale
-        let timeZone: TimeZone
-        let style: DateStyle
-    }
-
-    private struct LocaleZoneKey: Hashable {
-        let locale: Locale
-        let timeZone: TimeZone
-    }
-
-    private struct ISOKey: Hashable {
-        let timeZone: TimeZone
-        let fractionalSeconds: Bool
-    }
-
     private static let lock = NSLock()
     private static var numberCache = BoundedCache<NumberKey, NumberFormatter>()
     private static var integerTexts = BoundedCache<Locale, LocaleIntegerText?>()
     private static var durationTexts = BoundedCache<Locale, LocaleDurationText>()
     private static var fileSizeTexts = BoundedCache<Locale, LocaleFileSizeText>()
-    private static var dateCache = BoundedCache<DateKey, DateFormatter>()
     private static var fixedDateCache = BoundedCache<FixedDateKey, DateFormatter>()
     #if canImport(Darwin)
     private static var durationCache = BoundedCache<Locale, DateComponentsFormatter>()
     #endif
-    private static var isoCache = BoundedCache<ISOKey, ISO8601DateFormatter>()
+    private static var isoCache = BoundedCache<FormatterKey<TimeZone, Bool>, ISO8601DateFormatter>()
 
     #if canImport(Darwin)
     @available(macOS 10.15, *)
     private enum Modern {
         static let units: [UnitInformationStorage] = [.bytes, .kilobytes, .megabytes, .gigabytes, .terabytes, .petabytes]
-        static var relativeCache = BoundedCache<LocaleZoneKey, RelativeDateTimeFormatter>()
+        static var relativeCache = BoundedCache<FormatterKey<Locale, TimeZone>, RelativeDateTimeFormatter>()
         static var fileSizeCache = BoundedCache<Locale, MeasurementFormatter>()
     }
     #endif
@@ -841,18 +794,7 @@ enum LoomFormatters {
     }
 
     static func formatDate(_ date: Date, locale: Locale, timeZone: TimeZone, style: DateStyle) -> String {
-        let timeZone = LoomLocaleFormatters.formatterZone(timeZone, at: date)
-        let key = DateKey(locale: locale, timeZone: timeZone, style: style)
-        lock.lock()
-        defer { lock.unlock() }
-        let formatter = dateCache.value(for: key) {
-            let f = DateFormatter()
-            f.locale = locale
-            f.timeZone = timeZone
-            set(style, on: f)
-            return f
-        }
-        return formatter.string(from: date)
+        formatDate(date, locale: locale, timeZone: timeZone, fixed: FixedDate(style: style))
     }
 
     private static func set(_ style: DateStyle, on f: DateFormatter) {
@@ -893,7 +835,7 @@ enum LoomFormatters {
 
     private static let fileSizePowers: [Int64] = [1, 1_000, 1_000_000, 1_000_000_000, 1_000_000_000_000, 1_000_000_000_000_000]
 
-    private static func scaledFileSize(_ value: Double) -> (count: Double, exponent: Int) {
+    static func scaledFileSize(_ value: Double) -> (count: Double, exponent: Int) {
         guard value.isFinite, value >= 0 else { return (0, 0) }
         let largest = fileSizePowers.count - 1
         var exponent = value >= 1 ? Int(max(0, min(Double(largest), log10(value) / 3))) : 0
@@ -922,7 +864,7 @@ enum LoomFormatters {
     #if canImport(Darwin)
     @available(macOS 10.15, *)
     static func formatRelativeDate(_ date: Date, relativeTo reference: Date, locale: Locale, timeZone: TimeZone) -> String {
-        let key = LocaleZoneKey(locale: locale, timeZone: timeZone)
+        let key = FormatterKey(context: locale, option: timeZone)
         lock.lock()
         defer { lock.unlock() }
         let formatter = Modern.relativeCache.value(for: key) {
@@ -964,15 +906,10 @@ enum LoomFormatters {
         return formatter.string(from: seconds)
     }
 
-    private struct FullDurationKey: Hashable {
-        let locale: Locale
-        let hours: Bool
-    }
-
-    private static var fullDurationCache = BoundedCache<FullDurationKey, DateComponentsFormatter>()
+    private static var fullDurationCache = BoundedCache<FormatterKey<Locale, Bool>, DateComponentsFormatter>()
 
     static func formatFullDuration(_ seconds: Double, locale: Locale) -> String? {
-        let key = FullDurationKey(locale: locale, hours: seconds >= 3_600)
+        let key = FormatterKey(context: locale, option: seconds >= 3_600)
         lock.lock()
         defer { lock.unlock() }
         let formatter = fullDurationCache.value(for: key) {
@@ -980,7 +917,7 @@ enum LoomFormatters {
             var calendar = Calendar.current
             calendar.locale = locale
             f.calendar = calendar
-            f.allowedUnits = key.hours ? [.hour, .minute, .second] : [.minute, .second]
+            f.allowedUnits = (seconds >= 3_600) ? [.hour, .minute, .second] : [.minute, .second]
             f.unitsStyle = .full
             return f
         }
@@ -1032,7 +969,7 @@ enum LoomFormatters {
 
     static func formatISO8601(_ date: Date, in zone: TimeZone, fractionalSeconds: Bool) -> String {
         let zone = LoomLocaleFormatters.formatterZone(zone, at: date)
-        let key = ISOKey(timeZone: zone, fractionalSeconds: fractionalSeconds)
+        let key = FormatterKey(context: zone, option: fractionalSeconds)
         lock.lock()
         defer { lock.unlock() }
         let formatter = isoCache.value(for: key) {

@@ -1,0 +1,145 @@
+#![forbid(unsafe_code)]
+use loom_runtime::{
+    binary::DecodeProfile,
+    display::{Display, Effect, Grid, Scene, Stage, Step},
+    document::decode,
+    layout::{
+        box_model::Size,
+        engine::TextAnswer,
+        page::{PageLayout, TextHost, TextItem},
+    },
+    model::Trust,
+    session::{Event, Session},
+};
+
+struct Host;
+
+impl TextHost for Host {
+    fn text(&mut self, _: TextItem<'_>, _: f64) -> TextAnswer {
+        TextAnswer {
+            size: Size::default(),
+            reusable: true,
+        }
+    }
+    fn image(&mut self, _: &str) -> Size {
+        Size::default()
+    }
+}
+
+#[test]
+fn inserted_element_moves_in_the_scene_and_the_retained_display() {
+    let hex = "4c4f4f4d040007000776697369626c6504626c7565037265641a67726f7740302e352f312f6c696e6561722b626c7572382b78340473686f770468696465000101010003010100010002010001020100000101000002051100030a0003100b00031011000502001100040a0003400b00032011000503330005040013000001010f000126010001020000000200030402050000060001000700";
+    let bytes: Vec<_> = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect();
+    let mut session = Session::open(decode(&bytes, DecodeProfile::Bundled).unwrap(), Trust::App).unwrap();
+    let mut page = PageLayout::default();
+    let mut scene = Scene::default();
+    let viewport = Size {
+        width: 100.,
+        height: 100.,
+    };
+    let mut list = Display::default();
+    page.show(&mut session, &mut Host, viewport).unwrap();
+    page.scene_at(Stage::at(0.), viewport, Grid::default(), &mut scene);
+    session.step(&[Event::Handler("show", &[])]).unwrap();
+    page.show(&mut session, &mut Host, viewport).unwrap();
+    for t in [1., 1.5, 2.] {
+        assert!(page.scene_at(Stage::at(t), viewport, Grid::default(), &mut scene));
+        page.display(viewport, Grid::default(), &mut list);
+        let mut retained = Scene::default();
+        assert!(page.display_scene(&list, &mut retained));
+        assert_eq!(scene.commands, retained.commands);
+        let fills = scene
+            .commands
+            .iter()
+            .filter(|c| matches!(c.step, Step::Fill { .. }))
+            .count();
+        assert_eq!(fills, if t == 1. { 1 } else { 2 });
+        if t == 1.5 {
+            for effect in [Effect::Opacity(0.5), Effect::Blur(4.)] {
+                assert!(
+                    scene
+                        .commands
+                        .iter()
+                        .any(|c| matches!(c.step,Step::Group{effect:e,..} if e==effect)),
+                    "{effect:?}"
+                );
+            }
+            assert!(
+                scene
+                    .commands
+                    .iter()
+                    .any(|c| matches!(c.step,Step::Group{effect:Effect::Transform(m),..} if m.a==0.75 && m.d==0.75))
+            );
+        }
+    }
+    assert!(!page.scene_at(Stage::at(3.), viewport, Grid::default(), &mut scene));
+}
+
+#[test]
+fn swiping_writes_only_changed_properties_and_ignores_a_stale_timer() {
+    use loom_motion::{
+        Point, Size, SwipeLayout, SwipeMetrics, SwipeMotion,
+        swipe_scene::{Change, Scene},
+    };
+    use loom_runtime::controls::{
+        swipe::Run,
+        swipe_drawing::{Frame, Render, SwipeDrawing, Wake},
+    };
+    let layout = SwipeLayout {
+        metrics: SwipeMetrics::new(64., false, 1., 14.),
+        buttons: vec![],
+        direction: 1.,
+        size: Size {
+            width: 200.,
+            height: 64.,
+        },
+        scale: 1.,
+    };
+    let scene = Scene {
+        layout: &layout,
+        row: true,
+        surface: true,
+        strip_follows: false,
+        surface_follows: false,
+        origin: Point::default(),
+    };
+    let mut run = Run::new(1., 0., SwipeMotion::default());
+    let mut draw = SwipeDrawing::default();
+    let frame = || Frame {
+        now: 0.,
+        row_translation: 0.,
+        icons: &[],
+        playing: &[],
+    };
+    assert_eq!(draw.render(&mut run, 0.), Render::Now);
+    let mut writes = 0;
+    draw.draw(
+        &mut run,
+        &scene,
+        frame(),
+        |cmd| {
+            if matches!(cmd, Change::Set(..)) {
+                writes += 1
+            }
+        },
+        |_, _, _| {},
+    );
+    assert_eq!(writes, 5);
+    draw.draw(
+        &mut run,
+        &scene,
+        frame(),
+        |_| panic!("unchanged swipe was emitted"),
+        |_, _, _| {},
+    );
+    run.begin();
+    let Render::Drag { deadline } = draw.render(&mut run, 1.) else {
+        panic!("missing idle deadline")
+    };
+    assert_eq!(draw.wake(&mut run, 1., true), Wake::In(deadline - 1.));
+    assert_eq!(draw.wake(&mut run, deadline, true), Wake::Draw(run.time));
+    assert_eq!(draw.wake(&mut run, deadline, false), Wake::Ignore);
+}

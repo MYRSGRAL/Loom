@@ -129,3 +129,5 @@ mod tests {
 }
 
 mod picture;
+
+mod picture_layer;

@@ -371,7 +371,7 @@ impl PageLayout {
                 reach = joined(reach, around(pose.bounds(framed(reach))));
             }
         }
-        if self.effects.get(&e).is_some_and(|effects| effects.motions.is_some()) && !self.layout.tree.style(e).has(flag::HIDDEN) {
+        if self.effects.get(&e).is_some_and(|effects| effects.motions.is_some() || effects.matrix.is_some() || effects.replicas.is_some_and(|r| r.count > 1)) && !self.layout.tree.style(e).has(flag::HIDDEN) {
             reach = EVERYWHERE;
         }
         self.layout.tree.m(e).bits |= bit::REACHED;

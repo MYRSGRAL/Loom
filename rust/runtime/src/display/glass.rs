@@ -14,6 +14,17 @@ pub struct GlassStyle {
     pub clear: bool,
 }
 
+impl GlassStyle {
+    pub(crate) fn shell(self, mut shell: super::Shell) -> super::Shell {
+        if self.radius.is_some() || shell.radii == [0.; 4] {
+            let limit = 0.5 * shell.frame.width.min(shell.frame.height).max(0.);
+            shell.radii = [self.radius.unwrap_or(16.).clamp(0., limit); 4];
+            shell.smooth = false;
+        }
+        shell
+    }
+}
+
 pub fn glass_fill(theme: &Theme, dark: bool, shown: Option<Rgba>, alpha: f64, reduce_transparency: bool) -> Rgba {
     let color = shown.unwrap_or_else(|| theme.token("card"));
     let share = shown.map_or(alpha, |t| t[3]);

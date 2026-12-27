@@ -65,7 +65,7 @@ pub fn with_page_scene<'a, T>(
 pub struct Presenter {
     stage: Stage,
     scene: Option<Scene>,
-    blocks: text::batch::Retained,
+    blocks: std::rc::Rc<text::batch::Retained>,
     last: Option<(Surface, Revision)>,
 }
 
@@ -148,11 +148,14 @@ impl Presenter {
                 .as_ref()
                 .filter(|_| same_environment)
                 .map_or(Damage::Full, |old| damage::changed(old, &next, surface));
-            self.blocks
-                .replace(next.items().iter().filter_map(|item| match item.shape {
-                    Shape::Text(handle, ..) => Some(handle),
-                    _ => None,
-                }));
+            if std::rc::Rc::strong_count(&self.blocks) != 1 {
+                self.blocks = Default::default();
+            }
+            let blocks = std::rc::Rc::get_mut(&mut self.blocks).unwrap();
+            blocks.replace(next.items().iter().filter_map(|item| match item.shape {
+                Shape::Text(handle, ..) => Some(handle),
+                _ => None,
+            }));
             self.scene = Some(next);
             self.last = Some((surface, revision));
             changed

@@ -1,4 +1,7 @@
 import Foundation
+let bench = CommandLine.arguments.contains("--bench")
+var digest: UInt64 = 0
+for _ in 0..<(bench ? 64 : 1) {
 for i in 0..<96 {
     let size = CGSize(width: 260 + i, height: 60 + i % 11)
     let buttons = (0..<(i % 5)).map { j in
@@ -11,6 +14,12 @@ for i in 0..<96 {
     motion.configure(layout.parameters(isDestructive: false))
     motion.settle(to: motion.parameters.openDistance,velocity: Double(i),animated: true)
     let result = scene.simulate(motion,horizon: [0,10,600][i % 3],animatedIcons: Array(buttons.indices),playing: buttons.map { _ in false })
+    if bench {
+        for track in result.tracks {
+            digest = digest &+ UInt64(track.steps.count) &+ Double(track.last.a).bitPattern
+        }
+        continue
+    }
     print(i,result.steps,result.tracks.count)
     for track in result.tracks {
         for (step,value) in zip(track.steps, track.values) {
@@ -19,3 +28,5 @@ for i in 0..<96 {
     }
     for change in result.iconChanges { print(change.step,change.index,change.playing ? 1 : 0) }
 }
+}
+if bench { print(digest) }

@@ -11,7 +11,6 @@ extension Builtin {
 
 public enum LoomLocaleFormatters {
     private static let lock = NSLock()
-    private static let capacity = 64
 
     #if canImport(ObjectiveC)
     private static let currentUsesFahrenheit = usesFahrenheit(Locale.current)
@@ -51,7 +50,7 @@ public enum LoomLocaleFormatters {
         let degrees = (fahrenheit ? celsius * 9 / 5 + 32 : celsius).rounded(.toNearestOrEven) + 0
         lock.lock()
         defer { lock.unlock() }
-        let formatter = cached(&temperatureFormatters, locale) {
+        let formatter = temperatureFormatters.value(for: locale) {
             let f = NumberFormatter()
             f.locale = locale
             f.maximumFractionDigits = 0
@@ -72,38 +71,19 @@ public enum LoomLocaleFormatters {
         let timeZone: TimeZone
         let pattern: String
         let currentCalendar: Bool
+        let template: Bool
     }
 
-    private struct PercentKey: Hashable {
-        let locale: Locale
-        let maxFractionDigits: Int?
-    }
-
-    private struct Separators {
-        let decimal: String
-        let grouping: String
-    }
-
-    private static var templateFormatters: [ZoneLocaleKey: DateFormatter] = [:]
-    private static var shortTimeFormatters: [Locale: DateFormatter] = [:]
-    private static var patternFormatters: [PatternKey: DateFormatter] = [:]
-    private static var patterns: [ZoneLocaleKey: String] = [:]
-    private static var clocks: [Locale: Bool] = [:]
-    private static var percentFormatters: [PercentKey: NumberFormatter] = [:]
-    private static var temperatureFormatters: [Locale: NumberFormatter] = [:]
-    private static var separators: [Locale: Separators] = [:]
-    private static var calendars: [TimeZone: Calendar] = [:]
+    private static var patternFormatters = LoomFormatters.BoundedCache<PatternKey, DateFormatter>()
+    private static var patterns = LoomFormatters.BoundedCache<ZoneLocaleKey, String>()
+    private static var clocks = LoomFormatters.BoundedCache<Locale, Bool>()
+    private static var percentFormatters = LoomFormatters.BoundedCache<FormatterKey<Locale, Int?>, NumberFormatter>()
+    private static var temperatureFormatters = LoomFormatters.BoundedCache<Locale, NumberFormatter>()
+    private static var separators = LoomFormatters.BoundedCache<Locale, (decimal: String, grouping: String)>()
+    private static var calendars = LoomFormatters.BoundedCache<TimeZone, Calendar>()
     #if os(Linux) || os(Android)
-    private static var zoneFiles: [String: Bool] = [:]
+    private static var zoneFiles = LoomFormatters.BoundedCache<String, Bool>()
     #endif
-
-    private static func cached<Key: Hashable, Entry>(_ table: inout [Key: Entry], _ key: Key, _ make: () -> Entry) -> Entry {
-        if let existing = table[key] { return existing }
-        if table.count >= capacity { table.removeAll(keepingCapacity: true) }
-        let created = make()
-        table[key] = created
-        return created
-    }
 
     static func locale(_ value: Value?, fallback: Locale) -> Locale? {
         guard let value, !value.isNull else { return fallback }
@@ -159,7 +139,7 @@ public enum LoomLocaleFormatters {
     private static func hasFile(_ zone: TimeZone) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        return cached(&zoneFiles, zone.identifier) { FileManager.default.fileExists(atPath: "/usr/share/zoneinfo/" + zone.identifier) }
+        return zoneFiles.value(for: zone.identifier) { FileManager.default.fileExists(atPath: "/usr/share/zoneinfo/" + zone.identifier) }
     }
     #endif
 
@@ -238,7 +218,7 @@ public enum LoomLocaleFormatters {
         lock.lock()
         defer { lock.unlock() }
         let key = ZoneLocaleKey(locale: locale, timeZone: .current, pattern: template)
-        return cached(&patterns, key) {
+        return patterns.value(for: key) {
             localizedPattern(template, locale: locale)
         }
     }
@@ -252,55 +232,35 @@ public enum LoomLocaleFormatters {
         if namesZone(template) {
             return formatPattern(date, pattern: templatePattern(template, locale: locale), locale: locale, timeZone: timeZone, currentCalendar: false)
         }
-        let timeZone = formatterZone(timeZone, at: date)
-        lock.lock()
-        defer { lock.unlock() }
-        let key = ZoneLocaleKey(locale: locale, timeZone: timeZone, pattern: template)
-        let formatter = cached(&templateFormatters, key) {
-            let f = DateFormatter()
-            f.locale = locale
-            f.timeZone = timeZone
-            f.dateFormat = localizedPattern(template, locale: locale)
-            return f
-        }
-        return formatter.string(from: date)
+        return formatPattern(date, pattern: template, locale: locale, timeZone: timeZone, currentCalendar: false, template: true)
     }
 
-    static func formatPattern(_ date: Date, pattern: String, locale: Locale, timeZone: TimeZone, currentCalendar: Bool) -> String {
-        let pattern = zonePattern(pattern, in: timeZone, at: date, locale: locale)
+    static func formatPattern(_ date: Date, pattern: String, locale: Locale, timeZone: TimeZone, currentCalendar: Bool, template: Bool = false) -> String {
+        let pattern = template ? pattern : zonePattern(pattern, in: timeZone, at: date, locale: locale)
         let timeZone = formatterZone(timeZone, at: date)
         lock.lock()
         defer { lock.unlock() }
-        let key = PatternKey(locale: locale, timeZone: timeZone, pattern: pattern, currentCalendar: currentCalendar)
-        let formatter = cached(&patternFormatters, key) {
+        let key = PatternKey(locale: locale, timeZone: timeZone, pattern: pattern, currentCalendar: currentCalendar, template: template)
+        let formatter = patternFormatters.value(for: key) {
             let f = DateFormatter()
             f.locale = locale
             if currentCalendar { f.calendar = calendar(in: timeZone) }
             f.timeZone = timeZone
-            f.dateFormat = pattern
+            f.dateFormat = template ? localizedPattern(pattern, locale: locale) : pattern
             return f
         }
         return formatter.string(from: date)
     }
 
     static func shortTime(hour: Int, minute: Int, locale: Locale) -> String {
-        lock.lock()
-        defer { lock.unlock() }
-        let formatter = cached(&shortTimeFormatters, locale) {
-            let f = DateFormatter()
-            f.locale = locale
-            f.timeZone = TimeZone(secondsFromGMT: 0)
-            f.dateStyle = .none
-            f.timeStyle = .short
-            return f
-        }
-        return formatter.string(from: Date(timeIntervalSince1970: TimeInterval(hour * 3600 + minute * 60)))
+        let date = Date(timeIntervalSince1970: TimeInterval(hour * 3600 + minute * 60))
+        return LoomFormatters.formatDate(date, locale: locale, timeZone: LoomDate.utc, style: .time)
     }
 
     static func uses12HourClock(locale: Locale) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        return cached(&clocks, locale) {
+        return clocks.value(for: locale) {
             let pattern = DateFormatter.dateFormat(fromTemplate: "j", options: 0, locale: locale) ?? "H"
             var quoted = false
             for character in pattern {
@@ -319,24 +279,23 @@ public enum LoomLocaleFormatters {
 
     static func compactNumber(_ value: Int64, locale: Locale) -> String? {
         if value.magnitude < 1000 { return "\(value)" }
-        return compactNumber(value, iteration: 0).map { $0.replacingOccurrences(of: ".", with: locale.decimalSeparator ?? ".") }
-    }
-
-    private static func compactNumber(_ value: Int64, iteration: Int) -> String? {
-        let suffixes = ["K", "M", "B", "T"]
-        guard iteration < suffixes.count else { return nil }
-        let scaled = Double(value / 100) / 10.0
-        guard scaled.magnitude < 1000 else { return compactNumber(Int64(scaled), iteration: iteration + 1) }
-        if scaled == 1 { return "\(Int(scaled))\(suffixes[iteration])" }
-        var result = "\(scaled * 10 / 10)"
-        if result.hasSuffix(".0") { result = String(result.prefix(result.count - 2)) }
-        return result + suffixes[iteration]
+        var remaining = value
+        for suffix in ["K", "M", "B", "T"] {
+            let scaled = Double(remaining / 100) / 10
+            if scaled.magnitude < 1000 {
+                let label = String(scaled * 10 / 10)
+                let number = label.hasSuffix(".0") ? String(label.dropLast(2)) : label
+                return number.replacingOccurrences(of: ".", with: locale.decimalSeparator ?? ".") + suffix
+            }
+            remaining = Int64(scaled)
+        }
+        return nil
     }
 
     static func percent(_ fraction: Double, maxFractionDigits: Int?, locale: Locale) -> String? {
         lock.lock()
         defer { lock.unlock() }
-        let formatter = cached(&percentFormatters, PercentKey(locale: locale, maxFractionDigits: maxFractionDigits)) {
+        let formatter = percentFormatters.value(for: FormatterKey(context: locale, option: maxFractionDigits)) {
             let f = NumberFormatter()
             f.locale = locale
             f.numberStyle = .percent
@@ -371,20 +330,19 @@ public enum LoomLocaleFormatters {
     static func numberSeparators(locale: Locale) -> (decimal: String, grouping: String) {
         lock.lock()
         defer { lock.unlock() }
-        let found = cached(&separators, locale) {
+        return separators.value(for: locale) {
             let f = NumberFormatter()
             f.locale = locale
             f.numberStyle = .decimal
-            return Separators(decimal: f.decimalSeparator ?? ".", grouping: f.groupingSeparator ?? ",")
+            return (decimal: f.decimalSeparator ?? ".", grouping: f.groupingSeparator ?? ",")
         }
-        return (found.decimal, found.grouping)
     }
 
     static func parts(of date: Date, timeZone: TimeZone) -> LoomDate.Parts {
         let offset = timeZone.secondsFromGMT(for: date)
         if let parts = LoomDate.parts(date, offset: offset) { return parts }
         lock.lock()
-        let calendar = cached(&calendars, timeZone) {
+        let calendar = calendars.value(for: timeZone) {
             var made = Calendar(identifier: .gregorian)
             made.timeZone = timeZone
             return made
@@ -458,46 +416,21 @@ extension VM {
         let environmentZone = env?.loomTimeZone ?? LoomEnvironmentDefaults.timeZone
         func argument(_ index: Int) -> Value? { index < args.count ? args[index] : nil }
         switch fn {
+        case .shortTime, .datePattern, .formatPercent, .formatDatePattern:
+            return LoomLocaleFormatters.foundationText(fn, args, env)
         case .dateParts:
             guard let seconds = argument(0)?.asDouble, seconds.isFinite, seconds.magnitude <= 253_402_300_799,
                   let zone = LoomLocaleFormatters.timeZone(argument(1), fallback: environmentZone) else { return .null }
             let p = LoomLocaleFormatters.parts(of: Date(timeIntervalSince1970: seconds), timeZone: zone)
             return datePartsShape.make(.int(p.year), .int(p.month), .int(p.day), .int(p.hour), .int(p.minute), .int(p.second),
                                        .int(p.weekday), .int(p.dayOfYear), .int(p.offset))
-        case .shortTime:
-            guard let hour = argument(0)?.asInt, let minute = argument(1)?.asInt, (0...23).contains(hour), (0...59).contains(minute),
-                  let locale = LoomLocaleFormatters.locale(argument(2), fallback: environmentLocale) else { return .null }
-            return string(LoomLocaleFormatters.shortTime(hour: hour, minute: minute, locale: locale))
         case .uses12HourClock:
             guard let locale = LoomLocaleFormatters.locale(argument(0), fallback: environmentLocale) else { return .null }
             return .bool(LoomLocaleFormatters.uses12HourClock(locale: locale))
-        case .datePattern:
-            guard let template = argument(0)?.asString, LoomLocaleFormatters.isTemplate(template),
-                  let locale = LoomLocaleFormatters.locale(argument(1), fallback: environmentLocale) else { return .null }
-            return string(LoomLocaleFormatters.templatePattern(template, locale: locale))
-        case .formatPercent:
-            guard let fraction = argument(0)?.asDouble, fraction.isFinite,
-                  let locale = LoomLocaleFormatters.locale(argument(2), fallback: environmentLocale) else { return .null }
-            let digits: Int?
-            if let option = argument(1), !option.isNull {
-                guard let count = option.asInt else { return .null }
-                digits = max(0, min(count, 12))
-            } else {
-                digits = nil
-            }
-            return LoomLocaleFormatters.percent(fraction, maxFractionDigits: digits, locale: locale).map(string) ?? .null
         case .currencyName:
             guard let code = argument(0)?.asString, code.utf8.count == 3, code.utf8.allSatisfy({ (65...90).contains($0) || (97...122).contains($0) }),
                   let locale = LoomLocaleFormatters.locale(argument(1), fallback: environmentLocale) else { return .null }
             return string(LoomLocaleFormatters.currencyName(code.uppercased(), locale: locale))
-        case .formatDatePattern:
-            guard let seconds = argument(0)?.asDouble, seconds.isFinite, seconds.magnitude <= 253_402_300_799,
-                  let pattern = argument(1)?.asString, !pattern.isEmpty, pattern.utf8.count <= 64,
-                  let locale = LoomLocaleFormatters.locale(argument(2), fallback: environmentLocale),
-                  let zone = LoomLocaleFormatters.timeZone(argument(3), fallback: environmentZone) else { return .null }
-            let calendar = argument(4)
-            guard calendar == nil || calendar == .null || calendar?.asString == "current" || calendar?.asString == "locale" else { return .null }
-            return string(LoomLocaleFormatters.formatPattern(Date(timeIntervalSince1970: seconds), pattern: pattern, locale: locale, timeZone: zone, currentCalendar: calendar?.asString == "current"))
         case .formatCompactNumber:
             guard let value = argument(0), let number = LoomLocaleFormatters.compactNumberInput(value),
                   let locale = LoomLocaleFormatters.locale(argument(1), fallback: environmentLocale) else { return .null }
@@ -505,30 +438,114 @@ extension VM {
         case .formatUnits:
             guard let value = argument(0), let parsed = LoomLocaleFormatters.unitsDigits(value),
                   let decimals = argument(1)?.asInt, (0...30).contains(decimals) else { return .null }
-            var maxFraction = decimals
-            if let option = argument(2), !option.isNull {
-                guard let count = option.asInt else { return .null }
-                maxFraction = max(0, min(count, decimals))
+            func fraction(_ index: Int, fallback: Int, limit: Int) -> Int? {
+                guard let value = argument(index), !value.isNull else { return fallback }
+                return value.asInt.map { max(0, min($0, limit)) }
             }
-            var minFraction = 0
-            if let option = argument(3), !option.isNull {
-                guard let count = option.asInt else { return .null }
-                minFraction = max(0, min(count, maxFraction))
+            func separator(_ index: Int, fallback: String) -> String? {
+                guard let value = argument(index), !value.isNull else { return fallback }
+                guard let text = value.asString, text.utf8.count <= 8 else { return nil }
+                return text
             }
             let defaults = LoomLocaleFormatters.numberSeparators(locale: environmentLocale)
-            var decimalSeparator = defaults.decimal
-            var groupingSeparator = defaults.grouping
-            if let option = argument(4), !option.isNull {
-                guard let text = option.asString, text.utf8.count <= 8 else { return .null }
-                decimalSeparator = text
-            }
-            if let option = argument(5), !option.isNull {
-                guard let text = option.asString, text.utf8.count <= 8 else { return .null }
-                groupingSeparator = text
-            }
+            guard let maxFraction = fraction(2, fallback: decimals, limit: decimals),
+                  let minFraction = fraction(3, fallback: 0, limit: maxFraction),
+                  let decimalSeparator = separator(4, fallback: defaults.decimal),
+                  let groupingSeparator = separator(5, fallback: defaults.grouping) else { return .null }
             return string(LoomLocaleFormatters.formatUnits(negative: parsed.negative, digits: parsed.digits, decimals: decimals, maxFraction: maxFraction, minFraction: minFraction, decimalSeparator: decimalSeparator, groupingSeparator: groupingSeparator))
         default:
             return .null
+        }
+    }
+}
+
+extension LoomLocaleFormatters {
+    static func foundationText(_ fn: Builtin, _ args: ValueBuffer, _ env: LoomEnvironment?) -> Value {
+        let environmentLocale = env?.loomLocale ?? LoomEnvironmentDefaults.locale
+        let environmentZone = env?.loomTimeZone ?? LoomEnvironmentDefaults.timeZone
+        func argument(_ index: Int) -> Value? { index < args.count ? args[index] : nil }
+        switch fn {
+        case .shortTime:
+            guard let hour = argument(0)?.asInt, let minute = argument(1)?.asInt, (0...23).contains(hour), (0...59).contains(minute),
+                  let locale = Self.locale(argument(2), fallback: environmentLocale) else { return .null }
+            return VM.string(Self.shortTime(hour: hour, minute: minute, locale: locale))
+        case .datePattern:
+            guard let template = argument(0)?.asString, Self.isTemplate(template),
+                  let locale = Self.locale(argument(1), fallback: environmentLocale) else { return .null }
+            return VM.string(Self.templatePattern(template, locale: locale))
+        case .formatPercent:
+            guard let fraction = argument(0)?.asDouble, fraction.isFinite,
+                  let locale = Self.locale(argument(2), fallback: environmentLocale) else { return .null }
+            let option = argument(1) ?? .null
+            guard option.isNull || option.asInt != nil else { return .null }
+            let digits = option.asInt.map { max(0, min($0, 12)) }
+            return Self.percent(fraction, maxFractionDigits: digits, locale: locale).map(VM.string) ?? .null
+        case .formatDatePattern:
+            guard let seconds = argument(0)?.asDouble, seconds.isFinite, seconds.magnitude <= 253_402_300_799,
+                  let pattern = argument(1)?.asString, !pattern.isEmpty, pattern.utf8.count <= 64,
+                  let locale = Self.locale(argument(2), fallback: environmentLocale),
+                  let zone = Self.timeZone(argument(3), fallback: environmentZone) else { return .null }
+            let calendar = argument(4)
+            guard calendar == nil || calendar == .null || calendar?.asString == "current" || calendar?.asString == "locale" else { return .null }
+            return VM.string(Self.formatPattern(Date(timeIntervalSince1970: seconds), pattern: pattern, locale: locale, timeZone: zone, currentCalendar: calendar?.asString == "current"))
+        default: return .null
+        }
+    }
+    public static func nativeFields(_ fn: Builtin, arguments: [Value], environment: LoomEnvironment? = nil) -> [Value]? {
+        guard arguments.count <= 255 else { return nil }
+        func arg(_ i: Int) -> Value { i < arguments.count ? arguments[i] : .null }
+        let locale = environment?.loomLocale ?? LoomEnvironmentDefaults.locale
+        let first = arg(0)
+        switch fn {
+        case .formatNumber, .formatCurrency:
+            guard let n = first.asFiniteDouble else { return [.null] }
+            let code = fn == .formatCurrency ? arg(1).asString : nil
+            let digits = fn == .formatNumber ? arg(1).asInt.map { max(0, min($0, 12)) } : nil
+            let number: NSNumber
+            if case let .int(i) = first { number = LoomFormatters.exactNumber(Int64(i)) } else { number = NSNumber(value: n) }
+            return [LoomFormatters.formatNumber(number, locale: locale, currencyCode: code, maxFractionDigits: digits).map(Value.string) ?? .null]
+        case .formatDate, .relativeDate:
+            guard let n = first.asFiniteDouble else { return [.null] }
+            return [LoomFormatters.dateLabel(fn, value: n, args: ValueBuffer(arguments), locale: locale, timeZone: environment?.loomTimeZone ?? LoomEnvironmentDefaults.timeZone)]
+        case .formatPercent, .shortTime, .datePattern, .formatDatePattern:
+            return [foundationText(fn, ValueBuffer(arguments), environment)]
+        case .formatFileSize:
+            guard let n = first.asFiniteDouble, n >= 0 else { return [.null] }
+            let (count, exponent) = LoomFormatters.scaledFileSize(n)
+            let label: Value
+            if #available(macOS 10.15, *) { label = LoomFormatters.formatFileSize(n, locale: locale).map(Value.string) ?? .null }
+            else { label = .string(ByteCountFormatter.string(fromByteCount: first.asInt.map(Int64.init) ?? Int64.max, countStyle: .file)) }
+            return [.double(count), .int(exponent), label]
+        case .formatDuration:
+            guard let n = first.asFiniteDouble, (0...253_402_300_799).contains(n) else { return [.null] }
+            if arg(1).asString == "full" { return [LoomFormatters.formatFullDuration(n, locale: locale).map(Value.string) ?? .null] }
+            let label = LoomFormatters.durationLabel(n, locale: locale)
+            if n >= 86370 { return [label] }
+            var whole = Int(n)
+            if whole >= 3600 && whole % 3600 >= 60 { whole = (whole + 30) / 60 * 60 }
+            return [.int(whole), label]
+        case .formatCompactNumber, .uses12HourClock, .currencyName:
+            guard let lang = self.locale(arg(fn == .uses12HourClock ? 0 : 1), fallback: locale) else { return [.null] }
+            if fn == .formatCompactNumber { return [.string(lang.decimalSeparator ?? ".")] }
+            if fn == .uses12HourClock { return [.string(DateFormatter.dateFormat(fromTemplate: "j", options: 0, locale: lang) ?? "H")] }
+            guard let code = first.asString?.uppercased() else { return [.null] }
+            return [lang, Locale(identifier: "en")].map { $0.localizedString(forCurrencyCode: code).map(Value.string) ?? .null }
+        case .formatUnits:
+            let separators = numberSeparators(locale: locale)
+            return [.string(separators.decimal), .string(separators.grouping)]
+        case .dateParts:
+            guard let n = first.asFiniteDouble, abs(n) <= 253_402_300_799,
+                  let zone = timeZone(arg(1), fallback: environment?.loomTimeZone ?? LoomEnvironmentDefaults.timeZone) else { return [.null] }
+            let p = parts(of: Date(timeIntervalSince1970: n), timeZone: zone)
+            return [p.offset,p.year,p.month,p.day,p.dayOfYear,p.weekday,p.hour,p.minute,p.second].map(Value.int)
+        case .dateFormat, .dateDayRange:
+            guard let date = LoomDate.instant(first), let zone = LoomDate.zone(arg(1)) else { return [.null] }
+            if fn == .dateFormat { return [LoomDate.format(date, in: zone)] }
+            var iso = Calendar(identifier: .iso8601)
+            iso.timeZone = zone
+            guard let range = iso.dateInterval(of: .day, for: date) else { return [.null] }
+            return [.double(range.start.timeIntervalSince1970), .double(range.end.timeIntervalSince1970)]
+        default: return nil
         }
     }
 }

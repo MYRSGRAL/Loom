@@ -227,6 +227,12 @@ impl Theme {
         }
     }
 
+    pub(crate) fn with_palette(mut self, tokens: &HashMap<String, Rgba>) -> Self {
+        self.tokens
+            .extend(tokens.iter().map(|(name, rgba)| (name.clone(), *rgba)));
+        self
+    }
+
     pub fn rgba(&self, ink: Ink) -> Rgba {
         self.palette.get(ink.0 as usize).copied().unwrap_or_default()
     }

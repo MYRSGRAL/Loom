@@ -1,0 +1,14 @@
+import Foundation
+import LoomCore
+
+while let line = readLine() {
+    let words = line.split(separator: " ")
+    let numbers = words.dropFirst().compactMap { UInt64($0, radix: 16).map(Double.init(bitPattern:)) }
+    guard numbers.count == 6, let name = words.first else { exit(1) }
+    let fields: [String: Value] = ["value": .string(String(name)), "band": .double(numbers[3]), "alpha": .double(numbers[4]), "period": .double(numbers[5])]
+    if let mask = LoomMovingMask(.record(LoomRecord(fields)), width: numbers[0], at: numbers[1]) {
+        print([mask.center, mask.reach, mask.middle, mask.rest, mask.alpha(at: numbers[2])].map { String(Double($0).bitPattern) }.joined(separator: " "))
+    } else {
+        print("-")
+    }
+}

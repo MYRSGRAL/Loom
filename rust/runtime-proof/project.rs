@@ -200,7 +200,7 @@ pub(super) fn control(session: &mut Session<'_>, op: &str, input: Input<'_>) -> 
         .map_err(|e| format!("{op} #{id}: {e:?}"))
 }
 
-fn scrollable(page: &PageLayout, e: u32, size: Size, x: f64, y: f64) -> Option<u32> {
+fn scrollable(page: &PageLayout, e: u32, size: Size, x: f64, y: f64, optional: bool) -> Option<u32> {
     let tree = &page.layout;
     let node = tree.n(e);
     if tree.style(e).has(flag::HIDDEN) {
@@ -216,13 +216,13 @@ fn scrollable(page: &PageLayout, e: u32, size: Size, x: f64, y: f64) -> Option<u
         Element::HScroll => tree.content(e).width - node.frame.width,
         _ => 0.0,
     };
-    if visible && distance > 0.0 {
+    if matches!(node.kind, Element::Scroll | Element::HScroll) && (!optional || (visible && distance > 0.0)) {
         return Some(e);
     }
     let offset = tree.offset(e);
     tree.children(e)
         .iter()
-        .find_map(|&child| scrollable(page, child, size, x - offset.x, y - offset.y))
+        .find_map(|&child| scrollable(page, child, size, x - offset.x, y - offset.y, optional))
 }
 
 fn scroll(frame: &[u8], page: &mut PageLayout, session: &Session<'_>, size: Size) -> Result<()> {
@@ -254,9 +254,10 @@ fn scroll(frame: &[u8], page: &mut PageLayout, session: &Session<'_>, size: Size
             _ => return Err("invalid distance".into()),
         };
     }
-    let e = target
-        .or_else(|| scrollable(page, page.root(), size, 0.0, 0.0))
-        .ok_or("missing scrollable element")?;
+    let optional = op == "scrollIfPresent";
+    let Some(e) = target.or_else(|| scrollable(page, page.root(), size, 0.0, 0.0, optional)) else {
+        return if optional { Ok(()) } else { Err("missing scrollable element".into()) };
+    };
     if absolute {
         let point = page.layout.offset(e);
         distance -= if page.layout.n(e).kind == Element::HScroll {

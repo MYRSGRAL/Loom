@@ -304,6 +304,7 @@ func replay(_ dir: URL, bench: Bool, tools: LoomDeveloperTools) throws {
 
 do {
     let args = Array(CommandLine.arguments.dropFirst())
+    if args == ["locale"] { try serveLocale(); exit(0) }
     guard args.count >= 2 else { throw LoomToolError("usage: loom-runtime-record prepare PAGE BUNDLE | record BUNDLE | bench BUNDLE") }
     let profile = try ProcessInfo.processInfo.environment["LOOM_PROOF_PROFILE"].map { try LoomHostProfileFile.load(URL(fileURLWithPath: $0)) } ?? .engine
     if let folder = ProcessInfo.processInfo.environment["LOOM_PROOF_PROFILE"] {

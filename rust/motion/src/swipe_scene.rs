@@ -86,6 +86,9 @@ impl Track {
             kept: Vec::new(),
         }
     }
+    pub fn final_value(&self) -> Value {
+        self.last
+    }
     pub fn samples(&self) -> usize {
         self.count
     }
@@ -234,4 +237,156 @@ pub struct Simulation {
     pub tracks: Vec<Track>,
     pub steps: usize,
     pub changes: Vec<(usize, usize, bool)>,
+}
+
+#[derive(Default)]
+pub struct Applied {
+    slots: Vec<(Part, Property, Value, bool)>,
+}
+
+pub enum Change<'a> {
+    Set(Part, Property, Value),
+    Remove(Part, Property),
+    Animate(&'a Track),
+}
+
+impl Applied {
+    pub fn clear(&mut self) {
+        self.slots.clear();
+    }
+
+    fn apply<'a>(
+        &mut self,
+        index: usize,
+        target: (Part, Property),
+        value: Value,
+        track: Option<&'a Track>,
+        row_translation: f64,
+        put: &mut impl FnMut(Change<'a>),
+    ) {
+        let (part, key) = target;
+        let slot = self.slots.get(index).filter(|s| (s.0, s.1) == (part, key));
+        let was_animated = slot.is_some_and(|s| s.3);
+        if track.is_none() && was_animated {
+            put(Change::Remove(part, key));
+        }
+        if slot.is_none_or(|s| s.2 != value)
+            || track.is_none() && was_animated
+            || part == Part::Row && row_translation != value.components[0]
+        {
+            put(Change::Set(part, key, value));
+        }
+        if let Some(track) = track {
+            put(Change::Animate(track));
+        }
+        let entry = (part, key, value, track.is_some());
+        if let Some(existing) = self.slots.get_mut(index) { *existing = entry } else { self.slots.push(entry) }
+    }
+
+    pub fn current(
+        &mut self,
+        scene: &Scene<'_>,
+        motion: &SwipeMotion,
+        row_translation: f64,
+        mut put: impl FnMut(Change<'_>),
+    ) {
+        let mut i = 0;
+        scene.emit(motion, |part, key, value| {
+            self.apply(i, (part, key), value, None, row_translation, &mut put);
+            i += 1;
+        });
+        self.slots.truncate(i);
+    }
+
+    pub fn settling<'a>(&mut self, sim: &'a Simulation, row_translation: f64, mut put: impl FnMut(Change<'a>)) {
+        for (i, track) in sim.tracks.iter().enumerate() {
+            self.apply(
+                i,
+                (track.part, track.property),
+                track.last,
+                track.animates().then_some(track),
+                row_translation,
+                &mut put,
+            );
+        }
+        self.slots.truncate(sim.tracks.len());
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Attachment {
+    RowFront,
+    RowBack,
+    AboveRow,
+    BelowRow,
+}
+
+pub struct Attachments {
+    pub strip: Attachment,
+    pub surface: Attachment,
+    pub surface_frame: Rect,
+}
+
+impl Attachments {
+    pub fn new(
+        masked_row: bool,
+        flat_row: bool,
+        has_contents: bool,
+        origin: Point,
+        size: crate::Size,
+        inset: f64,
+    ) -> Self {
+        let follows = !masked_row && !flat_row && !has_contents;
+        let base = if follows { Point::default() } else { origin };
+        Self {
+            strip: if masked_row { Attachment::AboveRow } else { Attachment::RowFront },
+            surface: if follows { Attachment::RowBack } else { Attachment::BelowRow },
+            surface_frame: Rect::new(
+                base.x + inset,
+                base.y + inset,
+                max(0., size.width - 2. * inset),
+                max(0., size.height - 2. * inset),
+            ),
+        }
+    }
+
+    pub fn scene<'a>(&self, layout: &'a SwipeLayout, origin: Point, surface: bool) -> Scene<'a> {
+        Scene {
+            layout,
+            row: true,
+            surface,
+            strip_follows: self.strip == Attachment::RowFront,
+            surface_follows: self.surface == Attachment::RowBack,
+            origin,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct NativePlacements {
+    positions: Vec<(u64, f64)>,
+}
+
+impl NativePlacements {
+    pub fn sync(&mut self, views: &[(u64, f64)], offset: f64, mut remove_animation: impl FnMut(u64)) -> bool {
+        let changed = !self.positions.iter().map(|v| v.0).eq(views.iter().map(|v| v.0));
+        if changed {
+            for &(id, _) in &self.positions {
+                if !views.iter().any(|v| v.0 == id) {
+                    remove_animation(id);
+                }
+            }
+        }
+        self.positions.clear();
+        self.positions.extend(views.iter().map(|&(id, x)| (id, x - offset)));
+        changed
+    }
+
+    pub fn place(&self, offset: f64, mut placed_y: impl FnMut(u64) -> Option<f64>, mut put: impl FnMut(u64, Point)) {
+        for &(id, base) in &self.positions {
+            if let Some(y) = placed_y(id) {
+                put(id, Point { x: base + offset, y });
+            }
+        }
+    }
 }
