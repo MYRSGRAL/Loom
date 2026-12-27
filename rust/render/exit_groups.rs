@@ -102,7 +102,6 @@ impl Arrival {
     }
 }
 
-#[cfg_attr(test, derive(Default))]
 pub(super) struct Source {
     waves: Vec<(usize, Wave)>,
     arrivals: Vec<(usize, Rc<Arrival>)>,
@@ -439,34 +438,33 @@ impl Groups {
                 let frosted = items.iter().any(|i| matches!(i.shape, Shape::Backdrop(_)));
                 let masks = mask_parts(items);
                 let direct = pose.scale == 1. || frosted || items.iter().any(|i| matches!(i.shape, Shape::Blend(..)));
-                let reaches_corner = (transformed || geometry.is_some()) && batch.depth != 0 && {
+                let reaches_corner = transformed && batch.depth != 0 && {
                     let scale = stage(|s| f64::from(s.scale));
-                    let clips = &batch.clips[..batch.depth];
-                    let reaches = |frame: Frame| {
-                        let moved = Frame {
-                            x: frame.x * pose.scale + x,
-                            y: frame.y * pose.scale + y,
-                            width: frame.width * pose.scale,
-                            height: frame.height * pose.scale,
-                        };
-                        let area = loom_render::geometry::Edges::frame(moved).device(scale, false);
-                        clips.iter().any(|clip| clip.reaches(area))
+                    let moved = Frame {
+                        x: rect.x * pose.scale + x,
+                        y: rect.y * pose.scale + y,
+                        width: rect.width * pose.scale,
+                        height: rect.height * pose.scale,
                     };
-                    if let Some(geometry) = geometry {
-                        items.iter().any(|item| {
-                            let Shape::Image(image) = &item.shape else { return false };
-                            let bounds = placed_image(image.bounds, geometry.delta);
-                            reaches(Frame {
-                                x: f64::from(f32::from(bounds.origin.x)),
-                                y: f64::from(f32::from(bounds.origin.y)),
-                                width: f64::from(f32::from(bounds.size.width)),
-                                height: f64::from(f32::from(bounds.size.height)),
-                            })
-                        })
-                    } else {
-                        reaches(rect)
-                    }
+                    let area = loom_render::geometry::Edges::frame(moved).device(scale, false);
+                    batch.clips[..batch.depth].iter().any(|clip| clip.reaches(area))
                 };
+                let reaches_corner = geometry.map_or(reaches_corner, |geometry| {
+                    if batch.depth == 0 { return false; }
+                    let backing = stage(|s| f64::from(s.scale));
+                    items.iter().any(|item| {
+                        let Shape::Image(image) = &item.shape else { return false };
+                        let bounds = placed_image(image.bounds, geometry.delta);
+                        let moved = Frame {
+                            x: f64::from(f32::from(bounds.origin.x)) * pose.scale + x,
+                            y: f64::from(f32::from(bounds.origin.y)) * pose.scale + y,
+                            width: f64::from(f32::from(bounds.size.width)) * pose.scale,
+                            height: f64::from(f32::from(bounds.size.height)) * pose.scale,
+                        };
+                        let area = loom_render::geometry::Edges::frame(moved).device(backing, false);
+                        batch.clips[..batch.depth].iter().any(|clip| clip.reaches(area))
+                    })
+                });
                 let scales = transformed
                     && !reaches_corner
                     && source.items.clone().zip(items).all(|(index, i)| match i.shape {
@@ -1101,23 +1099,7 @@ mod tests {
         reset();
     }
 
-    #[test]
-    fn the_focus_ring_is_drawn_after_the_content_that_leaves() {
-        use super::super::super::{self as host, Fill};
-        use super::super::{DisplayList, Stage, rect};
-        use loom_render::drawing::{Command, ExitSample, Scene as DrawingScene, Shell, Step as SceneStep, Stroke};
-        let frame = Frame { x: 0., y: 0., width: 24., height: 24. };
-        let bounds = gpui::Bounds {
-            origin: gpui::point(gpui::px(0.), gpui::px(0.)),
-            size: gpui::size(gpui::px(24.), gpui::px(24.)),
-        };
-        let red = gpui::red();
-        let quad = Shape::Quad(bounds, Default::default(), Fill::Solid(red), Default::default(), Default::default());
-        let mut local = Stage::default();
-        host::swap(&mut local);
-        host::begin(rect(0., 0., 64., 64.), 1.);
-        host::stage(|s| s.frame.items.push(Item { clip: bounds, curve: Default::default(), shape: quad }));
-        let recorded = host::end().frame.clone().unwrap();
+    fn replay_source(scroll_snap: [f64; 2]) -> Source {
         let source = Source {
             waves: Vec::new(),
             colors: Vec::new(),
@@ -1134,7 +1116,24 @@ mod tests {
             matched: Vec::new(),
             saved: None,
         };
-        let groups = Groups { previous: vec![(source, recorded)] };
+        Source { scroll_snap, ..source }
+    }
+
+    #[test]
+    fn the_focus_ring_is_drawn_after_the_content_that_leaves() {
+        use super::super::super::{self as host, Fill};
+        use super::super::{DisplayList, Stage, rect};
+        use loom_render::drawing::{Command, ExitSample, Scene as DrawingScene, Shell, Step as SceneStep, Stroke};
+        let frame = Frame { x: 0., y: 0., width: 24., height: 24. };
+        let bounds = rect(0., 0., 24., 24.);
+        let red = gpui::red();
+        let quad = Shape::Quad(bounds, Default::default(), Fill::Solid(red), Default::default(), Default::default());
+        let mut local = Stage::default();
+        host::swap(&mut local);
+        host::begin(rect(0., 0., 64., 64.), 1.);
+        host::stage(|s| s.frame.items.push(Item { clip: bounds, curve: Default::default(), shape: quad }));
+        let recorded = host::end().frame.clone().unwrap();
+        let groups = Groups { previous: vec![(replay_source([0.; 2]), recorded)] };
         let mut scene = DrawingScene::default();
         scene.exits.samples.push(ExitSample {
             id: 42,
@@ -1264,15 +1263,7 @@ mod tests {
             });
             let recorded = host::end().frame.clone().unwrap();
             let groups = Groups {
-                previous: vec![(
-                    Source {
-                        scroll_snap: [old_x, old_y],
-                        id: 42,
-                        items: 0..1,
-                        ..Source::default()
-                    },
-                    recorded,
-                )],
+                previous: vec![(replay_source([old_x, old_y]), recorded)],
             };
 
             host::begin(screen, scale as f32);
