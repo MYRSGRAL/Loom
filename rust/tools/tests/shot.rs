@@ -134,8 +134,9 @@ fn cli_rejects_colliding_shot_names_before_publishing() {
     };
     let collision = cli(&["shot", "page.loom", "--all", "out"]);
     assert!(!collision.status.success());
-    assert!(
-        String::from_utf8_lossy(&collision.stderr).contains("cannot reserve page-default-dark.png")
+    assert_eq!(
+        String::from_utf8_lossy(&collision.stderr),
+        "shot --all would write page-default-dark.png for both scenario \"default\" (dark) and scenario \"default-dark\" (dark). Rename one of the scenarios.\n",
     );
     assert_eq!(fs::read_dir(folder.join("out")).unwrap().count(), 0);
     let overwrite = cli(&["shot", "page.loom", "page.loom"]);

@@ -17,7 +17,7 @@ use loom_render::{
 use loom_runtime::display::Scene;
 use std::{
     fs,
-    io::ErrorKind,
+    io::{ErrorKind, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
 };
@@ -159,13 +159,16 @@ pub fn command(args: &[String]) -> Result<String, String> {
                 if path.file_name() != Some(path.as_os_str()) || filename.contains(['/', '\\']) {
                     return Err(format!("invalid output name for scenario {scenario_name}"));
                 }
-                outputs.push((filename, render(scenario_name, dark)?));
+                let scenario = render(scenario_name, dark)?;
+                let theme = scenario.theme.as_deref().unwrap_or("light");
+                let owner = format!("scenario {scenario_name:?} ({theme})");
+                outputs.push((filename, scenario, owner));
             }
         }
         let libraries = registry(&file, &configured.env)?;
         let page = prepare_capture(&file, &configured.env, &libraries)?;
         fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
-        for (filename, _) in &outputs {
+        for (filename, _, _) in &outputs {
             let path = folder.join(filename);
             match fs::symlink_metadata(&path) {
                 Ok(metadata) if !metadata.is_file() => {
@@ -180,19 +183,28 @@ pub fn command(args: &[String]) -> Result<String, String> {
             }
         }
         let stage = OutputStage::new(&folder)?;
-        for (filename, _) in &outputs {
-            fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(stage.0.join(filename))
-                .map_err(|error| format!("cannot reserve {filename} for shot --all: {error}"))?;
+        for (filename, _, owner) in &outputs {
+            let path = stage.0.join(filename);
+            match fs::File::create_new(&path) {
+                Ok(mut file) => file
+                    .write_all(owner.as_bytes())
+                    .map_err(|error| format!("{filename}: {error}"))?,
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                    let previous =
+                        fs::read_to_string(path).map_err(|error| format!("{filename}: {error}"))?;
+                    return Err(format!(
+                        "shot --all would write {filename} for both {previous} and {owner}. Rename one of the scenarios."
+                    ));
+                }
+                Err(error) => return Err(format!("{filename}: {error}")),
+            }
         }
-        for (filename, scenario) in &outputs {
+        for (filename, scenario, _) in &outputs {
             fs::write(stage.0.join(filename), capture_page(&page, scenario)?.png)
                 .map_err(|error| format!("{filename}: {error}"))?;
         }
         let mut written = Vec::new();
-        for (filename, _) in &outputs {
+        for (filename, _, _) in &outputs {
             let path = folder.join(filename);
             stage.publish(filename, &path)?;
             written.push(Value::string(&path.to_string_lossy()));
@@ -205,7 +217,7 @@ pub fn command(args: &[String]) -> Result<String, String> {
         }
         let names = outputs
             .iter()
-            .map(|(name, _)| format!("  {name}"))
+            .map(|(name, _, _)| format!("  {name}"))
             .collect::<Vec<_>>();
         return Ok(format!(
             "Rendered {} shots into {}:\n{}",
