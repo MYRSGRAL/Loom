@@ -47,7 +47,7 @@ pub use flight::FlightGroup;
 mod effects;
 mod element_transition;
 pub(crate) use element_transition::Entrances;
-pub use element_transition::{Departure, ExitGroups, ExitPlacementSample, ExitSample, ExitShadowSample};
+pub use element_transition::{Departure, ExitGroups, ExitSample};
 pub use keyframes::ExitOpacity;
 pub use motion::ExitColor;
 pub use voice_blob::LeavingWave;
@@ -95,6 +95,7 @@ mod update;
 mod wallpaper;
 
 pub use affine::Affine;
+pub use element_transition::{ExitPlacementSample, ExitShadowSample};
 pub use effects::{Shape, Shades, Cap, Join, MaskKind, Mixing};
 pub(crate) use effects::Effects;
 pub use motion::{Shown, ShownShadow, Stage, Tone, Turn};
