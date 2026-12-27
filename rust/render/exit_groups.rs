@@ -1185,6 +1185,136 @@ mod tests {
     }
 
     #[test]
+    fn a_replayed_image_removes_the_old_scroll_snap_at_its_new_scale() {
+        use super::super::super as host;
+        use super::super::{DisplayList, Stage, rect};
+        use loom_render::drawing::{
+            Affine, ExitPlacementSample, ExitSample, Scene as DrawingScene,
+        };
+        use loom_render::motion::{Point, element_transition::Pose};
+
+        let pixels = gpui::BgraImage::from_bgra(1, 1, vec![0, 0, 255, 255]).unwrap();
+        let data = std::sync::Arc::new(gpui::RenderImage::from_frames([gpui::ImageFrame {
+            image: pixels,
+            delay: std::time::Duration::ZERO,
+        }]));
+        let old = [1.625, 2.375];
+        let current = [2.25, 1.75];
+        let old_position = Affine::moved(20. - old[0], 12. - old[1]);
+        let current_position = Affine::moved(20. - current[0], 12. - current[1]);
+        let placed = Affine::scaled(1.5, 0.75).then(current_position);
+        let delta = old_position.inverse().unwrap().then(placed);
+        let frame = current_position.bounds(Frame {
+            x: 0.,
+            y: 0.,
+            width: 24.,
+            height: 24.,
+        });
+        let mut scene = DrawingScene::default();
+        scene.exits.samples.push(ExitSample {
+            id: 42,
+            scope: Some(0),
+            host: None,
+            before: None,
+            sinks: false,
+            frame,
+            pose: Pose {
+                offset: Point { x: 0., y: 0. },
+                scale: 1.,
+                opacity: 1.,
+                blur_radius: 0.,
+                blur_own: 0.,
+            },
+            zoom: None,
+            geometry: Some(ExitPlacementSample {
+                frame,
+                placed,
+                delta,
+                shadow: None,
+            }),
+            time: 0.05,
+        });
+        let display = loom_render::runtime::Display::default();
+        let input = RuntimeFrame { display: &display, resources: &() };
+        let mut local = Stage::default();
+        host::swap(&mut local);
+        let screen = rect(0., 0., 64., 64.);
+        for (scale, x, y) in [(1., 18., 10.), (2., 17.5, 10.)] {
+            let snap = |offset| {
+                loom_render::clip::scroll_shift(
+                    loom_render::geometry::Affine::IDENTITY,
+                    offset,
+                    scale,
+                )
+            };
+            let [old_x, old_y] = snap(old);
+            let bounds = rect(
+                (old_position.tx + old_x) as f32,
+                (old_position.ty + old_y) as f32,
+                24.,
+                24.,
+            );
+            host::begin(screen, scale as f32);
+            host::stage(|s| {
+                s.frame.items.push(Item {
+                    clip: screen,
+                    curve: Default::default(),
+                    shape: Shape::Image(crate::desktop::media::Draw::whole(bounds, data.clone())),
+                })
+            });
+            let recorded = host::end().frame.clone().unwrap();
+            let groups = Groups {
+                previous: vec![(
+                    Source {
+                        scroll_snap: [old_x, old_y],
+                        id: 42,
+                        items: 0..1,
+                        ..Source::default()
+                    },
+                    recorded,
+                )],
+            };
+
+            host::begin(screen, scale as f32);
+            let mut batch = Batch::new(DisplayList::default(), false);
+            batch.scroll_snap = snap(current);
+            groups
+                .layered(&scene, input, &mut batch, None)
+                .unwrap();
+            let rendered = host::end();
+            let [item] = rendered.items() else {
+                panic!("expected one replayed image")
+            };
+            let Shape::Image(image) = &item.shape else {
+                panic!("expected a replayed image")
+            };
+            let expected = rect(x, y, 36., 18.);
+            assert_eq!(image.bounds, expected, "backing {scale}");
+            assert_eq!(image.image, expected, "backing {scale}");
+
+            host::begin(screen, scale as f32);
+            batch.depth = 1;
+            batch.clips[0] = loom_render::clip::RoundedRect::pixels(
+                super::super::BoxShape {
+                    frame: Frame { x: 7., y: 0., width: 57., height: 64. },
+                    radii: [12.; 4],
+                    smooth: false,
+                },
+                scale,
+            );
+            groups
+                .layered(&scene, input, &mut batch, None)
+                .unwrap();
+            let clipped = host::end();
+            let [item] = clipped.items() else {
+                panic!("expected one clipped replay");
+            };
+            assert!(matches!(item.shape, Shape::Turned(_)), "backing {scale}");
+        }
+        host::swap(&mut local);
+    }
+
+    #[test]
     fn a_leaving_backdrop_rounds_blur_only_after_scaling() {
         use super::super::super as host;
         use super::super::{BoxShape, DisplayList, Stage, rect, scene_batch::Frost};
@@ -1317,134 +1447,6 @@ mod tests {
             let expected = rect(x, y, 24., 24.);
             assert_eq!(shadow, expected);
             assert_eq!(image.bounds, expected);
-        }
-        host::swap(&mut local);
-    }
-
-    #[test]
-    fn a_replayed_image_removes_the_old_scroll_snap_at_its_new_scale() {
-        use super::super::super as host;
-        use super::super::{DisplayList, Stage, rect};
-        use loom_render::drawing::{
-            Affine, ExitPlacementSample, ExitSample, Scene as DrawingScene,
-        };
-        use loom_render::motion::{Point, element_transition::Pose};
-
-        let pixels = gpui::BgraImage::from_bgra(1, 1, vec![0, 0, 255, 255]).unwrap();
-        let data = std::sync::Arc::new(gpui::RenderImage::from_frames([gpui::ImageFrame {
-            image: pixels,
-            delay: std::time::Duration::ZERO,
-        }]));
-        let old = [1.625, 2.375];
-        let current = [2.25, 1.75];
-        let old_position = Affine::moved(20. - old[0], 12. - old[1]);
-        let current_position = Affine::moved(20. - current[0], 12. - current[1]);
-        let placed = Affine::scaled(1.5, 0.75).then(current_position);
-        let delta = old_position.inverse().unwrap().then(placed);
-        let frame = current_position.bounds(Frame {
-            x: 0.,
-            y: 0.,
-            width: 24.,
-            height: 24.,
-        });
-        let mut scene = DrawingScene::default();
-        scene.exits.samples.push(ExitSample {
-            id: 42,
-            scope: Some(0),
-            host: None,
-            before: None,
-            sinks: false,
-            frame,
-            pose: Pose {
-                offset: Point { x: 0., y: 0. },
-                scale: 1.,
-                opacity: 1.,
-                blur_radius: 0.,
-                blur_own: 0.,
-            },
-            zoom: None,
-            geometry: Some(ExitPlacementSample {
-                frame,
-                placed,
-                delta,
-                shadow: None,
-            }),
-            time: 0.05,
-        });
-        let mut local = Stage::default();
-        host::swap(&mut local);
-        let screen = rect(0., 0., 64., 64.);
-        for (scale, x, y) in [(1., 18., 10.), (2., 17.5, 10.)] {
-            let snap = |offset| {
-                loom_render::clip::scroll_shift(
-                    loom_render::geometry::Affine::IDENTITY,
-                    offset,
-                    scale,
-                )
-            };
-            let [old_x, old_y] = snap(old);
-            let bounds = rect(
-                (old_position.tx + old_x) as f32,
-                (old_position.ty + old_y) as f32,
-                24.,
-                24.,
-            );
-            host::begin(screen, scale as f32);
-            host::stage(|s| {
-                s.frame.items.push(Item {
-                    clip: screen,
-                    curve: Default::default(),
-                    shape: Shape::Image(crate::desktop::media::Draw::whole(bounds, data.clone())),
-                })
-            });
-            let recorded = host::end().frame.clone().unwrap();
-            let groups = Groups {
-                previous: vec![(
-                    Source {
-                        scroll_snap: [old_x, old_y],
-                        id: 42,
-                        items: 0..1,
-                        ..Source::default()
-                    },
-                    recorded,
-                )],
-            };
-
-            host::begin(screen, scale as f32);
-            let mut batch = Batch::new(DisplayList::default(), false);
-            batch.scroll_snap = snap(current);
-            groups
-                .draw(&scene, &mut batch, false, None, |_| true)
-                .unwrap();
-            let rendered = host::end();
-            let [item] = rendered.items() else {
-                panic!("expected one replayed image")
-            };
-            let Shape::Image(image) = &item.shape else {
-                panic!("expected a replayed image")
-            };
-            let expected = rect(x, y, 36., 18.);
-            assert_eq!(image.bounds, expected, "backing {scale}");
-            assert_eq!(image.image, expected, "backing {scale}");
-
-            host::begin(screen, scale as f32);
-            batch.depth = 1;
-            batch.clips[0] = loom_render::clip::RoundedRect::pixels(
-                super::super::BoxShape {
-                    frame: Frame { x: 7., y: 0., width: 57., height: 64. },
-                    radii: [12.; 4],
-                    smooth: false,
-                },
-                scale,
-            );
-            groups
-                .draw(&scene, &mut batch, false, None, |_| true)
-                .unwrap();
-            let clipped = host::end();
-            let [item] = clipped.items() else {
-                panic!("expected one clipped replay");
-            };
-            assert!(matches!(item.shape, Shape::Turned(_)), "backing {scale}");
         }
         host::swap(&mut local);
     }
