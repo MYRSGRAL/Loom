@@ -18,7 +18,7 @@ use loom_runtime::display::Scene;
 use std::{
     fs,
     io::{ErrorKind, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
 };
 
@@ -136,7 +136,7 @@ pub fn command(args: &[String]) -> Result<String, String> {
         Ok(scenario)
     };
     if let Some(folder) = all {
-        let folder = std::path::absolute(folder).map_err(|error| error.to_string())?;
+        let folder = output_path(folder)?;
         let stem = file
             .file_stem()
             .and_then(|stem| stem.to_str())
@@ -229,7 +229,7 @@ pub fn command(args: &[String]) -> Result<String, String> {
 
     let name = selected.unwrap_or("default");
     let scenario = render(name, dark)?;
-    let path = std::path::absolute(parsed.words[1]).map_err(|error| error.to_string())?;
+    let path = output_path(parsed.words[1])?;
     if path
         .canonicalize()
         .ok()
@@ -257,6 +257,21 @@ pub fn command(args: &[String]) -> Result<String, String> {
         shot.width,
         shot.height
     ))
+}
+
+fn output_path(path: &str) -> Result<PathBuf, String> {
+    let path = std::path::absolute(path).map_err(|error| error.to_string())?;
+    let mut output = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                output.pop();
+            }
+            Component::CurDir => {}
+            part => output.push(part),
+        }
+    }
+    Ok(output)
 }
 
 fn save(path: &Path, bytes: &[u8]) -> Result<(), String> {

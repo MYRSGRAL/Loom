@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
-use loom_tools::{check::Environment, json, runner::shot::capture, scenario::Scenario};
+use loom_tools::{
+    check::Environment, json, protocol::Fields, runner::shot::capture, scenario::Scenario,
+};
 use std::{fs, process::Command};
 
 #[test]
@@ -180,4 +182,54 @@ fn cli_writes_a_png_with_a_full_length_filename() {
     );
     assert!(fs::read(folder.join(name)).unwrap().starts_with(b"\x89PNG"));
     fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn cli_normalizes_output_paths_before_writing() {
+    let folder = std::env::temp_dir().join(format!("loom-shot-path-{}", std::process::id()));
+    fs::create_dir(&folder).unwrap();
+    let folder = folder.canonicalize().unwrap();
+    fs::write(
+        folder.join("page.loom"),
+        r##"Rect().fill("#dc4242").frame(width: 8, height: 6)"##,
+    )
+    .unwrap();
+
+    let run = |destination: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_loom-tools"))
+            .current_dir(&folder)
+            .args(["shot", "page.loom", "--json"])
+            .args(destination)
+            .output()
+            .unwrap()
+    };
+    let single = run(&["unused/../one.png"]);
+    let batch = run(&["--all", "unused/../batch"]);
+    let paths = [
+        folder.join("one.png"),
+        folder.join("batch/page-default.png"),
+        folder.join("batch/page-default-dark.png"),
+    ];
+    let wrote_pngs = paths.iter().all(|path| path.is_file());
+    let created_unused = folder.join("unused").exists();
+    fs::remove_dir_all(&folder).unwrap();
+
+    assert!(single.status.success(), "{:?}", single);
+    assert!(batch.status.success(), "{:?}", batch);
+    assert!(wrote_pngs);
+    assert!(!created_unused);
+    let single = json::parse(std::str::from_utf8(&single.stdout).unwrap()).unwrap();
+    let batch = json::parse(std::str::from_utf8(&batch.stdout).unwrap()).unwrap();
+    assert_eq!(batch.field("png").as_list().unwrap().len(), 2);
+    let captured =
+        std::iter::once(single.field("png")).chain(batch.field("png").as_list().unwrap());
+    for (reported, actual) in captured.zip(paths) {
+        let reported = std::path::Path::new(reported.as_str().unwrap());
+        assert!(
+            !reported
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+        );
+        assert!(reported.ends_with(actual.strip_prefix(&folder).unwrap()));
+    }
 }
