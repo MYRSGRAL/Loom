@@ -232,6 +232,21 @@ impl Presenter {
                                 _ => weight,
                             };
                         }
+                        Op::Fill {
+                            frame,
+                            color,
+                            radius,
+                            ellipse,
+                        } => {
+                            style.kind = 1;
+                            style.rect(frame);
+                            style.color = color;
+                            style.radii = [if ellipse {
+                                0.5 * frame.width.min(frame.height)
+                            } else {
+                                radius
+                            }; 4];
+                        }
                         Op::Picture { frame, radius } => {
                             style.rect(frame);
                             style.radii = [radius; 4];
@@ -258,7 +273,20 @@ impl Presenter {
                     }
                 }
                 Step::Control { kind, frame } => {
-                    style.kind = 13;
+                    if kind == loom_runtime::layout::tree::Kind::Media {
+                        let layer = loom_render::runtime::DisplayLayer {
+                            instance: cmd.instance,
+                            element: cmd.element,
+                            frame,
+                            clip: canvas,
+                            opacity: 1.,
+                            ops: 0,
+                        };
+                        node.name = page.media_slot(&layer).ok()??.source.into_owned();
+                        style.kind = 11;
+                    } else {
+                        style.kind = 13;
+                    }
                     style.rect(frame);
                     style.flags = kind as u32;
                     node.resource = s.resources;

@@ -1,14 +1,19 @@
 #![allow(unsafe_code)]
 
+use crate::terrain_particles as scene;
 use crate::{
-    DONE, FAILED, FAILED_ANSWER, LoomBridgeAnswer, REFUSED, find, free, read, spelling,
-    terrain_particles as scene,
+    DONE, FAILED, FAILED_ANSWER, LoomBridgeAnswer, REFUSED, REFUSED_ANSWER, find, free, read,
+    spelling,
+};
+use loom_physics_ffi::{
+    LONGEST_INPUT, LOOM_PHYSICS_ERR_BUFFER_TOO_SMALL, LOOM_PHYSICS_ERR_INVALID_ARGS,
+    LOOM_PHYSICS_ERR_PANIC, LOOM_PHYSICS_OK, protocol,
 };
 use scene::rules::{self, LoomParticleArea, LoomParticlePoint};
 use std::{
     mem::forget,
     panic::{AssertUnwindSafe, catch_unwind},
-    ptr::NonNull,
+    ptr::{NonNull, null},
     slice,
 };
 
@@ -102,6 +107,108 @@ fn fill_from_two<I: Number, J: Number, O: Number>(
     })
 }
 
+type Place = (*mut u8, usize, *mut usize);
+
+fn send<R>(
+    (input, count): (*const u8, usize),
+    (output, capacity, length): Place,
+    work: impl FnOnce(Option<(&[u8], &dyn Fn(&[u8]) -> bool)>) -> R,
+) -> R {
+    let is_apart = !overlaps(input, count, output, capacity)
+        && !overlaps(input, count, length, 1)
+        && !overlaps(length, 1, output, capacity);
+    if !is_apart || !is_whole(length, 1) || (capacity > 0 && !is_whole(output, capacity)) {
+        return work(None);
+    }
+    let write = |answer: &[u8]| {
+        let is_enough = answer.len() <= capacity;
+        unsafe {
+            length.write(answer.len());
+            if is_enough && !answer.is_empty() {
+                output.copy_from(answer.as_ptr(), answer.len());
+            }
+        }
+        is_enough
+    };
+    lend_short(input, count, |input| {
+        work(input.map(|input| (input, &write as &dyn Fn(&[u8]) -> bool)))
+    })
+}
+
+fn lend_short<R>(data: *const u8, length: usize, work: impl FnOnce(Option<&[u8]>) -> R) -> R {
+    match length {
+        0 => work(Some(&[])),
+        1..=LONGEST_INPUT => lend(data, length, work),
+        _ => work(None),
+    }
+}
+
+fn physics(
+    input: (*const u8, usize),
+    place: Place,
+    work: impl FnOnce(&[u8], &dyn Fn(&[u8]) -> i32) -> i32,
+) -> i32 {
+    send(input, place, |lent| {
+        let Some((input, write)) = lent else {
+            return LOOM_PHYSICS_ERR_INVALID_ARGS;
+        };
+        work(input, &|answer| {
+            if write(answer) {
+                LOOM_PHYSICS_OK
+            } else {
+                LOOM_PHYSICS_ERR_BUFFER_TOO_SMALL
+            }
+        })
+    })
+}
+
+#[macro_export]
+macro_rules! border {
+    ($(answer $name:ident = $work:expr;)*) => {
+        $(#[unsafe(no_mangle)]
+        extern "C" fn $name(id: u64, input: *const u8, count: usize) -> $crate::LoomBridgeAnswer {
+            unsafe { $crate::answer(id, (input, count), $work) }
+        })*
+    };
+    ($(fill $name:ident = $work:expr;)*) => {
+        $(#[unsafe(no_mangle)]
+        extern "C" fn $name(
+            id: u64,
+            input: *const u8,
+            count: usize,
+            output: *mut u8,
+            length: usize,
+        ) -> u32 {
+            unsafe { $crate::answer_into(id, (input, count), (output, length), $work) }
+        })*
+    };
+}
+
+#[doc(hidden)]
+pub unsafe fn answer(
+    id: u64,
+    (input, count): (*const u8, usize),
+    work: impl FnOnce(u64, &[u8]) -> LoomBridgeAnswer,
+) -> LoomBridgeAnswer {
+    guard(FAILED_ANSWER, || {
+        lend(input, count, |input| {
+            input.map_or(REFUSED_ANSWER, |input| work(id, input))
+        })
+    })
+}
+
+#[doc(hidden)]
+pub unsafe fn answer_into(
+    id: u64,
+    (input, count): (*const u8, usize),
+    (output, length): (*mut u8, usize),
+    work: impl FnOnce(u64, &[u8], &mut [u8]) -> bool,
+) -> u32 {
+    fill(input, count, output, length, |input, output| {
+        work(id, input, output)
+    })
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn loom_bridge_read(id: u64, buffer: *mut u8, length: usize) -> bool {
     guard(false, || {
@@ -176,6 +283,27 @@ extern "C" fn loom_page_vectors(id: u64) -> LoomBridgeAnswer {
 }
 
 #[unsafe(no_mangle)]
+extern "C" fn loom_page_accessibility_action(
+    id: u64,
+    revision: u64,
+    row: u32,
+    action: u32,
+    data: *const u8,
+    length: usize,
+) -> LoomBridgeAnswer {
+    guard(FAILED_ANSWER, || {
+        lend(data, length, |input| {
+            crate::page::interaction::accessibility_action(id, revision, row, action, input)
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn loom_page_accessibility(id: u64) -> LoomBridgeAnswer {
+    guard(FAILED_ANSWER, || crate::page::accessibility(id))
+}
+
+#[unsafe(no_mangle)]
 extern "C" fn loom_page_frame(id: u64) -> LoomBridgeAnswer {
     guard(FAILED_ANSWER, || crate::page::frame(id))
 }
@@ -194,6 +322,15 @@ extern "C" fn loom_page_refresh_environment(
 }
 
 #[unsafe(no_mangle)]
+extern "C" fn loom_page_input(id: u64, commands: *const u8, length: usize) -> LoomBridgeAnswer {
+    guard(FAILED_ANSWER, || {
+        lend(commands, length, |data| {
+            crate::page::interaction::dispatch(id, data)
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
 extern "C" fn loom_page_step(id: u64, commands: *const u8, length: usize) -> LoomBridgeAnswer {
     guard(FAILED_ANSWER, || {
         lend(commands, length, |data| crate::page::step(id, data, true))
@@ -204,6 +341,138 @@ extern "C" fn loom_page_step(id: u64, commands: *const u8, length: usize) -> Loo
 extern "C" fn loom_page_advance(id: u64, commands: *const u8, length: usize) -> LoomBridgeAnswer {
     guard(FAILED_ANSWER, || {
         lend(commands, length, |data| crate::page::step(id, data, false))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn loom_physics_world_create(input: *const u8, count: usize) -> u64 {
+    guard(0, || {
+        lend_short(input, count, |input| {
+            input.map_or(0, |input| protocol::world_create(input).unwrap_or(0))
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn loom_physics_world_destroy(id: u64) -> i32 {
+    guard(LOOM_PHYSICS_ERR_PANIC, || protocol::world_destroy(id))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn loom_physics_world_exec(
+    id: u64,
+    input: *const u8,
+    count: usize,
+    output: *mut u8,
+    capacity: usize,
+    length: *mut usize,
+) -> i32 {
+    guard(LOOM_PHYSICS_ERR_PANIC, || {
+        physics(
+            (input, count),
+            (output, capacity, length),
+            |input, write| {
+                protocol::world_exec_decoded(id, protocol::decode_world_batch(input), write)
+            },
+        )
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn loom_physics_world_read_out(
+    id: u64,
+    output: *mut u8,
+    capacity: usize,
+    length: *mut usize,
+) -> i32 {
+    guard(LOOM_PHYSICS_ERR_PANIC, || {
+        physics((null(), 0), (output, capacity, length), |_, write| {
+            protocol::world_read_out(id, write)
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn loom_physics_deformable_create(
+    input: *const u8,
+    count: usize,
+    output: *mut u8,
+    capacity: usize,
+    length: *mut usize,
+) -> u64 {
+    guard(0, || {
+        send((input, count), (output, capacity, length), |lent| {
+            let Some((input, write)) = lent else {
+                return 0;
+            };
+            protocol::decode_deformable_spec(input).map_or(0, |spec| {
+                protocol::deformable_create_decoded(spec, |answer| {
+                    write(answer);
+                })
+            })
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn loom_physics_deformable_destroy(id: u64) -> i32 {
+    guard(LOOM_PHYSICS_ERR_PANIC, || protocol::deformable_destroy(id))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn loom_physics_deformable_exec(
+    id: u64,
+    input: *const u8,
+    count: usize,
+    output: *mut u8,
+    capacity: usize,
+    length: *mut usize,
+) -> i32 {
+    guard(LOOM_PHYSICS_ERR_PANIC, || {
+        physics(
+            (input, count),
+            (output, capacity, length),
+            |input, write| {
+                protocol::deformable_exec_decoded(
+                    id,
+                    protocol::decode_deformable_batch(input),
+                    write,
+                )
+            },
+        )
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn loom_physics_deformable_read_out(
+    id: u64,
+    output: *mut u8,
+    capacity: usize,
+    length: *mut usize,
+) -> i32 {
+    guard(LOOM_PHYSICS_ERR_PANIC, || {
+        physics((null(), 0), (output, capacity, length), |_, write| {
+            protocol::deformable_read_out(id, write)
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn loom_physics_stateless_exec(
+    input: *const u8,
+    count: usize,
+    output: *mut u8,
+    capacity: usize,
+    length: *mut usize,
+) -> i32 {
+    guard(LOOM_PHYSICS_ERR_PANIC, || {
+        physics(
+            (input, count),
+            (output, capacity, length),
+            |input, write| {
+                protocol::stateless_exec(input).map_or_else(|code| code, |answer| write(&answer))
+            },
+        )
     })
 }
 
@@ -360,7 +629,7 @@ mod tests {
     use crate::{bytes, keep};
     use std::{
         panic::panic_any,
-        ptr::{null, null_mut, without_provenance},
+        ptr::{null_mut, without_provenance},
     };
 
     fn state(text: *const u16, length: usize) -> u32 {
@@ -489,7 +758,7 @@ mod tests {
         let empty = loom_spelling_words(without_provenance(2), 0);
         assert_eq!((empty.length, empty.state), (0, DONE));
         assert!(!loom_bridge_read(empty.id, null_mut(), 0));
-        assert!(loom_bridge_read(empty.id, std::ptr::dangling_mut(), 0));
+        assert!(loom_bridge_read(empty.id, 1 as *mut u8, 0));
         assert!(loom_bridge_free(empty.id));
     }
 
@@ -566,6 +835,37 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_of_unknown_length_is_written_only_when_it_fits() {
+        let (input, mut output, mut length) = ([3, 4], [7; 4], 9);
+        let twice = |input: *const u8, count, place: Place| {
+            send((input, count), place, |lent| {
+                lent.map(|(input, write)| write(&[input, input].concat()))
+            })
+        };
+        let (place, count) = (output.as_mut_ptr(), &raw mut length);
+        assert_eq!(twice(input.as_ptr(), 2, (place, 3, count)), Some(false));
+        assert_eq!((output, length), ([7; 4], 4));
+        assert_eq!(twice(input.as_ptr(), 2, (place, 4, count)), Some(true));
+        assert_eq!((output, length), ([3, 4, 3, 4], 4));
+        assert_eq!(twice(null(), 0, (null_mut(), 0, count)), Some(true));
+        assert_eq!(length, 0);
+        for refused in [
+            twice(null(), 1, (place, 4, count)),
+            twice(input.as_ptr(), LONGEST_INPUT + 1, (place, 4, count)),
+            twice(input.as_ptr(), 2, (null_mut(), 4, count)),
+            twice(input.as_ptr(), 2, (place, usize::MAX, count)),
+            twice(input.as_ptr(), 2, (place, 4, null_mut())),
+            twice(input.as_ptr(), 2, (place, 4, count.wrapping_byte_add(1))),
+            twice(place.wrapping_add(3), 1, (place, 4, count)),
+            twice(count.cast_const().cast(), 1, (place, 4, count)),
+            twice(input.as_ptr(), 2, (count.cast(), 4, count)),
+        ] {
+            assert_eq!(refused, None);
+        }
+        assert_eq!((output, length), ([3, 4, 3, 4], 0));
+    }
+
+    #[test]
     fn a_panic_becomes_an_error() {
         struct Fragile;
         impl Drop for Fragile {
@@ -632,6 +932,91 @@ mod page_tests {
         assert!(bytes.starts_with(b"LPF1"));
         bytes
     }
+    #[test]
+    fn native_pointer_key_and_accessibility_share_the_live_page() {
+        let doc = [
+            76, 79, 79, 77, 4, 0, 4, 0, 4, 116, 97, 112, 115, 8, 80, 114, 101, 115, 115, 32, 109,
+            101, 3, 104, 105, 116, 0, 1, 1, 3, 0, 0, 1, 3, 1, 0, 0, 3, 2, 6, 0, 1, 1, 0, 0, 0, 1,
+            17, 0, 5, 10, 0, 3, 160, 1, 11, 0, 3, 140, 1, 35, 3, 0, 49, 0, 5, 2, 48, 0, 5, 3, 0, 0,
+            0, 0, 7, 0,
+        ];
+        let surface = list(&[
+            int(350),
+            int(660),
+            int(0),
+            int(1),
+            int(1),
+            int(8),
+            int(4),
+            int(0),
+        ]);
+        let packed = |fields: &[Vec<u8>]| {
+            let mut data = b"LPI1".to_vec();
+            data.extend(list(fields));
+            data
+        };
+        let cfg = packed(&[surface.clone(), list(&[]), list(&[]), list(&[])]);
+        let page = loom_page_open(doc.as_ptr(), doc.len(), 2, cfg.as_ptr(), cfg.len());
+        assert_eq!(page.state, DONE);
+        let read = |answer: LoomBridgeAnswer| {
+            assert_eq!(answer.state, DONE);
+            let mut bytes = vec![0; answer.length];
+            assert!(loom_bridge_read(answer.id, bytes.as_mut_ptr(), bytes.len()));
+            assert!(loom_bridge_free(answer.id));
+            bytes
+        };
+        let ax = read(loom_page_accessibility(page.id));
+        assert_eq!(&ax[..4], b"LPX1");
+        assert_eq!(&ax[20..24], &1u32.to_le_bytes());
+        assert!(ax.windows(8).any(|s| s == b"Press me"));
+        let send = |events: &[Vec<u8>]| {
+            let cfg = packed(&[
+                surface.clone(),
+                list(&[]),
+                list(&[int(40), int(35), int(0)]),
+                list(events),
+            ]);
+            loom_page_input(page.id, cfg.as_ptr(), cfg.len())
+        };
+        let count = || crate::with_page_snapshot(page.id, |s| s.session.state()[0]).unwrap();
+        let event = |entries: &[i64]| list(&entries.iter().copied().map(int).collect::<Vec<_>>());
+        assert_eq!(
+            send(&[event(&[0, 40, 35, 1]), event(&[200])]).state,
+            REFUSED
+        );
+        let down = event(&[0, 40, 35, 1]);
+        let up = list(&[int(1), int(40), int(35), vec![0], vec![1]]);
+        let hover = list(&[int(2), int(40), int(35), vec![0], vec![1]]);
+        assert!(read(send(&[hover, down, up])).starts_with(b"LPU1"));
+        assert_eq!(count(), loom_runtime::model::Value::Int(1));
+        let mut key = vec![5, 6, 0, 0, 0];
+        key.extend(b"return");
+        read(send(&[list(&[int(5), vec![2]]), list(&[int(4), key])]));
+        assert_eq!(count(), loom_runtime::model::Value::Int(2));
+        read(send(&[list(&[
+            int(3),
+            int(40),
+            int(35),
+            int(0),
+            int(-1),
+            int(4),
+            int(0),
+            vec![2],
+            int(0),
+            vec![1],
+        ])]));
+        let coords = packed(&[int(40), int(35), int(40), int(35)]);
+        let revision = crate::with_page_snapshot(page.id, |s| s.revision).unwrap();
+        let activate =
+            |rev| loom_page_accessibility_action(page.id, rev, 0, 0, coords.as_ptr(), coords.len());
+        assert_eq!(activate(revision - 1).state, REFUSED);
+        assert_eq!(count(), loom_runtime::model::Value::Int(2));
+        assert!(read(activate(revision)).starts_with(b"LPF1"));
+        assert_eq!(count(), loom_runtime::model::Value::Int(3));
+        assert!(loom_bridge_free(page.id));
+        assert_eq!(loom_page_accessibility(page.id).state, REFUSED);
+    }
+
     #[test]
     fn pages_share_a_language_table_and_can_switch_independently() {
         let doc = [
@@ -849,5 +1234,99 @@ mod page_tests {
             assert!(loom_bridge_free(page.id));
             assert_eq!(loom_page_frame(page.id).state, REFUSED);
         }
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn loom_picture_bgra(
+    width: usize,
+    height: usize,
+    stride: usize,
+    pixels: *const u8,
+    length: usize,
+) -> LoomBridgeAnswer {
+    guard(FAILED_ANSWER, || {
+        lend(pixels, length, |pixels| {
+            crate::picture::upload(width, height, stride, pixels)
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn loom_picture_draw(
+    width: usize,
+    height: usize,
+    opaque: bool,
+    program: *const f64,
+    count: usize,
+    images: *const u64,
+    image_count: usize,
+) -> LoomBridgeAnswer {
+    guard(FAILED_ANSWER, || {
+        lend(program, count, |program| {
+            lend(images, image_count, |images| {
+                crate::picture::draw(
+                    width,
+                    height,
+                    opaque,
+                    if count == 0 { Some(&[]) } else { program },
+                    if image_count == 0 { Some(&[]) } else { images },
+                )
+            })
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn loom_picture_read(id: u64, output: *mut u8, length: usize) -> bool {
+    guard(false, || {
+        let Some(bitmap) = find::<loom_render::picture::PictureBitmap>(id) else {
+            return false;
+        };
+        let pixels = bitmap.bgra();
+        pixels.len() == length && fill(pixels.as_ptr(), length, output, length, read) == DONE
+    })
+}
+
+#[cfg(test)]
+mod picture_tests {
+    use super::*;
+
+    #[test]
+    fn pictures_have_typed_lifetimes_and_packed_rows() {
+        let bgra = [3, 2, 1, 4, 9, 9, 7, 6, 5, 8, 9, 9];
+        let image = loom_picture_bgra(1, 2, 6, bgra.as_ptr(), bgra.len());
+        assert_eq!((image.state, image.length), (DONE, 8));
+        let mut packed = [0; 8];
+        assert!(loom_picture_read(
+            image.id,
+            packed.as_mut_ptr(),
+            packed.len()
+        ));
+        assert_eq!(packed, [3, 2, 1, 4, 7, 6, 5, 8]);
+        let blank = loom_picture_draw(1, 1, true, std::ptr::null(), 0, &image.id, 1);
+        assert_eq!(blank.state, DONE);
+        assert!(loom_bridge_free(image.id));
+        assert!(!loom_picture_read(
+            image.id,
+            packed.as_mut_ptr(),
+            packed.len()
+        ));
+        assert_eq!(
+            loom_picture_draw(1, 1, false, std::ptr::null(), 0, &image.id, 1).state,
+            REFUSED
+        );
+        assert!(!loom_picture_read(
+            blank.id,
+            packed.as_mut_ptr(),
+            packed.len()
+        ));
+        assert!(loom_picture_read(blank.id, packed.as_mut_ptr(), 4));
+        assert_eq!(&packed[..4], &[0, 0, 0, 255]);
+        assert!(loom_bridge_free(blank.id));
+        assert_eq!(
+            loom_picture_draw(8193, 1, false, std::ptr::null(), 0, std::ptr::null(), 0).state,
+            REFUSED
+        );
     }
 }

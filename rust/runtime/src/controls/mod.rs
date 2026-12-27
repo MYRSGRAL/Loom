@@ -11,6 +11,8 @@ pub mod code_entry;
 pub mod editing;
 pub mod editor_menu;
 pub mod field;
+pub mod field_display;
+pub mod field_geometry;
 pub mod filter;
 pub mod focus;
 pub mod gesture;

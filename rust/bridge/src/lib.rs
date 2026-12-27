@@ -7,6 +7,14 @@ pub use page::with_page_snapshot;
 mod spelling;
 mod terrain_particles;
 
+#[doc(hidden)]
+pub use border::{answer, answer_into};
+pub use border::{
+    loom_physics_deformable_create, loom_physics_deformable_destroy, loom_physics_deformable_exec,
+    loom_physics_deformable_read_out, loom_physics_stateless_exec, loom_physics_world_create,
+    loom_physics_world_destroy, loom_physics_world_exec, loom_physics_world_read_out,
+};
+
 use std::{
     any::Any,
     collections::HashMap,
@@ -25,11 +33,8 @@ const DONE: u32 = 0;
 const REFUSED: u32 = 1;
 const FAILED: u32 = 2;
 
-const FAILED_ANSWER: LoomBridgeAnswer = LoomBridgeAnswer {
-    id: 0,
-    length: 0,
-    state: FAILED,
-};
+const REFUSED_ANSWER: LoomBridgeAnswer = LoomBridgeAnswer::empty(REFUSED);
+const FAILED_ANSWER: LoomBridgeAnswer = LoomBridgeAnswer::empty(FAILED);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,16 +44,22 @@ pub struct LoomBridgeAnswer {
     state: u32,
 }
 
-fn keep<T: Any + Send + Sync>(
+impl LoomBridgeAnswer {
+    const fn empty(state: u32) -> Self {
+        Self {
+            id: 0,
+            length: 0,
+            state,
+        }
+    }
+}
+
+pub fn keep<T: Any + Send + Sync>(
     length: impl FnOnce(&T) -> usize,
     work: impl FnOnce() -> Option<T>,
 ) -> LoomBridgeAnswer {
     let Some(value) = work() else {
-        return LoomBridgeAnswer {
-            id: 0,
-            length: 0,
-            state: REFUSED,
-        };
+        return REFUSED_ANSWER;
     };
     let length = length(&value);
     let id = LAST.fetch_add(1, Ordering::Relaxed) + 1;
@@ -61,11 +72,11 @@ fn keep<T: Any + Send + Sync>(
     }
 }
 
-fn bytes(work: impl FnOnce() -> Option<Vec<u8>>) -> LoomBridgeAnswer {
+pub fn bytes(work: impl FnOnce() -> Option<Vec<u8>>) -> LoomBridgeAnswer {
     keep(Vec::len, work)
 }
 
-fn find<T: Any + Send + Sync>(id: u64) -> Option<Arc<T>> {
+pub fn find<T: Any + Send + Sync>(id: u64) -> Option<Arc<T>> {
     let kept = KEPT.read().unwrap_or_else(PoisonError::into_inner);
     kept.get(&id).cloned()?.downcast().ok()
 }
@@ -116,3 +127,5 @@ mod tests {
         assert_eq!(*held, "kept");
     }
 }
+
+mod picture;

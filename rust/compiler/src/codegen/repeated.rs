@@ -81,6 +81,7 @@ struct Built {
     nodes: Range<usize>,
     calls: Range<usize>,
     sites: Range<usize>,
+    timelines: Range<usize>,
     roots: Vec<i32>,
     expansions: usize,
     depth: usize,
@@ -249,6 +250,7 @@ impl Codegen<'_> {
         let panels = self.panel_3d;
         let calls = self.repeated.calls;
         let sites = self.repeated.sites.len();
+        let timelines = self.timelines.len();
         let names = self.branches.view_names.get();
         let roots = self.views(&comp.body, scope)?;
         let size = self.nodes.len() - start;
@@ -262,6 +264,7 @@ impl Codegen<'_> {
                     nodes: start..self.nodes.len(),
                     calls: calls..self.repeated.calls,
                     sites: sites..self.repeated.sites.len(),
+                    timelines: timelines..self.timelines.len(),
                     roots: roots.clone(),
                     expansions: self.expansions - expanded,
                     depth: self.expansion_depth,
@@ -319,6 +322,15 @@ impl Codegen<'_> {
             }
         }
         self.repeated.calls += built.calls.len();
+        for i in built.timelines.clone() {
+            let timeline = &self.timelines[i];
+            let index = places[(timeline.node - start) as usize];
+            if index >= 0 {
+                let mut copy = timeline.clone();
+                copy.node = index;
+                self.timelines.push(copy);
+            }
+        }
         for i in built.sites.clone() {
             let old = self.repeated.sites[i];
             let index = places[(old - start) as usize];

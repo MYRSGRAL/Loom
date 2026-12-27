@@ -7,7 +7,7 @@ struct TextInk: Equatable {
     let fallback: String
 }
 
-final class TextBox {
+package final class TextBox {
     private static let serialLock = NSLock()
     private static var nextSerial: UInt64 = 0
     let serial: UInt64 = {
@@ -21,7 +21,7 @@ final class TextBox {
     let width: CGFloat
     let lines: [LoomShapedLine]
     let origins: [CGPoint]
-    let size: CGSize
+    package let size: CGSize
     var links: [(range: NSRange, target: String)] = []
     var actions: [LoomHostTextAction] = []
     var backgrounds: [LoomSpanBackground<LoomColor>] = [] {

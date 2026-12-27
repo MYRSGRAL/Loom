@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 #[path = "project.rs"]
-mod project;
+pub(crate) mod project;
 
 use loom_runtime::{
     environment::Environment,

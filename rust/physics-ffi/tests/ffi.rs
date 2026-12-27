@@ -1,6 +1,7 @@
 use std::ptr;
 use std::thread;
 
+use loom_bridge::*;
 use loom_physics_ffi::protocol::*;
 use loom_physics_ffi::*;
 

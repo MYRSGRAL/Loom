@@ -1,4 +1,4 @@
-import CLoomPhysics
+import CLoomBridge
 import LoomSIMD
 
 enum P3WireOp {

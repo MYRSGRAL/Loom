@@ -37,3 +37,25 @@ A sixth optional opening field enables native formatting. Pass an empty fifth fi
 On a locale or other host environment change, loom_page_refresh_environment accepts [surface, measurements, namedReplies, formatReplies]. The two reply lists follow the same optional-field rules as open. It replaces the host tables, reevaluates the current page state, invalidates layout resources and returns its new frame. Supply all required answers for the new environment.
 
 loom_page_translations accepts an LPI1 record of localization keys to their translated strings. It returns an immutable handle that can be shared by all pages for a language. Append its integer id after the native formatter field when opening or refreshing a page. The page retains the table, including after the caller releases the handle. Replace the table when switching languages.
+
+## Window input and accessibility
+
+loom_page_input takes one LPI1 packet per native input event. Its fields are [surface, measurements, [windowX, windowY, modifiers], controls, namedReplies?, formatterReplies?]. Use the same page id across events. Up to 32 control operations may describe one event at surface.now. Points use page-local units with the origin at top left. Modifiers follow the controls keyboard bitmask. Wheel phases use native phase flags.
+
+| Control | Fields in order |
+|---|---|
+| Press | 0, x, y, clickCount |
+| Release | 1, x, y, nativeTargetLocalPointOrNull, cancelled |
+| Hover | 2, x, y, previousLocalPointOrNull, contentChanged |
+| Wheel | 3, x, y, dx, dy, phase, momentumPhase, precise, modifiers, inverted |
+| Focused key | 4, key name such as return, space or left |
+| Tab traversal | 5, forward |
+| Move while pressed | 6, x, y, drag threshold |
+| Cancel press | 7 |
+| Double tap | 8, x, y, clickCount |
+
+Optional points are [x, y] or null. LPU1 is followed by a byte indicating an explicit Consumed change, then a counted list of (u8 kind, u32 instance) changes for focus, pressed appearance, hover color and hover content (0 through 3). The absent instance is u32::MAX. Any remaining bytes are the LPF1 for this event, with its effects. Read each effect once. A purely visual control change can occur without a new LPF1.
+
+With surface flag 8 enabled, loom_page_accessibility returns LPX1, u64 session and page revision, then the same counted accessibility rows as LPF1. For each row in order it appends u64 persistent identity and a presence byte. When present, the displayed layer's frame and clip follow as two binary64 rectangles in page coordinates. A row's parent is a row index, with u32::MAX at the root. Instance indices are local to the current frame.
+
+loom_page_accessibility_action takes the page id, the LPX1 revision, the zero-based row in that snapshot, an action and an LPI1 coordinate packet [localX, localY, windowX, windowY]. Action 0 presses a control. Actions 1 and 2 increment and decrement an adjustable control. Unsupported operations, disabled controls and stale rows return REFUSED. A performed action returns its LPF1 with effects. The action uses the control's bound value and authored handlers while preserving keyboard focus.

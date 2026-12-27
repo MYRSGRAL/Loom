@@ -266,6 +266,11 @@ pub(super) fn encode(s: Snapshot<'_, '_>) -> Option<Vec<u8>> {
             }
         }
     }
+    access_rows(&mut w, &s)?;
+    Some(w.0)
+}
+
+fn access_rows(w: &mut Writer, s: &Snapshot<'_, '_>) -> Option<()> {
     w.count(s.access.len())?;
     for a in s.access {
         w.u32(a.instance)?;
@@ -284,6 +289,31 @@ pub(super) fn encode(s: Snapshot<'_, '_>) -> Option<Vec<u8>> {
         w.byte(a.on.map_or(0, |b| if b { 2 } else { 1 }))?;
         w.string(&a.help)?;
         w.byte(a.enabled as u8)?;
+    }
+    Some(())
+}
+
+pub(super) fn accessibility(s: Snapshot<'_, '_>) -> Option<Vec<u8>> {
+    let mut w = Writer(b"LPX1".to_vec());
+    w.u64(s.session_id)?;
+    w.u64(s.revision)?;
+    access_rows(&mut w, &s)?;
+    let geometry: std::collections::HashMap<_, _> =
+        s.display.layers.iter().map(|l| (l.instance, l)).collect();
+    for node in s.access {
+        w.u64(
+            s.session
+                .instances()
+                .get(node.instance as usize)?
+                .identity
+                .0,
+        )?;
+        let layer = geometry.get(&node.instance);
+        w.byte(layer.is_some() as u8)?;
+        if let Some(layer) = layer {
+            w.rect(layer.frame)?;
+            w.rect(layer.clip)?;
+        }
     }
     Some(w.0)
 }

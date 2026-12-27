@@ -1,3 +1,5 @@
+mod chart;
+pub use chart::{ChartSeriesStyle, ChartSource};
 mod affine;
 mod effects;
 mod keyframes;

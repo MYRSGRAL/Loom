@@ -64,7 +64,8 @@ impl Requests {
                         .properties
                         .slice(s.properties())?;
                     let metrics = props.iter().filter(|p| {
-                        p.action.is_none() && matches!(p.key, 24..=27 | 125 | 172 | 256)
+                        p.action.is_none()
+                            && matches!(p.key, 24..=27 | 53 | 67 | 125 | 139 | 172 | 256 | 271)
                     });
                     w.count(metrics.clone().count())?;
                     for p in metrics {

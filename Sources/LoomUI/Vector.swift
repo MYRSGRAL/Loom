@@ -1,7 +1,7 @@
 import Foundation
 import LoomCore
 
-final class VectorPrepared {
+package final class VectorPrepared {
     let paths: [CGPath?]
     let clipPaths: [CGPath?]
     let clipEvenOdd: [Bool]

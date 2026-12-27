@@ -8,17 +8,6 @@ final class KeyboardFocusTests: DesktopTextTestCase {
     override var size: CGSize { CGSize(width: 200, height: 100) }
     override var holdsClock: Bool { true }
 
-    private func make(_ source: String, _ size: CGSize) throws -> Screen {
-        let screen = try make(source)
-        return screen
-    }
-
-    private func open(_ source: String, _ size: CGSize? = nil) throws -> Screen {
-        let screen = try make(source, size ?? self.size)
-        screen.frame(size ?? self.size, scale: 1, time: 0)
-        return screen
-    }
-
     private func press(_ screen: Screen, _ keys: String...) -> [String] {
         events = []
         for key in keys {
@@ -174,18 +163,20 @@ final class KeyboardFocusTests: DesktopTextTestCase {
         XCTAssertEqual(focusedID(screen), "second")
     }
 
+    private func scrollOffset(_ screen: Screen) -> CGFloat {
+        var found: CGFloat = -1
+        screen.change(0) { runtime in
+            if runtime.root.kind == .scroll { found = runtime.root.scrollOffset.y }
+            runtime.root.forEachDescendant { if $0.kind == .scroll { found = $0.scrollOffset.y } }
+        }
+        return found
+    }
+
     func testSpaceScrollsAPageWithoutAFocusedControl() throws {
         let screen = try open("""
         ScrollView { VStack(spacing: 0) { Rect().frame(width: 100, height: 40).id("top"); Rect().frame(width: 100, height: 600) } }.frame(width: 200, height: 100)
         """)
-        func offset() -> CGFloat {
-            var found: CGFloat = -1
-            screen.change(0) { runtime in
-                if runtime.root.kind == .scroll { found = runtime.root.scrollOffset.y }
-                runtime.root.forEachDescendant { if $0.kind == .scroll { found = $0.scrollOffset.y } }
-            }
-            return found
-        }
+        let offset = { self.scrollOffset(screen) }
         var time = 0.0
         func settle() {
             for _ in 0..<2 {
@@ -218,14 +209,7 @@ final class KeyboardFocusTests: DesktopTextTestCase {
         let screen = try open("""
         ScrollView { VStack(spacing: 0) { for i in range(10) { Rect().frame(width: 100, height: 40).onTap { } } } }.frame(width: 200, height: 100)
         """)
-        func offset() -> CGFloat {
-            var found: CGFloat = -1
-            screen.change(0) { runtime in
-                if runtime.root.kind == .scroll { found = runtime.root.scrollOffset.y }
-                runtime.root.forEachDescendant { if $0.kind == .scroll { found = $0.scrollOffset.y } }
-            }
-            return found
-        }
+        let offset = { self.scrollOffset(screen) }
         _ = press(screen, "tab", "tab")
         XCTAssertEqual(offset(), 0)
         _ = press(screen, "tab")
@@ -370,7 +354,7 @@ final class KeyboardFocusTests: DesktopTextTestCase {
     }
 
     private func run(_ source: String, _ keys: String...) throws -> Screen {
-        let screen = try make(source, size)
+        let screen = try make(source, size: size)
         let file = temporaryFile(".png")
         XCTAssertTrue(try Desktop.run(screen, Options(["key.loom"] + keys.flatMap { ["--key", $0] } + ["--shot", file.path])))
         return screen
@@ -455,8 +439,8 @@ final class KeyboardFocusTests: DesktopTextTestCase {
     func testTheEditMenuOpensUnderTheCaretInAnEmbeddedScreenToo() throws {
         prepareDesktopText()
         let size = CGSize(width: 400, height: 600)
-        let window = try open("VStack(spacing: 0) { Rect().frame(width: 400, height: 20); Media(\"screen:child\").fillWidth().fillHeight() }", size)
-        let child = try open(nameField, size)
+        let window = try open("VStack(spacing: 0) { Rect().frame(width: 400, height: 20); Media(\"screen:child\").fillWidth().fillHeight() }", size: size)
+        let child = try open(nameField, size: size)
         window.embedded = { $0 == "screen:child" ? child : nil }
         window.frame(size, scale: 1, time: 0)
         XCTAssertTrue(child.focus(on: "name"))

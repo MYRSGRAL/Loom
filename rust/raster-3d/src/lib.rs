@@ -8,6 +8,7 @@ mod gloss;
 mod glyph;
 mod grass;
 mod lane;
+mod layers;
 mod lighting;
 mod material;
 pub mod math;
@@ -73,6 +74,7 @@ struct MeshData {
     indices: Vec<u32>,
     model: Option<Vec<Binding>>,
     cards: bool,
+    flat_color: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -81,7 +83,10 @@ pub struct Mesh(Arc<MeshData>, Option<Arc<[Matrix]>>);
 impl Mesh {
     pub fn new(vertices: Vec<Vertex>, indices: Vec<u32>) -> Result<Self, Error> {
         Self::validate(&vertices, &indices)?;
-        Ok(Self(Arc::new(MeshData { vertices, indices, model: None, cards: false }), None))
+        let flat_color = vertices.first().map(|v| v.color).filter(|color| {
+            vertices.iter().all(|v| v.color == *color && v.position.iter().chain(&v.normal).all(|c| c.abs() <= 1e12))
+        });
+        Ok(Self(Arc::new(MeshData { vertices, indices, model: None, cards: false, flat_color }), None))
     }
     fn validate(vertices: &[Vertex], indices: &[u32]) -> Result<(), Error> {
         if vertices.len() > MAX_TRIANGLES * 3 || indices.len() > MAX_TRIANGLES * 3 {
@@ -284,6 +289,7 @@ pub struct Renderer {
     vignette: vignette::Vignette,
     lanes: Vec<Lane>,
     requested: usize,
+    unfiltered: Option<(usize, bool)>,
     cores: Option<usize>,
     pixels: Vec<u8>,
     depth: Vec<f32>,
@@ -343,8 +349,18 @@ impl Renderer {
             return Err(Error::Limit);
         }
         let frame = Arc::get_mut(&mut self.frame).ok_or(Error::Worker)?;
-        frame.prepare(scene, width, height)?;
+        let previous = self.unfiltered.take();
+        let unchanged = frame.prepare(scene, width, height)?;
         frame.animates_clouds = scene.view.clouds_moving && frame.light.clouds.is_some() && frame.receives_sun(scene);
+        let mode = (self.requested, shared.is_some());
+        let unfiltered = !ascii
+            && scene.detail.sprites_in_front.is_none()
+            && scene.detail.sprites_behind.is_none()
+            && scene.view.vignette <= 0.;
+        if unchanged && unfiltered && previous == Some(mode) {
+            self.unfiltered = previous;
+            return Ok(self.image());
+        }
         resize(&mut self.pixels, area * 4, 0)?;
         if ascii {
             resize(&mut self.depth, area, 1.)?;
@@ -380,6 +396,7 @@ impl Renderer {
                 self.lanes[0].draw(frame, 0, pixels, depth, info);
             } else {
                 thread::scope(|scope| -> Result<(), Error> {
+                    let last = (0..frame.bands.len()).rfind(|&band| frame.active(band));
                     let mut top = 0;
                     for (i, lane) in self.lanes.iter_mut().enumerate() {
                         let bottom = ((i + 1) * frame.bands.len() / count * BAND).min(height);
@@ -391,10 +408,13 @@ impl Renderer {
                         depth = rest;
                         let (meta, rest) = info.split_at_mut(n);
                         info = rest;
-                        let mut draw = move || lane.draw(frame, top, rgba, z, meta);
-                        if i + 1 == count {
-                            draw()
+                        let end = bottom.div_ceil(BAND);
+                        if !(top / BAND..end).any(|band| frame.active(band)) {
+                            rgba.as_chunks_mut::<4>().0.fill(frame.clear.to_le_bytes());
+                        } else if last.is_some_and(|band| band < end) {
+                            lane.draw(frame, top, rgba, z, meta);
                         } else {
+                            let draw = move || lane.draw(frame, top, rgba, z, meta);
                             thread::Builder::new().spawn_scoped(scope, draw).map_err(|_| Error::Worker)?;
                         }
                         top = bottom;
@@ -411,22 +431,28 @@ impl Renderer {
                 layer.composite(&mut self.pixels, true)?;
             }
         }
-        if !ascii && scene.view.vignette > 0. {
+        if !ascii && scene.view.vignette.is_finite() && scene.view.vignette > 0. {
             if !self.vignette.apply(scene.view.vignette, width, height, &mut self.pixels) {
                 return Err(Error::Limit);
             }
         } else {
             self.vignette = Default::default();
         }
-        Ok(Image {
-            width,
-            height,
+        self.unfiltered = unfiltered.then_some(mode);
+        Ok(self.image())
+    }
+
+    fn image(&self) -> Image<'_> {
+        let ascii = self.frame.ascii;
+        Image {
+            width: self.frame.width,
+            height: self.frame.height,
             pixels: &self.pixels,
             depth: &self.depth,
             info: &self.info,
             sets: if ascii { &self.ascii_sets.sets } else { &[] },
             tints: if ascii { &self.ascii_sets.tints } else { &[] },
-        })
+        }
     }
 }
 

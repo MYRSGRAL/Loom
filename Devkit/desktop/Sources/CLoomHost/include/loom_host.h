@@ -59,6 +59,15 @@ uint32_t loom_text_levels(const char *_Nonnull text);
 LoomTextLevel loom_text_level(uint32_t index);
 void loom_text_features(uint32_t set, const char *_Nonnull tags);
 LoomTextFace loom_text_face(const char *_Nonnull family, float size, float weight, uint32_t flags);
+#if defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__))
+typedef struct {
+    LoomTextFace metrics;
+    float weight;
+    bool italic;
+} LoomRegisteredFont;
+void loom_text_register(const char *_Nonnull path);
+LoomRegisteredFont loom_text_registered(const char *_Nonnull name);
+#endif
 typedef struct {
     float left, right;
     uint32_t start, glyphs;
@@ -478,6 +487,7 @@ void loom_host_activate(void);
 void loom_host_activate_main(void);
 void loom_host_hide(void);
 void loom_host_stay_in_tray(bool wanted);
+void loom_host_start_hidden(bool wanted);
 bool loom_host_hide_in_tray(void);
 void loom_host_attention(void);
 void loom_host_wake(double seconds);
@@ -739,7 +749,7 @@ void loom_web_reload(uint32_t id);
 void loom_web_stop(uint32_t id);
 void loom_web_call(uint32_t id, uint64_t ticket, const char *_Nonnull method, const char *_Nonnull parameters);
 void loom_web_set_background(uint32_t id, uint8_t red, uint8_t green, uint8_t blue);
-void loom_web_place(uint32_t id, uint64_t window, LoomWebArea area, LoomWebArea clip);
+void loom_web_place(uint32_t id, uint64_t window, LoomWebArea area, LoomWebArea clip, double scale);
 void loom_web_hide(uint32_t id);
 void loom_web_focus(uint32_t id, int32_t step);
 void loom_web_unfocus(uint32_t id);

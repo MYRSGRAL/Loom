@@ -419,6 +419,7 @@ final class Renderer {
     var hasPlayableMedia: Bool { inlineMediaLayers.count > 0 || playingHosts.count > 0 || viewportPlaybackHosts.count > 0 || !nativePlayback.isEmpty }
     var onInlineMedia: (() -> Void)?
     var onPagerSettled: ((Element) -> Void)?
+    var holdsInput: ((Element) -> Bool)?
     private var pagerOwner: Element?
     var pagers = false
 
@@ -1219,6 +1220,18 @@ final class Renderer {
         let fade = curve.animation(keyPath: "opacity", from: 0, to: layer.opacity)
         fade.beginTime = layer.convertTime(CACurrentMediaTime(), from: nil)
         layer.add(fade, forKey: listMoveEntrance)
+    }
+
+    func coverListMove(_ row: CALayer, with color: CGColor) -> CAAnimation? {
+        guard let entrance = row.animation(forKey: Self.listMoveEntrance) as? CABasicAnimation, let fade = entrance.copy() as? CABasicAnimation else { return nil }
+        row.removeAnimation(forKey: Self.listMoveEntrance)
+        let cover = LoomLayer()
+        (cover.frame, cover.backgroundColor, cover.zPosition, cover.opacity) = (row.bounds, color, 1000, 0)
+        (fade.fromValue, fade.toValue) = (1, 0)
+        cover.add(fade, forKey: "retire")
+        row.addSublayer(cover)
+        finishRetirement(cover, masks: [], after: fade)
+        return entrance
     }
 
     private static func fadeOutListMove(_ layer: CALayer, curve: LoomCurve, scrollShift: CGFloat = 0) -> CAAnimation {
@@ -2337,7 +2350,7 @@ final class Renderer {
             case .kept:
                 break
             case .gone:
-                if e.rendered { detach(e) }
+                if e.rendered, holdsInput?(e) != true { detach(e) }
                 return
             case .waiting:
                 if !prefetchWanted, window.projects(e.frame, in: v) { prefetchWanted = true }

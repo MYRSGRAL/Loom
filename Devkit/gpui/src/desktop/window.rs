@@ -1070,13 +1070,34 @@ pub fn load_fonts(cx: &mut App) {
 }
 
 fn report_presence(window: &Window) {
+    note_presence(window);
+    tell_presence();
+}
+
+fn note_presence(window: &Window) {
     ACTIVE.set(window.is_window_active() && window.is_visible());
-    let (active, visible) = panes::report(window);
+    panes::report(window);
+    #[cfg(target_os = "windows")]
+    super::window_handle::report(window);
+}
+
+fn tell_presence() {
+    let (active, visible) = panes::presence();
     for changed in PRESENCE.with_borrow(Vec::clone) {
         changed(active, visible);
     }
-    #[cfg(target_os = "windows")]
-    super::window_handle::report(window);
+}
+
+fn tell_presence_after_the_next_window(window: &Window, cx: &App) {
+    let handle = window.window_handle();
+    cx.spawn(async move |cx| {
+        cx.update(|cx| {
+            let _ = handle.update(cx, |_, window, _| panes::enter(window));
+            tell_presence();
+            panes::enter_front();
+        });
+    })
+    .detach();
 }
 
 pub fn screen_view(window: &mut Window, cx: &mut Context<Screen>) -> Screen {
@@ -1110,11 +1131,14 @@ pub(super) fn pane_view(pane: u32, window: &mut Window, cx: &mut Context<Screen>
     let activation = cx.observe_window_activation(window, move |_, window, cx| {
         panes::enter(window);
         stay::seen(pane, window);
-        if !window.is_window_active() {
+        if window.is_window_active() {
+            report_presence(window);
+        } else {
             super::pointer_lock::loom_pointer_unlock();
             tell_modifiers(Modifiers::none(), window, cx);
+            note_presence(window);
+            tell_presence_after_the_next_window(window, cx);
         }
-        report_presence(window);
         #[cfg(target_os = "linux")]
         super::monitors::follow(pane, window, cx);
         if !window.is_window_active() && held_keys::release_all() {
@@ -1289,7 +1313,7 @@ fn floating_options(id: u32, frame: Bounds<Pixels>, kind: WindowKind) -> WindowO
     }
 }
 
-fn options(id: u32, title: String, extent: gpui::Size<Pixels>, near: Option<gpui::DisplayId>, cx: &App) -> WindowOptions {
+pub(super) fn options(id: u32, title: String, extent: gpui::Size<Pixels>, near: Option<gpui::DisplayId>, cx: &App) -> WindowOptions {
     let titlebar = Some(place::title_bar(id, title));
     let (bounds, least, display_id) = place::opening(id, extent, near, cx);
     WindowOptions {
@@ -1297,6 +1321,7 @@ fn options(id: u32, title: String, extent: gpui::Size<Pixels>, near: Option<gpui
         display_id,
         window_min_size: least,
         titlebar,
+        show: id != stay::MAIN || stay::shows_main_at_start(),
         #[cfg(feature = "capture")]
         is_resizable: TICK.get().is_none(),
         ..Default::default()
@@ -1390,6 +1415,7 @@ pub fn loom_host_run(
                 return Ok(());
             };
             window.update(cx, |_, window, _| glass::prepare(window))?;
+            window.update(cx, |_, window, _| stay::began(window))?;
             #[cfg(target_os = "linux")]
             window.update(cx, |_, window, cx| super::activation::follow(window, cx))?;
             #[cfg(target_os = "linux")]

@@ -5,8 +5,8 @@ edition = "2024"
 rust-version = "1.88"
 publish = false
 
-[lib]
-crate-type = ["staticlib", "rlib"]
-
 [dependencies]
 loom-physics = { path = "../physics" }
+
+[dev-dependencies]
+loom-bridge = { path = "../bridge" }

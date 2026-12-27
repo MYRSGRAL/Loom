@@ -3,6 +3,7 @@
 pub mod runtime_render;
 mod conic;
 mod cycle;
+mod damage;
 mod hidden;
 mod layer;
 mod drawing;
@@ -12,7 +13,7 @@ pub(super) mod soft;
 
 pub use cycle::Steps;
 #[cfg(all(test, feature = "capture"))]
-pub use {cycle::loom_path_cycle, part::{loom_part_begin, loom_part_end}, layer::{loom_fade_begin, loom_fade_end, loom_mix_end, loom_round_begin, loom_round_end}, soft::{loom_blur_begin, loom_blur_end}};
+pub use {cycle::loom_path_cycle, damage::SHOWS_DAMAGE, part::{loom_part_begin, loom_part_end}, layer::{loom_fade_begin, loom_fade_end, loom_mix_end, loom_round_begin, loom_round_end}, soft::{loom_blur_begin, loom_blur_end}};
 
 use super::{
     backdrop::Backdrop,
@@ -254,6 +255,7 @@ struct Frame {
     stops: Vec<Stop>,
     colors: Vec<u32>,
     cycles: Vec<cycle::Cycling>,
+    places: Vec<Bounds<Pixels>>,
     specks: usize,
 }
 
@@ -263,6 +265,7 @@ impl Frame {
         self.stops.clear();
         self.colors.clear();
         self.cycles.clear();
+        self.places.clear();
         self.specks = 0;
     }
 }
@@ -453,6 +456,7 @@ pub fn end() -> Scene {
                 s.low_frames = 0;
             }
         }
+        s.frame.measure(s.frame.viewport, s.scale);
         let frame = (!s.frame.items.is_empty()).then(|| Rc::new(take(&mut s.frame)));
         s.layers.forget(0);
         if let Some(mut old) = s.replay.keep(frame.clone()).and_then(|old| Rc::try_unwrap(old).ok()) {
@@ -954,6 +958,7 @@ impl Scene {
         let all = self.items();
         let shown = self.frame.as_deref().map_or(all, |frame| visible_tail(all, frame.viewport, window.scale_factor()));
         self.paint_items(all.len() - shown.len()..all.len(), window, cx);
+        self.mark_whole(window);
     }
 
     fn paint_items(&self, range: Range<usize>, window: &mut Window, cx: &mut gpui::App) {

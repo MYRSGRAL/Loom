@@ -17,6 +17,8 @@ use std::{
 
 #[path = "../runtime/examples/support/display_rows.rs"]
 mod display_rows;
+#[path = "locale.rs"]
+mod locale;
 #[path = "measure.rs"]
 mod measure;
 #[allow(dead_code)]
@@ -569,6 +571,8 @@ impl<'a> Host<'a> {
     }
 }
 
+type Capture<'a> = dyn FnMut(usize, Size, &PageLayout, &Display) -> Result<()> + 'a;
+
 #[derive(Default)]
 struct Report {
     index: usize,
@@ -599,6 +603,8 @@ impl Report {
         header: &[u8],
         expected: usize,
         facts: &Resources,
+        scale: f64,
+        capture: &mut Option<&mut Capture>,
     ) -> Result<()> {
         let mut reader = Reader {
             bytes: header,
@@ -693,7 +699,7 @@ impl Report {
                 })
                 .collect();
             let mut page = PageLayout::default();
-            page.layout.scale = 2.0;
+            page.layout.scale = if capture.is_some() { scale } else { 2.0 };
             page.layout.right_to_left = *rtl;
             page.row_keep = Some(4.0);
             page.theme = Theme::standard(*dark);
@@ -763,6 +769,10 @@ impl Report {
                     }
                     self.record(0, state.err());
                     let s = session.as_ref().ok_or("missing session")?;
+                    if let Some(capture) = capture {
+                        page.display(size, loom_runtime::display::Grid { factor: 1., backing: scale }, &mut display);
+                        return capture(self.index, size, &page, &display);
+                    }
                     let want = Reference::parse(&text, self.index)?;
                     let mut got = vec![];
                     tree(&page, s, page.root(), "@0", &mut got)?;
@@ -780,6 +790,7 @@ impl Report {
                     Ok(())
                 })();
                 if let Err(error) = result {
+                    if capture.is_some() { return Err(error); }
                     self.record(0, Some(error));
                     session = None;
                 }
@@ -791,14 +802,18 @@ impl Report {
 }
 
 pub(super) fn run(bundle: &Path, mode: &str) -> Result<bool> {
+    let path = std::env::args_os().nth(3).ok_or("expected host file")?;
+    replay(bundle, mode, Path::new(&path), 1., None)
+}
+
+pub(crate) fn replay(bundle: &Path, mode: &str, hosts: &Path, scale: f64, mut capture: Option<&mut Capture>) -> Result<bool> {
     let bytes = std::fs::read(bundle.join("page.loomb")).map_err(|e| e.to_string())?;
     let expected: usize = std::fs::read_to_string(bundle.join("steps"))
         .map_err(|e| e.to_string())?
         .trim()
         .parse()
         .map_err(|_| "invalid step count")?;
-    let path = std::env::args_os().nth(3).ok_or("expected host file")?;
-    let mut hosts = BufReader::new(File::open(path).map_err(|e| e.to_string())?);
+    let mut hosts = BufReader::new(File::open(hosts).map_err(|e| e.to_string())?);
 
     let translations = std::env::var_os("LOOM_PROOF_STRINGS")
         .map(std::fs::read)
@@ -821,7 +836,7 @@ pub(super) fn run(bundle: &Path, mode: &str) -> Result<bool> {
     let mut report = Report::default();
     while report.index < expected {
         let header = packet(&mut hosts)?;
-        report.script(&bytes, &mut stream, &header, expected, &facts)?;
+        report.script(&bytes, &mut stream, &header, expected, &facts, scale, &mut capture)?;
     }
     if expected == 0
         || stream.read(&mut [0]).map_err(|e| e.to_string())? != 0
@@ -829,6 +844,7 @@ pub(super) fn run(bundle: &Path, mode: &str) -> Result<bool> {
     {
         return Err("invalid projection length".into());
     }
+    if capture.is_some() { return Ok(true); }
     let [state, frame, paint, access] = report.matched;
     if let Some(message) = &mut report.first {
         for prefix in ["UnboundFunction(", "MissingReply("] {
@@ -851,6 +867,7 @@ pub(super) fn run(bundle: &Path, mode: &str) -> Result<bool> {
 }
 
 struct Resources<'a> {
+    locale: Option<locale::LocaleHost>,
     strings: Vec<(&'a str, &'a str)>,
     initials: Vec<([Input<'a>; 3], Vec<(u32, u32, bool)>)>,
 }
@@ -904,7 +921,7 @@ impl<'a> Resources<'a> {
                 boundaries,
             ));
         }
-        Ok(Self { strings, initials })
+        Ok(Self { strings, initials, locale: locale::LocaleHost::configured() })
     }
 
     fn environment(&self) -> Result<Environment<'_>> {
@@ -917,6 +934,10 @@ impl<'a> Resources<'a> {
                 answer: Answer::Graphemes(clusters, &[]),
             })
             .collect::<Vec<_>>();
-        Environment::new(&self.strings, &facts).map_err(|e| format!("environment: {e:?}"))
+        let env = Environment::new(&self.strings, &facts).map_err(|e| format!("environment: {e:?}"))?;
+        Ok(match &self.locale {
+            Some(host) => env.with_fact_host(locale::OPCODES, host),
+            None => env,
+        })
     }
 }

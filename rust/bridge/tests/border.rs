@@ -141,12 +141,26 @@ fn every_exported_function_catches_a_panic() {
     for body in bodies {
         let start = body.split_once("{\n").unwrap().1.trim_start();
         assert!(
-            ["guard(", "fill(", "fill_from_two("]
-                .iter()
-                .any(|first| start.starts_with(first)),
+            [
+                "guard(",
+                "fill(",
+                "fill_from_two(",
+                "unsafe { $crate::answer(",
+                "unsafe { $crate::answer_into("
+            ]
+            .iter()
+            .any(|first| start.starts_with(first)),
             "{}",
             body.lines().next().unwrap()
         );
+    }
+    for (name, first) in [("answer", "guard("), ("answer_into", "fill(")] {
+        let body = border
+            .split_once(&format!("unsafe fn {name}(\n"))
+            .unwrap()
+            .1;
+        let start = body.split_once(" {\n").unwrap().1.trim_start();
+        assert!(start.starts_with(first), "{name}");
     }
 }
 

@@ -61,6 +61,13 @@ pub struct Scroll {
     pub distance: f64,
 }
 
+#[derive(Clone, Copy)]
+pub enum AccessAction {
+    Press,
+    Increment,
+    Decrement,
+}
+
 pub struct Snapshot<'s, 'doc> {
     pub session_id: u64,
     pub moves_on: bool,
@@ -297,6 +304,73 @@ impl<'doc> Page<'doc> {
             }
         }
         self.snapshot()
+    }
+
+    pub fn accessibility_action(
+        &mut self,
+        revision: u64,
+        row: u32,
+        action: AccessAction,
+        tap: Tap,
+        host: &mut (impl TextHost + AccessHost),
+    ) -> Result<bool> {
+        if self.failed {
+            return Err(Error::PageFault);
+        }
+        let Some(node) = self.access.get(row as usize) else {
+            return Ok(false);
+        };
+        if revision != self.revision || !node.enabled {
+            return Ok(false);
+        }
+        let instance = node.instance;
+        let change = match action {
+            AccessAction::Press => Change::Activate {
+                instance,
+                local: Some(tap.local),
+            },
+            AccessAction::Increment => Change::Adjust {
+                instance,
+                direction: 1,
+            },
+            AccessAction::Decrement => Change::Adjust {
+                instance,
+                direction: -1,
+            },
+        };
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let state = self.interaction.get_or_insert_with(Box::default);
+            if state.revision != self.revision {
+                state.view.sync(&self.session, &mut self.layout)?;
+                state.revision = self.revision;
+            }
+            let scene = state.view.scene().ok_or(Error::InvalidReference)?;
+            let target = scene
+                .targets
+                .get(instance as usize)
+                .ok_or(Error::InvalidReference)?;
+            if target.control.disabled || target.control.busy {
+                return Ok(false);
+            }
+            let captured = state.controls.capture_instances(self.session.instances());
+            if !state
+                .actions
+                .dispatch(&mut self.session, scene.targets, &[change], |_, _, _| tap)?
+            {
+                return Ok(false);
+            }
+            self.pager_turns.clear();
+            self.present(self.surface, host, false)?;
+            if let Some(state) = &mut self.interaction {
+                state
+                    .controls
+                    .rebind_instances(captured, self.session.instances());
+            }
+            Ok(true)
+        }))
+        .unwrap_or(Err(Error::PageFault));
+        self.failed = result.is_err();
+        result
     }
 
     pub fn step_inputs(

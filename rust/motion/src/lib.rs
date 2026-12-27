@@ -65,3 +65,5 @@ pub mod scheduler;
 pub mod transforms;
 pub mod swipe_scene;
 pub mod layer_motion;
+pub mod element_transition;
+pub mod exit_order;

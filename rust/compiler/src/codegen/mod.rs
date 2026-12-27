@@ -5,6 +5,8 @@ mod effect_options;
 mod exprs;
 mod game;
 mod growing_lists;
+mod known_part;
+mod picture_size;
 mod idle;
 mod inspection;
 pub use inspection::{ComponentCall, DebugSymbols, SourceSite};
@@ -18,6 +20,7 @@ mod repeated;
 mod scans;
 mod scene3d;
 mod shaders;
+mod timeline_end;
 mod types;
 mod value_lint;
 mod vector;
@@ -401,6 +404,8 @@ pub(crate) struct Codegen<'a> {
     pixel_lets: HashMap<String, Ast>,
     notes: Option<Notes>,
     view_sites: Option<ViewSites>,
+    retain_expressions: bool,
+    timelines: Vec<timeline_end::TimelinePlace>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -571,7 +576,10 @@ pub(crate) fn compile<'a>(
 ) -> Result<Compiled> {
     let scans = performance_checks && options.lints && !source.as_bytes().contains(&1);
     let (mut codegen, original) = codegen(source, options, options.lints, scans, source_map.is_some())?;
-    codegen.view_sites = source_map.as_ref().map(|_| ViewSites::new(options, codegen.modules.as_deref()));
+    codegen.retain_expressions = source_map.is_some();
+    if codegen.retain_expressions || (performance_checks && options.lints) {
+        codegen.view_sites = Some(ViewSites::new(options, codegen.modules.as_deref()));
+    }
     let before_codegen = codegen.warnings.len();
     codegen.binary_assets = binary_assets;
     codegen.resources = resources;
@@ -818,6 +826,8 @@ impl<'a> Codegen<'a> {
             pixel_lets: HashMap::new(),
             notes: None,
             view_sites: None,
+            retain_expressions: false,
+            timelines: Vec::new(),
         }
     }
 
@@ -1130,6 +1140,10 @@ impl<'a> Codegen<'a> {
                 .map(|words| growing_lists::places(&self.file, self.modules.as_deref(), words));
             self.warn_about_eager_repeats(root, &written, growing.as_ref());
         }
+        if self.performance_checks {
+            self.warn_about_timeline_ends(root);
+            self.warn_about_unsized_pictures(root, &state);
+        }
         if !self.unscrolled_lists.is_empty() {
             let mut pending = vec![root];
             while let Some(index) = pending.pop() {
@@ -1172,7 +1186,7 @@ impl<'a> Codegen<'a> {
         {
             sites.renumber(&indices);
         }
-        if self.view_sites.is_none() {
+        if !self.retain_expressions {
             document.remove_unused_expressions();
         }
         self.textures.layers(&document.nodes, &mut document.meta);

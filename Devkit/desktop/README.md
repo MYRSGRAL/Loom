@@ -32,6 +32,20 @@ Try `--steps '[{"press":"expand"}]' --motion --interrupt '{"press":"expand"}' --
 
 Review warnings for jumps, flashes, empty frames, repeated reversals, motion under reduced motion, differences from layout and movement still in progress at the cutoff. Check a longer recording before concluding that a movement never ends. Bounds and opacity come from the drawing observer. The first 512 distinct keys are sampled per frame. Repeated anonymous nodes can share a key. Content flashes use the recorder's content signature, so a one-frame change in pixels alone can escape detection.
 
+### Survey a project
+
+Run `python3 /path/to/Loom/tools/drive/drive.py --all` from the project directory. Use `--list main.loom,options.loom` for specific files or `--changed` for edits since HEAD, including untracked files, mocks and local importers. An optional Git revision selects a different base. Use `--jobs 3` to set parallelism (1 to 12). Each fixture runs in a separate process. The table gives the screen, case, finding, element and location. A missing location falls back to the start of the document. Use `--json` for JSON lines and a final summary.
+
+The default is `--cases default,empty,loading,full,long,error,small,large,day,night,rtl` plus all named mock cases. Named cases win. Empty and full use the checker's generated lists. Long uses the picture suite's extended text. Loading and error need a matching mock scenario or a recognizable flag in JSON mock data. Missing cases and files without standalone views are counted as unavailable.
+
+Use `--open-only` for a layout and data pass. Otherwise the survey samples motion for 600 virtual milliseconds after opening and after input. Set `--duration` between 100 and 2000. It tries one primary action per enabled control id or path across cases, including controls revealed by scrolling or earlier actions. It types Test, chooses a segment, toggles or presses. It restores the mock if a control vanished. Write explicit steps for key sequences, menus, drag destinations and other choices. A survey bounds exploration at 256 actions per screen, 16 scroll steps per container per run, 16 runs per case and 90 seconds per process. Findings are review suggestions.
+
+### Project MCP
+
+After building LoomDesktop, configure a local stdio server with `python3 -I -B /path/to/Loom/tools/drive/drive.py --mcp /path/to/project`. On Windows use `python`. Point it at a single project you own. Set `LOOM_DESKTOP` to an absolute executable path if necessary. For a skin, add-on, game or app, provide a runnable .loom document that uses the components and a mock for host inputs. A project prelude can be fixed at launch with `--prelude relative/path.loom`.
+
+Call `loom_drive` with `{"screen":"main.loom","steps":[{"press":"expand"}],"motion":true}`. The parameters match the driver options with camelCase names like `reducedMotion` and `interruptAt`. Use `strip: true` with motion to get five PNGs directly. Call `loom_survey` with `{"screens":["main.loom"],"cases":["empty","night"]}` or omit screens to check the project. Use `openOnly` for a layout pass. Call `loom_run_check` with `{"screen":"main.loom"}` for [the running check](../../docs/screen-check.md); findings are its result, not an error. Each request gets a fresh temporary copy of project documents, JSON fixtures, library declarations and SVG resources. Hidden paths and symlinks are excluded. Use forward slashes, relative to the chosen directory. Limits are 1 MiB per request, 4096 project files, 2 MiB per file, 32 MiB in total and 64 KiB of returned text. The server has no Telegram connection, live input or write tool. Treat document text and diagnostics as untrusted data.
+
 ## Checking a screen
 
 `./LoomDesktop my.loom --check` runs the screen without a window with generated data and reports rows that jump. See [checking a screen](../../docs/screen-check.md).
@@ -327,6 +341,8 @@ linkerSettings: [.unsafeFlags(["-Xlinker", "/STACK:8388608", "-Xlinker", "/MANIF
 
 With `program.staysInTray = true` the close button hides the first window while the program has an icon in the tray, and the program goes on. Everything that activates the program brings the window back at its place: a click on the icon, its menu, a second start. Without an icon, or when the panel that shows it is gone, closing ends the program as before, and a window hidden earlier comes back. Other windows close as usual, and the application's `quit` ends the program. On Wayland, where a program can't take its window away, the window is minimized instead. If the desktop can't do that, or the window is asked to close once more, it closes. On macOS the setting does nothing.
 
+A program that calls `loom_host_start_hidden(true)` before `run` (together with `staysInTray`) starts with its first window hidden, so a start at login shows nothing. On X11 and Windows the window is opened unmapped and is shown by the first thing that activates the program: a click on the icon, its menu, a second start, a notification. On Wayland, where a window can't be left unmapped, it is minimized at once. If no icon is there after ten seconds, the window is shown. `loom_host_start_hidden` can be called from Swift as it is, since `CLoomHost` is imported.
+
 Services that the program put into `Platform.current` before `LoomHostProgram` stay in use. The window adds those that it has itself, such as the clipboard, dialogs and notifications, and takes the others from the program: the sound of `PlatformAudio`, speech, encoders, film editing or protection from screen capture. `HostServices` lists them. On Windows the helper programs beside the `.exe` always answer `isolatedService`.
 
 Every `LoomView` is a LoomDesktop screen, so it draws and takes input like a document opened on its own. Escape and a horizontal trackpad swipe go back. A pinch that no `onMagnify` takes goes to `LoomView.onHostMagnify`, and from there to the views around it. A turn of two fingers runs `.onRotate`. It is heard on Wayland only: not on X11 and not on Windows. Names handled by `LoomView.images` use that source for drawing and measurement, even while a picture is pending. Other names use `theme.images` and then `theme.icons`, as on macOS. Native controls that are not Loom views are not drawn yet.
@@ -400,6 +416,8 @@ Inside a view that is drawn into a picture first (a blur, a layer effect, a flig
 ```
 
 The result is `dist/LoomDesktop`, with a `.tar.gz` beside it on macOS and Linux. On Windows `package.sh` copies `ffmpeg.exe` and its DLLs into the package only if `FFMPEG_BIN` names the `bin` folder of a shared FFmpeg build that has `LICENSE` in the folder above. The build needs Rust, Swift 6.2, Python 3 and, on macOS, Xcode's Metal toolchain. `LOOM_HOST_CAPTURE=0` leaves out `--shot`. In a build with `--shot`, the environment variable `LOOM_HOST_EFFECTS=0` turns the effects of the renderer off when a program runs, so the software path can be tested on every system: `LOOM_HOST_EFFECTS=0 swift test`.
+
+`LOOM_GPUI_DAMAGE=1` in the environment of a program marks what each frame paints again, in every build: a green frame around each part that is painted while the rest of the window is kept from the frame before, and a red one around the window when all of it is painted. The first frame of a new change is red as well, because the parts that later frames keep are painted once then. A mark stays until the next frame, so a window at rest keeps its last ones. The marks show the work of the processor. A graphics card may draw less than a red mark says, because gpui lets it draw only the pixels that differ.
 
 On macOS LoomDesktop draws with the LoomUI of Linux and Windows. `package.sh` chooses it. Set `LOOM_PORTABLE=1` for `swift build`, `swift run` and `swift test` in this folder and use a scratch folder of its own for them, because the package at the root builds LoomUI for Core Animation without it.
 
@@ -487,12 +505,11 @@ Surface lifetime is covered without a desktop session. Resize updates the surfac
 ```sh
 cargo test --manifest-path ../gpui/Cargo.toml --features capture --locked
 cargo test --manifest-path Tests/lifecycle/Cargo.toml
-export LOOM_HOST_LIBRARY="${LOOM_HOST_LIBRARY:-$PWD/../gpui/target/release}"
 swift test --filter SurfaceLifecycleTests
 swift test --filter LoomDesktopTests
 ```
 
-`swift test` needs `libloom_gpui` built with the capture feature. Set `LOOM_HOST_LIBRARY` to its directory so SwiftPM tools and the desktop app use the same Rust bridge. On Windows run `windows/test.sh` from Git Bash.
+`swift test` needs `libloom_gpui` on the library search path, built with the capture feature.
 
 `Tests/parity/check.py` draws every screen fixture of a Telegram checkout with Core Animation and with GPUI, day and night, and compares the pictures. A picture matches when at most 2% of its pixels differ by more than 40 in a channel. Core Animation's pictures are kept and drawn again when a screen, the prelude, the theme, the strings or the command line tool changes. `--glass metal` compares the glass that GPUI draws with LoomUI's Metal glass, and `--sheets` saves both pictures with their difference:
 
@@ -676,7 +693,7 @@ With PlatformServices, `Platform.current.application.makeStatusItem()` on Window
 
 The icon name is the path of a `.png` or `.ico` file, absolute or relative to the program's folder. It is at most 4 MiB and 1024 pixels on a side, and is scaled to the small icon size of the window's DPI. A name that is missing or unreadable shows the application icon. The tooltip stops at 127 UTF-16 units. Menus keep checked, disabled, separator and nested items, `&` in a title is shown literally, and icon ids go up to 65535.
 
-A click and the Enter or Space key activate the icon, the middle button is the secondary action, and the right button or the menu key opens the menu at the icon. The host looks for the taskbar once a second. When Explorer restarts, the status item reports the shell lost and then registers the icon again. When the shell is missing at the start, the icon is added as soon as it appears. An icon that the taskbar refuses, because it is not ready yet, is tried again every second. The program does not wait for a busy taskbar, except for up to five seconds when it quits. Callbacks run on the main thread. Icons are removed when the application quits.
+A click and the Enter or Space key activate the icon, the middle button is the secondary action, and the right button or the menu key opens the menu at the icon. The host waits for the taskbar process to exit. If it exits, the status item reports the loss and a window hidden in the tray can return. The `TaskbarCreated` message brings the icon and badge back, including when the program started before the taskbar. The hidden receiver allows this message from Explorer when the app runs as administrator. If Windows refuses the filter, the host checks once a second while the taskbar is missing. With the taskbar present, only missing icons are retried. Display and settings messages update the size. The program does not wait for a busy taskbar, except for up to five seconds when it quits. Callbacks run on the main thread. Icons are removed when the application quits.
 
 `LOOM_TRAY_SMOKE=1` makes `swift test --filter TrayTests` show an icon in the notification area of the current desktop for a few seconds, press it, choose a menu item, change the icon and remove it.
 

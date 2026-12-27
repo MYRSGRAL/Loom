@@ -360,6 +360,42 @@ func randomScene(_ i: Int, _ random: inout Random) -> Picture {
     return picture
 }
 
+func denseGeometry(_ send: (Picture) -> Void) {
+    let ball = Primitives.sphere(segments: 16, rings: 12)
+    let ortho = camera(F3(0, 0, 5), size: 2)
+    func sphere(_ x: Float, _ y: Float, _ z: Float, _ color: UInt32) -> Draw {
+        Draw(mesh: ball, transform: M3D.trs(F3(x, y, z), .zero, F3(repeating: 1.5)), color: color)
+    }
+    let red = sphere(0, 0, 0, 0xff00_00ff)
+    for step in -4...4 {
+        let d = Float(step) * 0.25
+        let blue = sphere(d, 0, d * 0.5, 0xffff_0000)
+        for draws in [[red, blue], [blue, red]] {
+            send(Picture(width: 91, height: 83, view: ortho, draws: draws))
+        }
+    }
+    for (x, y): (Float, Float) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        let edge = sphere(x, y, 2, 0xff00_ff00)
+        send(Picture(width: 117, height: 131, view: ortho, draws: [red, edge]))
+    }
+    let thin = triangle(F3(-1, 0, 0), F3(1, 0, 0), F3(1, 0.0001, 0))
+    var stack = triangle(F3(-1, -1, 0), F3(1, -1, 0), F3(0, 1, 0))
+    stack.indices = Array(repeating: stack.indices, count: 4096).flatMap { $0 }
+    send(Picture(width: 1, height: 1, view: ortho, draws: [Draw(mesh: stack), red]))
+    send(Picture(width: 97, height: 81, view: ortho, draws: [Draw(mesh: thin), red]))
+    for x: Float in [.nan, 1e30, -1e30] {
+        let extreme = triangle(F3(x, 1, 0), F3(-1, -1, 0), F3(1, 0, 0))
+        send(Picture(width: 79, height: 65, view: ortho, draws: [red, Draw(mesh: extreme)]))
+    }
+    for (width, height) in [(63, 57), (192, 145), (401, 251)] {
+        var picture = workload(width: width, height: height, heavy: true)
+        send(picture)
+        picture.view = camera(F3(-1, 2, 5), aspect: Float(width) / Float(height))
+        picture.draws.reverse()
+        send(picture)
+    }
+}
+
 func workload(width: Int, height: Int, heavy: Bool) -> Picture {
     var view = camera(F3(1, 2, 5), aspect: Float(width) / Float(height))
     view.background = 0xff40_2010
@@ -1005,10 +1041,43 @@ func details() -> [Picture] {
 let raster = SceneRaster3D()
 let args = Array(CommandLine.arguments.dropFirst())
 if args.first == "compare" {
+    for value in args.dropFirst(2) where !value.hasPrefix("--") {
+        guard let strength = Float(value) else { throw CocoaError(.fileReadCorruptFile) }
+        var view = SceneView3D()
+        view.background = 0xffab_35ee
+        view.vignette = strength
+        Picture(width: 5, height: 7, view: view).send(raster)
+    }
+    if args.contains("--panel-limits") {
+        let image = PanelPicture3D(width: 1, height: 1, extent: CGSize(width: 1, height: 1), texels: [SIMD4(220, 100, 50, 255)])!
+        for value in [Float.nan, .infinity, -.infinity] {
+            for (shade, bevel) in [(value, 0), (0.25, value)] as [(Float, Float)] {
+                let panel = Node3D(Element(node: 0, kind: .rect, scope: .empty))
+                panel.color = 0xffffffff
+                panel.panelShade = shade
+                var detail = DetailCase()
+                detail.panels = [PanelQuad3D(node: panel, world: M3D.identity, bevel: bevel, picture: image)]
+                var picture = Picture(width: 16, height: 16, view: camera(F3(0, 0, 3), aspect: 1, size: 2))
+                picture.detail = detail
+                picture.send(raster)
+            }
+        }
+    }
     geometry { $0.send(raster) }
+    denseGeometry { $0.send(raster) }
     lighting { $0.send(raster) }
     for picture in mapped() { picture.send(raster) }
     for picture in details() { picture.send(raster) }
+    if args.contains("--padded-terrain") {
+        for picture in details() {
+            guard let entry = picture.detail?.terrain, entry.packedQuads, var words = entry.terrainWords else { continue }
+            let offset = 2 * (TerrainGrid.chunkSide + 1) + 1
+            words.insert(.max, at: Int(words[offset]))
+            words[offset] += 1
+            entry.terrainWords = words
+            picture.send(raster)
+        }
+    }
     rigged { $0.send(raster) }
     var random = Random()
     for i in 0..<(Int(args[1]) ?? 0) { randomScene(i, &random).send(raster) }

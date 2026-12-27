@@ -232,3 +232,36 @@ fn solid_glass_uses_ordinary_paint_and_reacts_to_a_tint_edit() {
         if rgb[0]==1. {page.set(0,Input::Text("#0000ff"));}
     }
 }
+
+#[test]
+fn chart_commands_resolve_live_samples_for_the_shared_plotter() {
+    use loom_charts::{ChartKind, PlotInput, PlotLayout, Shape, Span};
+    let bytes = hex_bytes(include_str!("fixtures/chart-series.txt"));
+    let mut page = Page::open(&bytes);
+    for (axis, expected) in [(vec![1., 1., 3.], vec![3., 0., 9.]), (vec![0., 1.], vec![9., 3.])] {
+        let chart = page.scene.commands.iter().find_map(|c| c.chart(&page.session, &page.layout).unwrap()).unwrap();
+        assert_eq!(chart.kind, ChartKind::Area);
+        let style = chart.series_style(0).unwrap().unwrap();
+        assert_eq!((style.id.as_str(), style.name.as_str()), ("visits", "Visits"));
+        assert!(chart.data(3).is_err());
+        let data = chart.data(6).unwrap();
+        assert_eq!(data.x(), axis);
+        assert_eq!(data.series()[0].values(), expected);
+        let input = PlotInput {
+            data: &data, kind: chart.kind, size: loom_charts::Size {width: 100., height: 80.},
+            scale: 2., range: Span::new(0., 1.), left: Span::new(0., 10.), right: None,
+            weights: &[1.], hovered: None, preview: false,
+        };
+        let mut paths = 0;
+        PlotLayout::default().paths(&input, |path| {
+            assert_eq!(path.series, 0);
+            assert!(matches!(path.shape, Shape::Line { points, .. } if points.len() >= 2));
+            paths += 1;
+        }).unwrap();
+        assert_eq!(paths, 1);
+        if axis.len() == 3 {
+            page.session.step(&[Event::Set(SlotId(0), Input::List(&[]))]).unwrap();
+            page.draw(VIEWPORT);
+        }
+    }
+}

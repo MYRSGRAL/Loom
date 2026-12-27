@@ -1,0 +1,194 @@
+#import "CLoomMacDisplay.h"
+#import <AppKit/AppKit.h>
+#import <CoreImage/CoreImage.h>
+
+typedef struct { uint64_t id; size_t length; uint32_t state; } Answer;
+typedef struct { uint32_t kind, flags; double frame[4], color[4], radii[4], args[6]; } LayerStyle;
+typedef bool (*Sink)(uintptr_t,uint32_t,uint64_t,uint64_t,uint32_t,const LayerStyle *,const uint8_t *,size_t,const uint64_t *,size_t);
+extern Answer loom_ca_open(void) __attribute__((weak_import));
+extern uint32_t loom_ca_present(uint64_t,uint64_t,double,uintptr_t,Sink) __attribute__((weak_import));
+extern bool loom_bridge_free(uint64_t) __attribute__((weak_import));
+
+static CGPathRef shape(CGRect box, const double corners[4], CGFloat inset) {
+    box = CGRectInset(box, inset, inset);
+    CGFloat x = CGRectGetMinX(box), y = CGRectGetMinY(box), r = CGRectGetMaxX(box), b = CGRectGetMaxY(box);
+    CGMutablePathRef path = CGPathCreateMutable();
+    if (CGRectIsEmpty(box)) return path;
+    CGPathMoveToPoint(path, NULL, x + MAX(0,corners[0]-inset), y);
+    CGPathAddArcToPoint(path,NULL,r,y,r,b,MAX(0,corners[1]-inset));
+    CGPathAddArcToPoint(path,NULL,r,b,x,b,MAX(0,corners[2]-inset));
+    CGPathAddArcToPoint(path,NULL,x,b,x,y,MAX(0,corners[3]-inset));
+    CGPathAddArcToPoint(path,NULL,x,y,r,y,MAX(0,corners[0]-inset));
+    CGPathCloseSubpath(path);
+    return path;
+}
+
+static NSUInteger frameDepth;
+static BOOL beganFrame;
+
+@implementation LoomMacDisplay {
+    uint64_t _handle;
+    CALayer *_root;
+    NSMutableDictionary<NSNumber *,CALayer *> *_layers;
+    NSMutableDictionary<NSNumber *,CALayer *> *_prepared;
+    NSString *_fallbackReason;
+}
+
++ (void)performFrame:(void (^)(void))updates {
+    if (!NSThread.isMainThread) { updates(); return; }
+    frameDepth++;
+    @try { updates(); }
+    @finally {
+        frameDepth--;
+        if (!frameDepth && beganFrame) {
+            [CATransaction commit];
+            beganFrame = NO;
+        }
+    }
+}
+
+- (instancetype)initWithRoot:(CALayer *)root {
+    if ((self = [super init])) {
+        _root = root;
+        _layers = [NSMutableDictionary new];
+        _prepared = [NSMutableDictionary new];
+    }
+    return self;
+}
+
+- (void)dealloc {
+    if (_handle) loom_bridge_free(_handle);
+}
+
+- (NSString *)fallbackReason { return _fallbackReason; }
+
+static bool apply(uintptr_t context, uint32_t event, uint64_t identifier, uint64_t identity, uint32_t instance,
+                  const LayerStyle *s, const uint8_t *bytes, size_t length, const uint64_t *children, size_t count) {
+    LoomMacDisplay *display = (__bridge LoomMacDisplay *)(void *)context;
+    NSNumber *key = @(identifier);
+    CGRect frame = CGRectMake(s->frame[0],s->frame[1],s->frame[2],s->frame[3]);
+    switch (event) {
+        case 0: {
+            if (s->kind < LoomMacResourceText || s->kind > LoomMacResourceControl) return true;
+            NSString *name = [[NSString alloc] initWithBytes:bytes length:length encoding:NSUTF8StringEncoding];
+            CALayer *content = display.resourceLayer ? display.resourceLayer(s->kind,identity,instance,name,frame) : nil;
+            if (!content && s->kind == LoomMacResourcePicture && !length) content = CALayer.layer;
+            if (content) display->_prepared[key] = content;
+            if (!content && s->kind != LoomMacResourceText) {
+                display->_fallbackReason = [NSString stringWithFormat:@"Missing Mac resource %u for instance %u (%@)",s->kind,instance,name];
+                return false;
+            }
+            return true;
+        }
+        case 1:
+            if (!beganFrame) {
+                [CATransaction begin];
+                [CATransaction setDisableActions:YES];
+                beganFrame = YES;
+            }
+            return true;
+        case 3: {
+            NSMutableArray *order = [NSMutableArray arrayWithCapacity:count];
+            for (size_t i=0;i<count;i++) [order addObject:display->_layers[@(children[i])]];
+            CALayer *parent = identifier ? display->_layers[key] : display->_root;
+            parent.sublayers = order;
+            return true;
+        }
+        case 4: [display->_layers[key] removeFromSuperlayer]; [display->_layers removeObjectForKey:key]; return true;
+        case 5: if (!frameDepth) { [CATransaction commit]; beganFrame = NO; } [display->_prepared removeAllObjects]; return true;
+        case 6: [display->_prepared removeAllObjects]; return true;
+    }
+    CALayer *layer = display->_layers[key];
+    if (!layer) {
+        layer = (s->kind == 1 || s->kind == 2) ? CAShapeLayer.layer : CALayer.layer;
+        layer.anchorPoint = CGPointZero;
+        display->_layers[key] = layer;
+    }
+    BOOL group = s->kind >= 4 && s->kind <= 8;
+    CGRect bounds = (CGRect){group ? frame.origin : CGPointZero,frame.size};
+    layer.bounds = bounds;
+    layer.position = frame.origin;
+    CGColorRef color = [NSColor colorWithSRGBRed:s->color[0] green:s->color[1] blue:s->color[2] alpha:s->color[3]].CGColor;
+    switch (s->kind) {
+        case 1: case 2: {
+            CAShapeLayer *ink = (CAShapeLayer *)layer;
+            CGPathRef path = shape(bounds,s->radii,s->kind == 2 ? s->args[0]/2 : 0);
+            ink.path = path; CGPathRelease(path);
+            ink.fillColor = s->kind == 1 ? color : NULL;
+            ink.strokeColor = s->kind == 2 ? color : NULL;
+            ink.lineWidth = s->args[0];
+            break;
+        }
+        case 3: case 7:
+            layer.shadowColor = color;
+            layer.shadowOpacity = 1;
+            layer.shadowOffset = CGSizeMake(s->args[0],s->args[1]);
+            layer.shadowRadius = s->args[2];
+            if (s->kind == 3) {
+                CGPathRef path = shape(bounds,s->radii,0);
+                layer.shadowPath = path; CGPathRelease(path);
+            }
+            break;
+        case 4: {
+            layer.masksToBounds = YES;
+            if (s->radii[0]==s->radii[1] && s->radii[0]==s->radii[2] && s->radii[0]==s->radii[3]) {
+                layer.mask = nil;
+                layer.cornerRadius = s->radii[0];
+            } else {
+                CAShapeLayer *mask = CAShapeLayer.layer;
+                mask.frame = bounds;
+                CGPathRef path = shape((CGRect){CGPointZero,bounds.size},s->radii,0);
+                mask.path = path; CGPathRelease(path);
+                layer.cornerRadius = 0;
+                layer.mask = mask;
+            }
+            break;
+        }
+        case 5: layer.opacity = s->args[0]; break;
+        case 6: layer.affineTransform = CGAffineTransformMake(s->args[0],s->args[1],s->args[2],s->args[3],s->args[4],s->args[5]); break;
+        case 8: {
+            CIFilter *filter = [CIFilter filterWithName:@"CIGaussianBlur"];
+            [filter setValue:@(s->args[0]) forKey:kCIInputRadiusKey];
+            layer.filters = @[filter]; break;
+        }
+        default: {
+            CALayer *content = display->_prepared[key];
+            if (!content) {
+                CATextLayer *text = CATextLayer.layer;
+                text.contentsScale = s->args[5];
+                text.font = (__bridge CFTypeRef)[NSFont systemFontOfSize:s->args[0] weight:s->args[1]];
+                text.fontSize = s->args[0];
+                text.foregroundColor = color;
+                text.string = [[NSString alloc] initWithBytes:bytes length:length encoding:NSUTF8StringEncoding];
+                text.alignmentMode = s->flags == 2 ? kCAAlignmentRight : s->flags == 1 ? kCAAlignmentCenter : kCAAlignmentLeft;
+                text.wrapped = YES;
+                content = text;
+            }
+            content.frame = bounds;
+            layer.sublayers = @[content];
+            layer.cornerRadius = s->radii[0]; layer.masksToBounds = s->radii[0] > 0;
+            break;
+        }
+    }
+    return true;
+}
+
+- (LoomMacDisplayResult)presentPage:(uint64_t)page scale:(CGFloat)scale {
+    _fallbackReason = nil;
+#if DEBUG
+    NSDictionary *env = NSProcessInfo.processInfo.environment;
+    if (![env[@"TG_RUST_UI"] isEqual:@"1"] || ![env[@"TG_ISOLATED_PROFILE"] length]) _fallbackReason = @"Rust UI requires an isolated Debug profile";
+    else if (!NSThread.isMainThread) _fallbackReason = @"Core Animation requires the main thread";
+    else if (!loom_ca_open || !loom_ca_present || !loom_bridge_free) _fallbackReason = @"Mac display bridge is unavailable";
+    else {
+        if (!_handle) _handle = loom_ca_open().id;
+        uint32_t result = loom_ca_present(_handle,page,scale,(uintptr_t)(__bridge void *)self,apply);
+        if (result < 2) return result;
+        if (!_fallbackReason) _fallbackReason = @"Unsupported drawing command or unavailable page handle";
+    }
+#else
+    _fallbackReason = @"Rust UI requires a Debug build";
+#endif
+    return LoomMacDisplayResultFallback;
+}
+@end

@@ -898,6 +898,7 @@ impl Codegen<'_> {
         check_flips(kind, &props, loc)?;
         check_scroll_insets(kind, &props, loc)?;
         let mut index = self.add(Node::new(kind, dedupe(props), child_indices));
+        self.note_timeline(&modifiers[..split], index, scope);
         self.repeated.sites.push(index);
         if let Some(sites) = &mut self.view_sites {
             sites.symbols.node_sites.insert(index, sites.site(loc, scope.module()));
@@ -1178,6 +1179,7 @@ impl Codegen<'_> {
             node.props = dedupe(node.props);
             let old = std::mem::replace(&mut self.nodes[target as usize], node);
             if self.notes.is_none() { self.repeated.replace(target, old); }
+            self.note_timeline(&modifiers[..split], target, scope);
             if split < modifiers.len() {
                 out = vec![self.masked(out[0], &modifiers[split..], scope)?];
             }

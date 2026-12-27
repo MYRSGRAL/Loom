@@ -93,12 +93,16 @@ def resolve(rows, selector, optional=False):
 
 
 def summary(rows, frames=False):
+    selectors = collections.Counter(key for row in rows if row.get("visible")
+                                    for key in {row.get("id"), row["path"]})
     for row in rows:
         if not row.get("visible") or row.get("duplicate"):
             continue
         if not (row["actions"] or row["title"] or row.get("id")):
             continue
         result = dict(id=row.get("id", row["path"]), role=row["role"], enabled=not row["disabled"])
+        if selectors[result["id"]] > 1 and selectors[row["path"]] == 1:
+            result["path"] = row["path"]
         if row["title"]:
             result["text"] = row["title"]
         if row.get("label") and row["label"] != row["title"]:
@@ -220,8 +224,8 @@ class Session:
         self.exchange(command)
 
 
-def drive(command, setup, steps, frames=False, focus=None, motion=None, replay=None):
-    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8") as process:
+def drive(command, setup, steps, frames=False, focus=None, motion=None, replay=None, diagnostics=None):
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=diagnostics, encoding="utf-8") as process:
         deadline = threading.Timer(90, process.kill)
         deadline.start()
         try:
@@ -241,6 +245,7 @@ def drive(command, setup, steps, frames=False, focus=None, motion=None, replay=N
                 report["elements"] = current
             else:
                 report["steps"] = []
+                report["findings"] = []
             initial = session.findings
             for index, step in enumerate(steps):
                 session.effects.clear()
@@ -266,7 +271,8 @@ def drive(command, setup, steps, frames=False, focus=None, motion=None, replay=N
                 if motion:
                     report["steps"][-1]["motion"] = trace
                 current = after
-                report["findings"] = [item for item in session.findings if item not in initial]
+                report["findings"].extend(item for item in session.findings
+                                          if item not in initial and item not in report["findings"])
             process.stdin.close()
             if process.wait():
                 raise ValueError("LoomDesktop could not finish this page")
@@ -286,7 +292,7 @@ def describe(row):
     words = [quote(row["id"]), role if role.isascii() and role.isidentifier() else quote(role), quote(row.get("text", "")), "enabled" if row["enabled"] else "disabled"]
     if row.get("actions"):
         words.append("/".join(row["actions"]))
-    words.extend(f"{k}={quote(row[k])}" for k in ("label", "selected", "value", "focused", "frame") if k in row)
+    words.extend(f"{k}={quote(row[k])}" for k in ("label", "selected", "value", "focused", "frame", "path") if k in row)
     return " ".join(words)
 
 
@@ -322,10 +328,15 @@ def text(report):
         yield from (quote(f) for f in report["findings"][:3])
 
 
-def main(argv=None, host=None):
+def main(argv=None, host=None, root=None):
     if os.name == "nt":
         sys.stdout.reconfigure(encoding="utf-8")
-    parser = argparse.ArgumentParser(description="Drive a Loom mock by id or role and text, without a window")
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0].partition("=")[0] == "--mcp":
+        return runpy.run_path(str(Path(__file__).with_name("project_mcp.py")))["main"](argv, binary)
+    if any(opt.partition("=")[0] in ("--all", "--list", "--changed") for opt in argv):
+        return runpy.run_path(str(Path(__file__).with_name("sweep.py")))["main"](argv, host, root or Path.cwd())
+    parser = argparse.ArgumentParser(epilog="Survey cases with --all, --changed or --list. See --all --help. Use --mcp PROJECT for project-only stdio tools.", description="Drive a Loom mock by id or role and text, without a window")
     parser.add_argument("screen", help="Telegram screen id" if host else "path to a .loom document")
     parser.add_argument("--case", help="named scenario from the adjacent mock")
     parser.add_argument("--platform", default="host", help="host, macos, windows or linux (native host only)")
@@ -351,6 +362,8 @@ def main(argv=None, host=None):
     parser.add_argument("--still", action="append", default=[], help="id expected to stay still, repeatable")
     parser.add_argument("--interrupt", type=decode, default={}, help="step to interrupt the last movement")
     parser.add_argument("--interrupt-at", type=int, default=0, help="virtual ms before interruption, default halfway")
+    parser.add_argument("--check", action="store_true", help="run with generated data and report rows that jump, "
+                        "pictures that flash and drawing for nothing")
     parser.add_argument("--request", type=Path, help="read a JSON object with the same option names from a file")
     for flag in ("night", "day", "rtl", "frames", "reduced-motion", "json"):
         parser.add_argument("--" + flag, action="store_true")
@@ -411,9 +424,19 @@ def run(args, host, temp):
         setup["reducedMotion"] = True
     if not isinstance(args.steps, list) or len(args.steps) > 100:
         raise ValueError("--steps expects at most 100 actions")
-    command = [binary(), file.resolve(), "--drive", "--scale", str(args.scale), *extra]
+    command = [binary(), file.resolve(), "--check" if args.check else "--drive", "--scale", str(args.scale), *extra]
     if args.case:
         command += ["--scenario", args.case]
+    if args.check:
+        if args.steps or args.motion or any(setup.get(key) for key in ("state", "libraries", "strings", "direction", "theme")):
+            raise ValueError("--check plays its own steps and data, use it with --case, --size, --scale and --json")
+        if args.size:
+            command += ["--size", args.size]
+        report = temp / "report.json"
+        result = subprocess.run([*command, *(["--json", report] if args.json else [])], stdout=subprocess.DEVNULL if args.json else None)
+        if args.json and report.is_file():
+            print(report.read_text(encoding="utf-8"))
+        raise SystemExit(result.returncode)
     report = drive(command, setup, args.steps, args.frames, args.focus, args if args.motion else None)
     if args.strip:
         runpy.run_path(str(Path(__file__).with_name("motion.py")))["strip"](drive, command, setup, args, temp)

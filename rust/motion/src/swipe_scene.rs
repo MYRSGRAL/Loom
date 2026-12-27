@@ -119,6 +119,7 @@ impl Track {
         let step = self.count;
         self.count = self.count.saturating_add(1);
         if self.constant && value == self.first {
+            self.last = value;
             return;
         }
         self.constant = false;

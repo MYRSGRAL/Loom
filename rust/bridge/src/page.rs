@@ -2,6 +2,7 @@
 
 mod frame;
 mod input;
+pub(crate) mod interaction;
 mod library;
 mod measurements;
 use super::{LoomBridgeAnswer, bytes, find, keep};
@@ -453,6 +454,10 @@ pub(crate) fn vectors(id: u64) -> LoomBridgeAnswer {
         })
         .flatten()
     })
+}
+
+pub(crate) fn accessibility(id: u64) -> LoomBridgeAnswer {
+    bytes(|| with_page_snapshot(id, |snapshot| frame::accessibility(snapshot)).flatten())
 }
 
 pub(crate) fn frame(id: u64) -> LoomBridgeAnswer {

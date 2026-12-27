@@ -455,6 +455,12 @@ fn glass(fields: &Fields<'_>, theme: &mut Theme) -> Result<super::GlassStyle> {
     })
 }
 
+impl MaskOperand {
+    pub fn resolve(values: Values<'_>, record: Value) -> Result<Option<Self>> {
+        mask(&Fields { values, record })
+    }
+}
+
 fn mask(fields: &Fields<'_>) -> Result<Option<MaskOperand>> {
     let value = input(fields.values, fields.record)?;
     let field = fields.input("value")?;
@@ -515,11 +521,14 @@ fn mask(fields: &Fields<'_>) -> Result<Option<MaskOperand>> {
                     },
                     even_odd: fields.input("fillRule")?.text() == Some("evenOdd"),
                 }
-            } else if let Some(name) = fields.input("image")?.text() {
+            } else if let Some(image) = fields.find("image")? {
                 MaskOperand::Image {
-                    name: name.into(),
+                    name: fields.values.text(image)?.into(),
                     slice: fields.input("slice")?.text().map(Into::into),
-                    asset_scale: number("assetScale")?.filter(|v| *v > 0.),
+                    asset_scale: match fields.find("assetScale")? {
+                        Some(v @ (Value::Int(_) | Value::Double(_))) => fields.values.double(v).filter(|n| n.is_finite() && *n > 0.),
+                        _ => None,
+                    },
                     fallback: shape,
                 }
             } else if let Some(kind) = shape {
@@ -680,7 +689,7 @@ impl Effects {
                 }
                 key::BLUR => found.blur = or(value.finite(), 0.0).clamp(0.0, limits.blur),
                 key::MASK => {
-                    found.mask = mask(&fields)?;
+                    found.mask = MaskOperand::resolve(values, prop.value)?;
                     if matches!(found.mask, Some(MaskOperand::Sweep { .. } | MaskOperand::Shimmer)) {
                         found.missing = key::MASK;
                     }

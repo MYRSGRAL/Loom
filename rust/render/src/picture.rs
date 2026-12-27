@@ -10,13 +10,20 @@ pub struct PictureBitmap {
 }
 
 impl PictureBitmap {
+    pub fn byte_count(size: [usize; 2]) -> Result<usize, Error> {
+        if size.into_iter().any(|side| side > 8192) {
+            return Err(Error::Limit);
+        }
+        bytes(size)
+    }
+
     pub fn from_bgra(
         width: usize,
         height: usize,
         stride: usize,
         pixels: Vec<u8>,
     ) -> Result<Self, Error> {
-        bytes([width, height])?;
+        Self::byte_count([width, height])?;
         if height.checked_mul(stride) != Some(pixels.len()) || stride / 4 < width {
             return Err(Error::Index);
         }
@@ -53,7 +60,7 @@ impl PictureBitmap {
         clip: Option<&Clip<'_>>,
     ) -> Result<Self, Error> {
         let [width, height] = size;
-        let mut pixels = vec![0; bytes(size)?];
+        let mut pixels = vec![0; Self::byte_count(size)?];
         if opaque {
             for pixel in pixels.chunks_exact_mut(4) {
                 pixel[3] = 255;

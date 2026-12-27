@@ -34,7 +34,6 @@ if [[ "$(uname -sm)" == "Linux x86_64" && "${LOOM_HOST_AVX2:-1}" != 0 ]]; then
         build_library --target x86_64-unknown-linux-gnu --target-dir "$library/x86-64-v3")
 fi
 if [[ "$name" == *.dll ]]; then
-    export PATH="$(cygpath -u "$library"):$PATH"
     library=$(cygpath -m "$library")
     cp "$library/loom_gpui.dll.lib" "$library/loom_gpui.lib"
 fi

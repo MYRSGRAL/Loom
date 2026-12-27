@@ -1,7 +1,8 @@
+use crate::geometry::Face;
 use crate::{BAND, Coverage, Pass, Triangle, blend, gloss, material::opacity};
 use std::ops::Range;
 
-const X: [f32; 4] = [0.375, 0.875, 0.125, 0.625];
+pub(crate) const X: [f32; 4] = [0.375, 0.875, 0.125, 0.625];
 const Y: [f32; 4] = [0.125, 0.375, 0.625, 0.875];
 
 #[derive(Default)]
@@ -10,6 +11,7 @@ pub(crate) struct Lane {
     owner: Vec<[u32; 4]>,
     centers: Vec<u32>,
     samples: Vec<[u32; 4]>,
+    events: crate::layers::Events,
 }
 
 impl Triangle {
@@ -32,6 +34,8 @@ impl Triangle {
         let dy = (y - self.min_y) as u32 as f32;
         std::array::from_fn(|i| self.weight[i] + self.weight_y[i] * dy + self.weight_x[i] * dx)
     }
+}
+impl Face {
     #[inline(always)]
     fn span(&self, y: usize) -> Span {
         let low = self.min_x as u32 as f64;
@@ -62,6 +66,7 @@ impl Triangle {
     }
 }
 
+#[derive(Clone, Copy, Default)]
 struct Span {
     first: usize,
     end: usize,
@@ -71,7 +76,7 @@ struct Span {
 }
 
 #[inline]
-fn average(colors: [u32; 4]) -> u32 {
+pub(crate) fn average(colors: [u32; 4]) -> u32 {
     let mut rb = 0x0002_0002;
     let mut ga = rb;
     for c in colors {
@@ -82,6 +87,10 @@ fn average(colors: [u32; 4]) -> u32 {
 }
 
 impl Pass<'_> {
+    fn face(&self, id: u32) -> &Face {
+        if self.faces.is_empty() { &self.triangles[id as usize].face } else { &self.faces[id as usize] }
+    }
+
     #[inline]
     fn pixel(&self, id: u32, x: usize, y: usize, info: Option<&mut [u8; 4]>) -> u32 {
         if id == 0 {
@@ -115,7 +124,9 @@ impl Pass<'_> {
 
 impl Lane {
     pub fn bytes(&self) -> usize {
-        16 * (self.depth.capacity() + self.owner.capacity() + self.samples.capacity()) + 4 * self.centers.capacity()
+        self.events.bytes()
+            + 16 * (self.depth.capacity() + self.owner.capacity() + self.samples.capacity())
+            + 4 * self.centers.capacity()
     }
 
     pub fn draw(&mut self, frame: &Pass<'_>, top: usize, pixels: &mut [u8], depth: &mut [f32], info: &mut [[u8; 4]]) {
@@ -132,8 +143,6 @@ impl Lane {
             }
         } else {
             self.centers = Vec::new();
-            self.depth.resize(area, [1.; 4]);
-            self.owner.resize(area, [0; 4]);
             for (i, rgba) in pixels.chunks_mut(area * 4).enumerate() {
                 self.band(frame, top + i * BAND, rgba);
             }
@@ -198,11 +207,22 @@ impl Lane {
     }
 
     #[inline]
-    fn cover<const CUT: bool>(&mut self, frame: &Pass<'_>, t: &Triangle, id: u32, top: usize, bottom: usize) {
+    fn cover(&mut self, t: &Face, id: u32, width: usize, top: usize, bottom: usize) {
+        for y in t.min_y.max(top)..(t.max_y + 1).min(bottom) {
+            let span = t.span(y);
+            if span.first >= span.end {
+                continue;
+            }
+            let row = (y - top) * width;
+            let range = row + span.first..row + span.end;
+            cover_span(&span, t.depth[1], t.min_x, id, &mut self.depth[range.clone()], &mut self.owner[range]);
+        }
+    }
+
+    fn cutout(&mut self, frame: &Pass<'_>, t: &Triangle, id: u32, top: usize, bottom: usize) {
         let width = frame.width;
         let surface = &frame.surfaces[t.surface as usize];
-        let glyph =
-            if CUT { crate::glyph::GlyphTriangle::new(&frame.scene.detail, t.corners(frame), surface) } else { None };
+        let glyph = crate::glyph::GlyphTriangle::new(&frame.scene.detail, t.corners(frame), surface);
         for y in t.rows(top, bottom) {
             let span = t.span(y);
             if span.first >= span.end {
@@ -210,10 +230,6 @@ impl Lane {
             }
             let row = (y - top) * width;
             let range = row + span.first..row + span.end;
-            if !CUT {
-                cover_span(&span, t.depth[1], t.min_x, id, &mut self.depth[range.clone()], &mut self.owner[range]);
-                continue;
-            }
             let line = self.depth[range.clone()].iter_mut().zip(&mut self.owner[range]);
             for (i, (depth, owner)) in line.enumerate() {
                 let x = span.first + i;
@@ -223,8 +239,7 @@ impl Lane {
                 {
                     continue;
                 }
-                if CUT
-                    && let Coverage::Mask(cutoff) = surface.coverage
+                if let Coverage::Mask(cutoff) = surface.coverage
                     && opacity(t.corners(frame), surface, t.overlay(x, y)) < cutoff - 0.001
                 {
                     continue;
@@ -235,6 +250,29 @@ impl Lane {
                     depth[s] = if closer { z } else { depth[s] };
                     owner[s] = if closer { id } else { owner[s] };
                 }
+            }
+        }
+    }
+
+    fn flat_band(&mut self, frame: &Pass<'_>, ids: &[u32], top: usize, rows: &mut [[u8; 4]]) {
+        let width = frame.width;
+        let height = if width >= 1024 { 4 } else { BAND };
+        let area = width * height;
+        self.depth.resize(area, [1.; 4]);
+        self.owner.resize(area, [0; 4]);
+        for (i, block) in rows.chunks_mut(area).enumerate() {
+            let start = top + i * height;
+            let end = start + block.len() / width;
+            self.depth[..block.len()].fill([1.; 4]);
+            self.owner[..block.len()].fill([frame.clear; 4]);
+            for &id in ids {
+                let t = frame.face(id);
+                if t.max_y >= start && t.min_y < end {
+                    self.cover(t, t.even.unwrap_or(frame.clear), width, start, end);
+                }
+            }
+            for (pixel, &four) in block.iter_mut().zip(&self.owner) {
+                *pixel = if four == [four[0]; 4] { four[0] } else { average(four) }.to_le_bytes();
             }
         }
     }
@@ -250,14 +288,31 @@ impl Lane {
             rows.fill(frame.clear.to_le_bytes());
             return;
         }
-        self.depth[..rows.len()].fill([1.; 4]);
+        if frame.layers.active() {
+            self.events.paint(frame, ids, top, rows);
+            return;
+        }
         let direct = frame.flat
             && !cards
             && !frame.linear
             && frame.first_panel == frame.first_emission
             && frame.first_emission == frame.triangles.len()
             && frame.first_blend == usize::MAX;
-        self.owner[..rows.len()].fill([if direct { frame.clear } else { 0 }; 4]);
+        if direct {
+            if ids.len() > MAX_RUNS {
+                self.flat_band(frame, ids, top, rows);
+                return;
+            }
+            for (i, line) in rows.chunks_exact_mut(width).enumerate() {
+                draw_runs(frame, ids, top + i, line);
+            }
+            return;
+        }
+        let area = width * BAND;
+        self.depth.resize(area, [1.; 4]);
+        self.owner.resize(area, [0; 4]);
+        self.depth[..rows.len()].fill([1.; 4]);
+        self.owner[..rows.len()].fill([0; 4]);
         let mut left = width;
         let mut end = 0;
         let (solid, overlays) =
@@ -268,20 +323,10 @@ impl Lane {
             end = end.max(t.max_x + 1);
             let surface = &frame.surfaces[t.surface as usize];
             if matches!(surface.coverage, Coverage::Mask(_)) || surface.glyph.is_some() {
-                self.cover::<true>(frame, t, id + 1, top, bottom);
+                self.cutout(frame, t, id + 1, top, bottom);
             } else {
-                self.cover::<false>(frame, t, if direct { t.even.unwrap_or(frame.clear) } else { id + 1 }, top, bottom);
+                self.cover(t, id + 1, width, top, bottom);
             }
-        }
-        if direct {
-            for (line, colors) in rows.chunks_exact_mut(width).zip(self.owner.chunks_exact(width)) {
-                line[..left].fill(frame.clear.to_le_bytes());
-                line[end..].fill(frame.clear.to_le_bytes());
-                for (pixel, &four) in line[left..end].iter_mut().zip(&colors[left..end]) {
-                    *pixel = if four == [four[0]; 4] { four[0] } else { average(four) }.to_le_bytes();
-                }
-            }
-            return;
         }
         if !overlays.is_empty() || cards {
             self.blend(frame, top, bottom, overlays, rows);
@@ -410,5 +455,102 @@ fn cover_span(span: &Span, slope: f32, min_x: usize, id: u32, depth: &mut [[f32;
             (ids[s] & !mask) | (id & mask)
         });
         across += 1.;
+    }
+}
+
+const MAX_RUNS: usize = 24;
+
+#[derive(Clone, Copy, Default)]
+struct Run {
+    span: Span,
+    min_x: usize,
+    slope: f32,
+    color: u32,
+}
+
+impl Run {
+    #[inline]
+    fn depths(&self, x: usize) -> [f32; 4] {
+        let delta = self.slope * (x - self.min_x) as i32 as f32;
+        self.span.base.map(|v| v + delta)
+    }
+
+    fn solid(&self, first: usize, end: usize) -> Range<usize> {
+        let [a, b, c, d] = self.span.left;
+        let left = a.max(b).max(c.max(d)) as usize;
+        let [a, b, c, d] = self.span.right;
+        let right = a.min(b).min(c.min(d)) as usize;
+        let a = left.clamp(first, end);
+        let b = right.clamp(a, end);
+        if a < b {
+            let far = if self.slope > 0. { b - 1 } else { a };
+            if self.depths(far).into_iter().all(|z| z < 1.) {
+                return a..b;
+            }
+        }
+        first..first
+    }
+}
+fn draw_runs(frame: &Pass<'_>, ids: &[u32], y: usize, line: &mut [[u8; 4]]) {
+    let mut runs = [Run::default(); MAX_RUNS];
+    let mut count = 0;
+    for &id in ids {
+        let t = frame.face(id);
+        if y < t.min_y || y > t.max_y {
+            continue;
+        }
+        let span = t.span(y);
+        if span.first < span.end {
+            runs[count] = Run { span, min_x: t.min_x, slope: t.depth[1], color: t.even.unwrap_or(frame.clear) };
+            count += 1;
+        }
+    }
+    let runs = &runs[..count];
+    let empty = Run::default();
+    let mut active = [&empty; MAX_RUNS];
+    let mut first = 0;
+    while first < line.len() {
+        let mut end = line.len();
+        let mut n = 0;
+        for run in runs {
+            if run.span.first > first {
+                end = end.min(run.span.first);
+            } else if run.span.end > first {
+                end = end.min(run.span.end);
+                active[n] = run;
+                n += 1;
+            }
+        }
+        match &active[..n] {
+            [] => line[first..end].fill(frame.clear.to_le_bytes()),
+            [run] => {
+                let solid = run.solid(first, end);
+                line[solid.clone()].fill(run.color.to_le_bytes());
+                resolve_runs(&[*run], frame.clear, first, &mut line[first..solid.start]);
+                resolve_runs(&[*run], frame.clear, solid.end, &mut line[solid.end..end]);
+            }
+            many => resolve_runs(many, frame.clear, first, &mut line[first..end]),
+        }
+        first = end;
+    }
+}
+
+#[inline]
+fn resolve_runs(runs: &[&Run], clear: u32, first: usize, line: &mut [[u8; 4]]) {
+    for (i, pixel) in line.iter_mut().enumerate() {
+        let x = first + i;
+        let mut depth = [1.; 4];
+        let mut colors = [clear; 4];
+        for run in runs {
+            let span = &run.span;
+            let z = run.depths(x);
+            for s in 0..4 {
+                let closer = ((x as i32) >= span.left[s]) & ((x as i32) < span.right[s]) & (z[s] < depth[s]);
+                depth[s] = if closer { z[s] } else { depth[s] };
+                let mask = 0u32.wrapping_sub(u32::from(closer));
+                colors[s] = (colors[s] & !mask) | (run.color & mask);
+            }
+        }
+        *pixel = average(colors).to_le_bytes();
     }
 }
