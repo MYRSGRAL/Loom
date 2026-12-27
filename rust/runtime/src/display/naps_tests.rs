@@ -509,30 +509,42 @@ fn fading_in_starts_child_keyframes_when_the_document_matches_views() {
 
 #[test]
 fn fading_in_visits_the_chosen_and_visible_branch() {
-    for (y, opacity, visible) in [(0., 1., true), (400., 1., false), (0., 0., false)] {
+    for (y, opacity, clips, overscan, visible) in [
+        (0., 1., true, false, true),
+        (400., 1., true, false, false),
+        (0., 0., true, false, false),
+        (120., 1., true, true, false),
+        (400., 1., false, false, true),
+    ] {
         let mut page = repeaters(5);
         let root = page.root();
         let [panel, group, other, clipper, dot] = page.layout.tree.children(root)[..] else { panic!() };
         page.layout.tree.m(panel).kind = Kind::Fits;
         page.layout.tree.m(group).kind = Kind::Group;
-        page.layout.tree.m(clipper).kind = Kind::ZStack;
+        page.layout.tree.m(clipper).kind = if overscan { Kind::Scroll } else { Kind::ZStack };
         page.layout.tree.set_children(root, &[]);
         page.layout.tree.set_children(panel, &[group]);
         page.layout.tree.set_children(group, &[other, clipper]);
         page.layout.tree.set_children(clipper, &[dot]);
         page.layout.tree.choose(panel, 1);
         page.layout.tree.put(panel, Frame { x: 10., y: 10., width: 48., height: 48. });
-        page.layout.tree.put(clipper, Frame { x: 0., y, width: 48., height: 48. });
+        page.layout.tree.put(clipper, Frame { x: 0., y, width: 48., height: 160. });
         page.layout.tree.put(other, Frame { x: 4., y: 4., width: 12., height: 12. });
-        page.layout.tree.put(dot, Frame { x: 4., y: 4. - y, width: 12., height: 12. });
-        page.paints[clipper as usize].clips = true;
+        let dot_y = if overscan { 4. } else { 4. - y };
+        page.layout.tree.put(dot, Frame { x: 4., y: dot_y, width: 12., height: 12. });
+        page.paints[panel as usize].clips = true;
+        page.paints[clipper as usize].clips = clips;
+        if overscan {
+            page.look_ahead(clipper, 1.);
+        }
         page.paints[clipper as usize].opacity = opacity;
         page.effects.insert(panel, eased(0.2).into());
-        page.effects.remove(&clipper);
         for child in [other, dot] {
             let opacity = Input::List(&[Input::Int(0), Input::Int(1)]);
             animate(&mut page, child, &[("opacity", opacity), ("duration", Input::Double(1.0))]);
         }
+        let x = Input::List(&[Input::Int(0), Input::Int(1)]);
+        animate(&mut page, clipper, &[("x", x), ("duration", Input::Double(1.0))]);
         page.matching.matches_views = true;
         let size = Size { width: 420., height: 300. };
         page.scene_at(Stage::at(0.), size, Grid::default(), &mut Scene::default());
@@ -541,7 +553,44 @@ fn fading_in_visits_the_chosen_and_visible_branch() {
         page.scene_at(Stage::at(0.1), size, Grid::default(), &mut Scene::default());
         assert_eq!(page.entrances.pose(panel).unwrap().opacity, 0.);
         assert!(page.movers.shown(other).is_none());
-        assert_eq!(page.movers.shown(dot).is_some(), visible);
+        assert!(page.movers.shown(clipper).is_some());
+        assert_eq!(page.movers.shown(dot).is_some(), visible, "y={y} clips={clips} overscan={overscan}");
+    }
+}
+
+#[test]
+fn fading_in_advances_scene_panels_when_the_update_lends_motion() {
+    for (nested, lending) in [(false, true), (true, true), (false, false), (true, false)] {
+        let mut page = repeaters(3);
+        let root = page.root();
+        let [panel, scene3d, mesh] = page.layout.tree.children(root)[..] else { panic!() };
+        page.layout.tree.m(panel).kind = if nested { Kind::ZStack } else { Kind::Scene3D };
+        page.layout.tree.m(scene3d).kind = Kind::Scene3D;
+        page.layout.tree.set_children(root, &[]);
+        page.layout.tree.set_children(panel, &[if nested { scene3d } else { mesh }]);
+        if nested {
+            page.layout.tree.set_children(scene3d, &[mesh]);
+        }
+        let frame = Frame { x: 10., y: 10., width: 48., height: 48. };
+        for element in [panel, scene3d, mesh] {
+            page.layout.tree.put(element, frame);
+        }
+        page.effects.insert(panel, eased(0.2).into());
+        page.effects.remove(&scene3d);
+        let x = Input::List(&[Input::Int(0), Input::Int(1)]);
+        animate(&mut page, mesh, &[("x", x), ("duration", Input::Double(1.0))]);
+        page.matching.matches_views = !lending;
+        let size = Size { width: 420., height: 300. };
+        page.scene_at(Stage::at(0.), size, Grid::default(), &mut Scene::default());
+        page.layout.tree.set_children(root, &[panel]);
+        page.entrances.inserted(panel, "fade", false);
+        if lending {
+            page.movers.updates.left.insert(mesh, frame);
+            page.movers.lending = true;
+        }
+        page.scene_at(Stage::at(0.1), size, Grid::default(), &mut Scene::default());
+        assert_eq!(page.entrances.pose(panel).unwrap().opacity, 0.);
+        assert_eq!(page.movers.shown(mesh).is_some(), lending, "nested={nested}");
     }
 }
 

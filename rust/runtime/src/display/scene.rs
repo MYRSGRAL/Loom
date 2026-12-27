@@ -1274,13 +1274,19 @@ impl Traversal<'_> {
                 if opacity <= UNSEEN && !(entry.is_some() && self.matching.matches_views) {
                     continue;
                 }
-                if kind == Kind::Scene3D || self.effects.get(&child).is_some_and(|fx| fx.bends_below) {
+                let effects = self.effects.get(&child).map(Arc::as_ref);
+                if kind == Kind::Scene3D && !self.movers.lending || effects.is_some_and(|fx| fx.bends_below) {
                     continue;
                 }
                 let [x, y] = scope.origin;
                 let local = shown.map_or(layer, |s| s.frame);
                 let frame = Frame { x: x + local.x, y: y + local.y, ..local };
-                if self.clips_children(child, kind) {
+                if self.clips_children_with(child, kind, effects) {
+                    let blur = shown.and_then(|s| s.blur).unwrap_or_else(|| effects.map_or(0., |fx| fx.blur));
+                    let blur = entry.map_or(blur, |pose| pose.blur(blur, self.limits.blur));
+                    if !touches_margin(frame, scope.clip, CULL_MARGIN + 3. * blur) {
+                        continue;
+                    }
                     inner.clip = self.seen_through(child, scope.clip, frame);
                 }
                 let offset = self.layout.tree.offset(child);
@@ -1486,8 +1492,9 @@ impl Traversal<'_> {
         let effects = owned_effects.as_deref().or_else(|| self.effects.get(&e).map(Arc::as_ref));
         let leaf = leaf || effects.is_some_and(|fx| fx.bends_below);
         if !transparent && (paint.opacity <= UNSEEN || effects.is_some_and(|fx| fx.one_sided)) {
-            if !leaf && kind != Kind::Scene3D && !unseen && entrance.is_some()
-                && (self.movers.lending || self.matching.matches_views && !effects.is_some_and(|fx| fx.one_sided))
+            if !leaf && !unseen && entrance.is_some()
+                && (self.movers.lending || kind != Kind::Scene3D && self.matching.matches_views
+                    && !effects.is_some_and(|fx| fx.one_sided))
             {
                 let clip = if self.clips_children_with(e, kind, effects) { self.seen_through(e, clip, frame) } else { clip };
                 let offset = self.layout.tree.offset(e);
