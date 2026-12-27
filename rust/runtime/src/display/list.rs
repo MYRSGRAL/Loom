@@ -233,7 +233,7 @@ impl PageLayout {
         }
         let flat = self.display(viewport, grid, into);
         self.matching.end();
-        if self.effects.is_empty() {
+        if self.effects.is_empty() && !into.layers.iter().any(|layer| matches!(self.layout.tree.n(layer.element).kind, Kind::Scene3D | Kind::Chart | Kind::ChartPreview | Kind::ChartLegend)) {
             return flat || drawing.is_some();
         }
         let scene = drawing.get_or_insert_with(Default::default);

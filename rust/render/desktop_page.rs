@@ -2,6 +2,8 @@
 mod desktop_rows;
 #[path = "desktop_text.rs"]
 mod desktop_text;
+#[path = "desktop_protection.rs"]
+mod protection;
 use super::{Error, Presenter, Revision, Scene, Surface, TableRange, resources};
 use loom_render::{
     bindings::{HostedRevisions, PageResources, PageScene, Prepared},
@@ -11,10 +13,15 @@ use loom_render::{
     text::Value,
 };
 
+#[path = "desktop_scenes.rs"]
+mod desktop_scenes;
+
 #[derive(Default)]
 pub struct NativePage {
+    scenes: desktop_scenes::DesktopScenes,
     reported: std::collections::HashSet<String>,
     paragraphs: resources::Paragraphs,
+    public: Option<loom_render::runtime::Display>,
     resources: PageResources,
     blocks: Vec<resources::ShapedText>,
     pictures: resources::NamedPictures,
@@ -69,9 +76,9 @@ fn face<'a>(request: &TextRequest<'a>) -> Result<resources::Face<'a>, Error> {
 }
 
 impl NativePage {
-    fn report_slot(&mut self, name: &str) {
+    fn report_slot(reported: &mut std::collections::HashSet<String>, name: &str) {
         let message = format!("hosted slot {name}");
-        if self.reported.insert(message.clone()) {
+        if reported.insert(message.clone()) {
             eprintln!("missing {message}");
         }
     }
@@ -87,6 +94,9 @@ impl NativePage {
     ) -> Result<PageScene<'a>, String> {
         self.prepare_resources(snapshot, true)
             .map_err(|(kind, error)| format!("{kind}: {error:?}"))?;
+        if self.public.is_some() {
+            return Err("protected capture".into());
+        }
         let paint = PagePaint::new(snapshot.session);
         for layer in snapshot
             .display
@@ -111,28 +121,18 @@ impl NativePage {
         strict: bool,
     ) -> Result<(), (String, Error)> {
         if self.resources.text.revision() != Some(snapshot.into()) {
-            for layer in snapshot
-                .display
-                .layers
-                .iter()
-                .filter(|layer| layer.opacity > 0.)
-            {
-                let instance = snapshot
-                    .session
-                    .instances()
-                    .get(layer.instance as usize)
-                    .ok_or_else(|| ("text instance".into(), Error::Index))?;
-                let props = instance
-                    .properties
-                    .slice(snapshot.session.properties())
-                    .ok_or_else(|| ("text properties".into(), Error::Index))?;
-                if props.iter().any(|p| {
-                    matches!(p.key, 164 | 241 | 244 | 286)
-                        && !matches!(p.value, Value::Null | Value::Bool(false))
-                }) {
+            self.public =
+                protection::filtered(snapshot).map_err(|e| ("capture protection".into(), e))?;
+            if self.public.is_some() {
+                if strict {
                     return Err(("protected capture".into(), Error::Resource));
                 }
+                if self.reported.insert("protected content".into()) {
+                    eprintln!("omitted protected desktop content");
+                }
             }
+            let visible = protection::snapshot(snapshot, self.public.as_ref());
+            let snapshot = &visible;
             self.pictures
                 .prepare(&mut self.resources.images, snapshot)
                 .map_err(|e| ("picture placement".into(), e))?;
@@ -179,6 +179,7 @@ impl NativePage {
                 })
                 .map_err(|e| (resource.unwrap_or_else(|| "text rows".into()), e))?;
         }
+        self.scenes.prepare(snapshot, &mut self.resources.scene_pictures).map_err(|e| ("3D scene picture".into(),e))?;
         if strict && let Some(name) = self.pictures.missing.first() {
             return Err((format!("picture {name}"), Error::Resource));
         }
@@ -192,6 +193,7 @@ pub(crate) struct DesktopPage {
     children: Vec<(String, u64, NativePage)>,
     empty: Vec<String>,
     empty_used: usize,
+    active_children: u64,
     used: usize,
     revisions: HostedRevisions,
     presenter: Presenter,
@@ -254,10 +256,11 @@ impl DesktopPage {
         loom_bridge::with_page_snapshot(handle, |snapshot| {
             let stamp = (surface, Revision::from(&snapshot));
             if self.last == Some(stamp)
-                && self.children.iter().all(|(_, id, page)| {
-                    loom_bridge::with_page_snapshot(*id, |s| {
-                        page.resources.text.revision() == Some((&s).into())
-                    }) == Some(true)
+                && self.children.iter().enumerate().all(|(i, (_, id, page))| {
+                    self.active_children & (1 << i) == 0
+                        || loom_bridge::with_page_snapshot(*id, |s| {
+                            page.resources.text.revision() == Some((&s).into())
+                        }) == Some(true)
                 })
             {
                 self.pending = self.presenter.scene.clone();
@@ -265,26 +268,30 @@ impl DesktopPage {
             }
             self.last = None;
             self.root.prepare(&snapshot)?;
+            let snapshot = protection::snapshot(&snapshot, self.root.public.as_ref());
             let paint = PagePaint::new(snapshot.session);
             let mut slots = Vec::new();
-            for layer in &snapshot.display.layers {
+            let mut active = 0_u64;
+            for layer in snapshot.display.layers.iter().filter(|l| l.opacity > 0.) {
                 if let Some(slot) = paint.media_slot(layer)? {
                     if let Some(index) = self.children.iter().position(|c| c.0 == slot.source) {
                         slots.push((layer.instance, index));
+                        active |= 1 << index;
                     } else if layer.opacity > 0.
                         && !slot.source.is_empty()
                         && !self.empty.iter().any(|s| s == slot.source.as_ref())
                     {
-                        self.root.report_slot(&slot.source);
+                        NativePage::report_slot(&mut self.root.reported, &slot.source);
                     }
                 }
             }
             slots.sort_unstable();
-            borrow_children(&mut self.children, &self.empty, 0, &[], &mut |pages| {
+            borrow_children(&mut self.children, &self.empty, active, &[], &mut |pages| {
                 let mut hosts = Vec::with_capacity(slots.len());
                 let mut stamps = Vec::with_capacity(slots.len());
                 for &(instance, index) in &slots {
-                    let (frame, stamp) = pages[index];
+                    let ordinal = (active & ((1_u64 << index) - 1)).count_ones() as usize;
+                    let (frame, stamp) = pages[ordinal];
                     hosts.push(HostedPage {
                         instance,
                         page: frame,
@@ -304,6 +311,7 @@ impl DesktopPage {
                     .track_children(&mut self.revisions, &stamps)?;
                 self.presenter
                     .update(surface, scene.revision(), scene.frame())?;
+                self.active_children = active;
                 self.last = Some(stamp);
                 self.pending = self.presenter.scene.clone();
                 Ok(())
@@ -403,14 +411,19 @@ type ChildFrame<'a> = (loom_render::runtime::RuntimeFrame<'a>, Revision);
 fn borrow_children(
     children: &mut [(String, u64, NativePage)],
     empty: &[String],
-    index: usize,
+    active: u64,
     previous: &[ChildFrame<'_>],
     draw: &mut dyn FnMut(&[ChildFrame<'_>]) -> Result<(), Error>,
 ) -> Result<(), Error> {
     let Some(((_, handle, page), rest)) = children.split_first_mut() else {
         return draw(previous);
     };
+    if active & 1 == 0 {
+        return borrow_children(rest, empty, active >> 1, previous, draw);
+    }
     loom_bridge::with_page_snapshot(*handle, |snapshot| {
+        page.prepare(&snapshot)?;
+        let snapshot = protection::snapshot(&snapshot, page.public.as_ref());
         let paint = PagePaint::new(snapshot.session);
         for layer in snapshot
             .display
@@ -422,15 +435,14 @@ fn borrow_children(
                 && !slot.source.is_empty()
                 && !empty.iter().any(|s| s == slot.source.as_ref())
             {
-                page.report_slot(&slot.source);
+                NativePage::report_slot(&mut page.reported, &slot.source);
             }
         }
-        page.prepare(&snapshot)?;
         let scene: PageScene<'_> = page.resources.scene(&snapshot, Prepared::default());
-        let mut frames = Vec::with_capacity(index + 1);
+        let mut frames = Vec::with_capacity(previous.len() + 1);
         frames.extend_from_slice(previous);
         frames.push((scene.frame(), scene.revision()));
-        borrow_children(rest, empty, index + 1, &frames, draw)
+        borrow_children(rest, empty, active >> 1, &frames, draw)
     })
     .ok_or(Error::Resource)?
 }

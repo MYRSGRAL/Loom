@@ -138,7 +138,9 @@ name = "loom-render"
 version = "0.1.0"
 dependencies = [
  "loom-pixels",
+ "loom-raster-3d",
  "loom-runtime",
+ "loom-scene-3d",
 ]
 
 [[package]]

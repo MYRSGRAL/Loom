@@ -63,7 +63,8 @@ def cause(outcome, bundle, scale):
     diagnostic = message.split("Error: ")[-1].strip('"')
     if diagnostic.startswith("Rust emitted no frame") or diagnostic.startswith("incomplete Rust pixel stream"):
         diagnostic = "Rust capture without a complete frame"
-    return 0, diagnostic
+    checkpoint = re.search(r"at checkpoint (\d+)", message)
+    return int(checkpoint[1]) if checkpoint else 0, diagnostic
 
 
 def write_causes(rows, output):

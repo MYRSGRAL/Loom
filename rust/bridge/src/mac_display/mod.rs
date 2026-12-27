@@ -36,6 +36,7 @@ struct Node {
     identity: u64,
     instance: u32,
     children: Vec<u64>,
+    rgba: Option<std::sync::Arc<[u8]>>,
     stops: Vec<[f64; 5]>,
     path: Vec<[f64; 7]>,
 }
@@ -51,6 +52,7 @@ struct Presenter {
     stamp: Option<(u64, u64, u64, u64)>,
     next: u64,
     previous: Tree,
+    pictures: loom_render::scene_pictures::ScenePictures,
     scene: Scene,
     reason: String,
 }
@@ -63,7 +65,9 @@ type Sink =
     extern "C" fn(usize, u32, u64, u64, u32, &Style, *const u8, usize, *const u64, usize) -> bool;
 
 fn send(sink: Sink, context: usize, event: u32, id: u64, node: &Node) -> bool {
-    let (bytes, length) = if event == 2 && !node.stops.is_empty() {
+    let (bytes, length) = if let Some(pixels) = node.rgba.as_deref().filter(|_| event == 2) {
+        (pixels.as_ptr(), pixels.len())
+    } else if event == 2 && !node.stops.is_empty() {
         (node.stops.as_ptr().cast(), node.stops.len() * size_of::<[f64; 5]>())
     } else if event == 2 && matches!(node.style.kind, 20 | 21) {
         (node.path.as_ptr().cast(), node.path.len() * size_of::<[f64; 7]>())
@@ -123,6 +127,10 @@ impl Presenter {
         }
         if let Some((element, properties)) = scene.missing.first() {
             self.reason = format!("Missing display operands {properties:#x} at element {element}");
+            return None;
+        }
+        if self.pictures.prepare(&s, scale).is_err() {
+            self.reason = "3D scene picture unavailable".into();
             return None;
         }
         let (size, _) = s.display.surface()?;
@@ -429,6 +437,13 @@ impl Presenter {
                         }
                     }
                 }
+                Step::Control { kind: loom_runtime::layout::tree::Kind::Scene3D, frame } => {
+                    let picture = self.pictures.images().iter().find(|p| p.instance == cmd.instance)?;
+                    style.kind = 32;
+                    style.rect(frame);
+                    style.args[..2].copy_from_slice(&[picture.width as f64,picture.height as f64]);
+                    node.rgba = Some(picture.pixels.clone());
+                }
                 Step::Control { kind, frame } => {
                     if kind == loom_runtime::layout::tree::Kind::Media {
                         let layer = loom_render::runtime::DisplayLayer {
@@ -553,6 +568,7 @@ fn present(handle: u64, page: u64, scale: f64, ctx: usize, sink: Sink) -> Option
             && before.is_none_or(|o| {
                 o.style != n.style
                     || o.path != n.path
+                    || o.rgba != n.rgba
                     || o.stops != n.stops
                     || o.name != n.name
                     || o.resource != n.resource

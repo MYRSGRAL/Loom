@@ -10,6 +10,7 @@ pub struct SceneDrawing {
     commands: Vec<Command>,
     quads: Vec<Quad>,
     layers: Vec<Layer>,
+    pictures: Vec<Picture>,
     shadows: Vec<Shadow>,
     gradients: Vec<GradientPicture>,
     stops: Vec<ColorStop>,
@@ -81,7 +82,11 @@ fn group(effect: Effect, start: usize, viewport: Frame) -> Result<Layer, Error> 
 }
 
 impl SceneDrawing {
-    pub fn new(scene: &Scene, viewport: Frame) -> Result<Self, Error> {
+    pub fn new(
+        scene: &Scene,
+        viewport: Frame,
+        resources: &dyn crate::runtime::Bindings,
+    ) -> Result<Self, Error> {
         if !scene.is_complete() || scene.commands.len() > MAX_COMMANDS {
             return Err(Error::Limit);
         }
@@ -184,6 +189,28 @@ impl SceneDrawing {
                         }
                     }
                 }
+                Step::Control {
+                    kind: Kind::Scene3D,
+                    frame,
+                } => {
+                    let index = drawing.pictures.len() as u32;
+                    let handle = resources
+                        .scene_picture(item.instance)
+                        .ok_or(Error::Resource)?;
+                    drawing.pictures.push(Picture {
+                        handle,
+                        time: 0.,
+                        shape: BoxShape {
+                            frame,
+                            ..Default::default()
+                        },
+                        image: frame,
+                        tint: None,
+                        opacity: 1.,
+                        grows: 0.,
+                    });
+                    Command::Picture(index)
+                }
                 Step::Content(op) => {
                     let frame = match op {
                         Op::Fill { frame, .. }
@@ -242,6 +269,7 @@ impl SceneDrawing {
             layers: &self.layers,
             quads: &self.quads,
             shadows: &self.shadows,
+            pictures: &self.pictures,
             gradients: &self.gradients,
             stops: &self.stops,
             ..Default::default()

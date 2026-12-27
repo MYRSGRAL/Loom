@@ -19,6 +19,7 @@ pub struct HostedPage<'a> {
 }
 
 pub trait Bindings {
+    fn scene_picture(&self, _instance: u32) -> Option<u32> { None }
     fn hosted_pages(&self) -> &[HostedPage<'_>] {
         &[]
     }

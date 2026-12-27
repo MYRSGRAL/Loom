@@ -1,4 +1,5 @@
 #import "CLoomMacDisplay.h"
+#import "ScenePicture.h"
 #import <AppKit/AppKit.h>
 #import <CoreImage/CoreImage.h>
 
@@ -297,6 +298,7 @@ static bool apply(uintptr_t context, uint32_t event, uint64_t identifier, uint64
             layer.mask = mask;
             break;
         }
+        case 32: return displayScenePicture(layer,bytes,length,s->args[0],s->args[1]);
         case 18: {
             CALayer *mask = display->_prepared[key];
             mask.frame = bounds;

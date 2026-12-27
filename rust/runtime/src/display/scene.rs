@@ -121,6 +121,8 @@ pub struct Scene {
 }
 
 impl Scene {
+    pub fn frame_time(&self) -> Option<f64> { self.drawn.is_finite().then_some(self.drawn) }
+
     pub fn is_complete(&self) -> bool {
         !self.overflow
     }
@@ -762,7 +764,7 @@ impl Traversal<'_> {
         }
         let mut next = if clips { crossing(clip, frame) } else { clip };
         let mut mask_scope = scope;
-        if !leaf && !empty(next) {
+        if kind != Kind::Scene3D && !leaf && !empty(next) {
             if let Some(copies) = effects.and_then(|e| e.replicas).filter(|r| r.count > 1) {
                 pen.open(Effect::Replicate { copies, frame });
                 next = all_source();

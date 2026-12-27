@@ -13,7 +13,7 @@ pub(super) fn submit(
     if let Some(scene) = frame.display.drawing() {
         let (size, _) = frame.display.surface().ok_or(Error::Surface)?;
         let viewport = super::Frame { width: size.width, height: size.height, ..Default::default() };
-        let drawing = loom_render::scene_drawing::SceneDrawing::new(scene, viewport)?;
+        let drawing = loom_render::scene_drawing::SceneDrawing::new(scene, viewport, frame.resources)?;
         let mut batch = Batch::new(drawing.list(), effects);
         batch.runtime = Some(drawing.frame(frame));
         batch.scene_content = true;

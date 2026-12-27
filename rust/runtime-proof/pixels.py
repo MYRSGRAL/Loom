@@ -70,10 +70,10 @@ def capture(command, timeout, env, source=None):
             timer.join()
 
 
-def read(stream, count, side):
+def read(stream, count, side, step):
     data = stream.read(count)
     if len(data) != count:
-        raise ValueError(f"incomplete {side} pixel stream")
+        raise ValueError(f"incomplete {side} pixel stream at checkpoint {step}")
     return data
 
 
@@ -82,7 +82,7 @@ def compare(left, right, steps, scale, sizes):
     for step in range(steps):
         frames = []
         for side, stream in (("Swift", left), ("Rust", right)):
-            magic, index, factor, width, height = struct.unpack("<4sIIII", read(stream, 20, side))
+            magic, index, factor, width, height = struct.unpack("<4sIIII", read(stream, 20, side, step))
             if magic != b"LPX1" or index != step or factor != scale:
                 raise ValueError(f"{side} frame header at step {step}")
             if not (0 < width <= 8192 and 0 < height <= 8192 and width * height <= 16777216):
@@ -99,7 +99,7 @@ def compare(left, right, steps, scale, sizes):
         solid = True
         for y in range(0, height, 32):
             length = min(32, height - y) * width * 4
-            a, b = read(left, length, "Swift"), read(right, length, "Rust")
+            a, b = read(left, length, "Swift", step), read(right, length, "Rust", step)
             if first_pixel is None:
                 first_pixel = a[:4]
             if solid and a.count(first_pixel) != length // 4:
