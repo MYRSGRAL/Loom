@@ -8,7 +8,7 @@ pub(crate) mod physics;
 use super::mask::MaskOperand;
 use super::affine::Affine;
 use super::effects::{Cap, Corners, Effects, key, Join, MaskKind, Mixing, Shades, Shape};
-use super::motion::{FRAME, Shown, ShownShadow, Stage, Tone, Turn};
+use super::motion::{FRAME, Radii, Shown, ShownShadow, Stage, Tone, Turn};
 use super::list::{Grid, MAX_DEPTH, MAX_LAYERS, Op, Reach, crossing, empty};
 use super::defaults::{Defaults, Named};
 use super::paint::Paint;
@@ -808,6 +808,7 @@ impl PageLayout {
         let half = frame.width.min(frame.height).max(0.0) / 2.0;
         let (ink, color) = self.fill_ink(kind, paint);
         let edge = (paint.border > 0.0).then(|| self.theme.color(paint.border_ink, "separator"));
+        let corners = self.corners(e, effects);
         let shadow = effects.shadow.map(|shadow| ShownShadow {
             ink: shadow.ink,
             opacity: f64::from(shadow.opacity as f32),
@@ -819,10 +820,11 @@ impl PageLayout {
             frame,
             opacity: paint.opacity,
             turn: self.turn(e),
-            radii: match self.corners(e, effects) {
+            radii: match corners {
                 Some(corners) => corners.fitted(frame.width, frame.height),
                 None => [paint.radius.clamp(0.0, half); 4],
             },
+            smooth_corners: corners.is_some_and(|corners| corners.smooth),
             fill: Tone { ink, color },
             border: paint.border,
             edge: Tone { ink: paint.border_ink, color: edge },
@@ -1578,10 +1580,10 @@ impl Traversal<'_> {
         }
         let shift = own_shift.as_ref().or(scope.shift);
         let arriving = arrival.and_then(|_| {
-            let rest = self.shell(e, kind, &paint, effects, None, layer).radii;
-            self.matching.arriving_radii(e, rest)
+            let rest = self.shell(e, kind, &paint, effects, None, layer);
+            self.matching.arriving_radii(e, rest.radii).map(|values| Radii { values, smooth: rest.smooth })
         });
-        let radii = arriving.or(shown.map(|shown| shown.radii));
+        let radii = arriving.or_else(|| shown.map(Shown::corners));
         let shell = self.shell(e, kind, &paint, effects, radii, frame);
         if let Self::Layout(page) = self && !transparent && page.matching.named(e) {
             page.matching.note(e, shift.unwrap_or(&Shift::NONE).t.bounds(frame), shell.radii);
@@ -2185,27 +2187,28 @@ impl PageLayout {
                 Some(turn) => (turn != Turn::STILL).then(|| self.turned(child, turn, frame)),
                 None => self.posed(child, frame),
             };
-            let shell = self.shell(child, node.kind, paint, effects, shown.map(|shown| shown.radii), frame);
+            let shell = self.shell(child, node.kind, paint, effects, shown.map(Shown::corners), frame);
             holes.push(Shell { frame: pose.map_or(frame, |pose| pose.bounds(frame)), ..shell });
         }
     }
 
-    fn shell(&self, e: u32, kind: Kind, paint: &Paint, effects: Option<&Effects>, moved: Option<[f64; 4]>, frame: Frame) -> Shell {
+    fn shell(&self, e: u32, kind: Kind, paint: &Paint, effects: Option<&Effects>, moved: Option<Radii>, frame: Frame) -> Shell {
         let half = frame.width.min(frame.height).max(0.0) / 2.0;
         let corners = effects.and_then(|effects| self.corners(e, effects));
-        let radii = match corners {
-            _ if kind == Kind::Circle => [half; 4],
-            _ if moved.is_some() => moved.unwrap_or_default().map(|radius| radius.min(half)),
-            Some(corners) => corners.fitted(frame.width, frame.height),
-            None if rounds(kind) => [paint.radius.clamp(0.0, half); 4],
-            None => [0.0; 4],
+        let smooth = corners.is_some_and(|corners| corners.smooth);
+        let (radii, smooth) = match (kind, moved, corners) {
+            (Kind::Circle, _, _) => ([half; 4], smooth),
+            (_, Some(moved), _) => (moved.values.map(|radius| radius.min(half)), moved.smooth),
+            (_, _, Some(corners)) => (corners.fitted(frame.width, frame.height), smooth),
+            (_, _, None) if rounds(kind) => ([paint.radius.clamp(0.0, half); 4], false),
+            _ => ([0.0; 4], false),
         };
         let radii = if radii == [0.0; 4] {
             [crate::controls::field_display::default_radius(kind, frame); 4]
         } else {
             radii
         };
-        Shell { frame, radii, smooth: corners.is_some_and(|corners| corners.smooth) }
+        Shell { frame, radii, smooth }
     }
 
     fn open_effects(

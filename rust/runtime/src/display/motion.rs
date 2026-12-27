@@ -65,6 +65,18 @@ impl<const N: usize> Blended for Lengths<N> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Radii {
+    pub values: [f64; 4],
+    pub smooth: bool,
+}
+
+impl Blended for Radii {
+    fn blended(self, to: Self, by: f64) -> Self {
+        Self { values: Lengths(self.values).blended(Lengths(to.values), by).0, smooth: false }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Turn {
     pub scale: [f64; 2],
     pub angle: f64,
@@ -131,6 +143,7 @@ pub struct Shown {
     pub opacity: f64,
     pub turn: Turn,
     pub radii: [f64; 4],
+    pub smooth_corners: bool,
     pub fill: Tone,
     pub border: f64,
     pub edge: Tone,
@@ -141,6 +154,12 @@ pub struct Shown {
     pub phase: Option<f64>,
     pub shadow_opacity: Option<f64>,
     pub window: Option<super::rect_mask::Window>,
+}
+
+impl Shown {
+    pub(super) fn corners(self) -> Radii {
+        Radii { values: self.radii, smooth: self.smooth_corners }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -284,7 +303,7 @@ pub(crate) struct Motion {
     size: Track<Lengths<2>>,
     opacity: Track<f64>,
     turn: Track<Turn>,
-    radii: Track<Lengths<4>>,
+    radii: Track<Radii>,
     fill: Track<Tone>,
     border: Track<f64>,
     edge: Track<Tone>,
@@ -328,7 +347,7 @@ impl Motion {
             size: Track::new(Lengths([width, height])),
             opacity: Track::new(shown.opacity),
             turn: Track::new(shown.turn),
-            radii: Track::new(Lengths(shown.radii)),
+            radii: Track::new(shown.corners()),
             fill: Track::new(shown.fill),
             border: Track::new(shown.border),
             edge: Track::new(shown.edge),
@@ -361,7 +380,7 @@ impl Motion {
             && self.size.target == Lengths([width, height])
             && self.opacity.target == model.opacity
             && self.turn.target == model.turn
-            && self.radii.target == Lengths(model.radii)
+            && self.radii.target == model.corners()
             && (self.fill.target, self.fill.target.color) == (model.fill, model.fill.color)
             && self.border.target == model.border
             && (self.edge.target, self.edge.target.color) == (model.edge, model.edge.color)
@@ -394,7 +413,8 @@ impl Motion {
         }
         shown.opacity = self.opacity.value(now).clamp(0.0, 1.0);
         shown.turn = self.turn.value(now);
-        shown.radii = self.radii.value(now).0;
+        let Radii { values, smooth } = self.radii.value(now);
+        (shown.radii, shown.smooth_corners) = (values, smooth);
         shown.fill = self.fill.value(now);
         shown.border = self.border.value(now).max(0.0);
         shown.edge = self.edge.value(now);
@@ -420,7 +440,8 @@ impl Motion {
         }
         shown.opacity = self.opacity.aim_after(model.opacity, move_by, keeps, now, tail).clamp(0.0, 1.0);
         shown.turn = self.turn.aim_after(model.turn, move_by, keeps, now, tail);
-        shown.radii = self.radii.aim_after(Lengths(model.radii), move_by, keeps, now, tail).0;
+        let Radii { values, smooth } = self.radii.aim_after(model.corners(), move_by, keeps, now, tail);
+        (shown.radii, shown.smooth_corners) = (values, smooth);
         shown.fill = self.fill.aim_after(model.fill, color_by, keeps, now, tail);
         shown.border = self.border.aim_after(model.border, move_by, keeps, now, tail).max(0.0);
         shown.edge = self.edge.aim_after(model.edge, color_by, keeps, now, tail);

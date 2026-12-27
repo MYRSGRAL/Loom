@@ -1,5 +1,5 @@
 use crate::binary::DecodeProfile;
-use crate::display::effects::Replicas;
+use crate::display::effects::{Corners, Replicas};
 use crate::display::list::EVERYWHERE;
 use crate::display::motion::Motions;
 use crate::display::paint::Pose;
@@ -747,6 +747,45 @@ impl Rows {
 
 fn eased(duration: f64) -> Effects {
     Effects { motions: Some(Motions { duration, ..Default::default() }), ..Default::default() }
+}
+
+#[test]
+fn rounded_clips_use_circular_corners_while_the_radii_interpolate() {
+    let mut page = repeaters(2);
+    let root = page.root();
+    let [panel, dot] = page.layout.tree.children(root)[..] else { panic!() };
+    page.layout.tree.m(panel).kind = Kind::ZStack;
+    page.layout.tree.set_children(root, &[panel]);
+    page.layout.tree.set_children(panel, &[dot]);
+    page.layout.tree.put(panel, Frame { x: 10., y: 10., width: 48., height: 48. });
+    page.layout.tree.put(dot, Frame { x: 4., y: 4., width: 12., height: 12. });
+    page.paints[panel as usize].clips = true;
+    let set_radius = |page: &mut PageLayout, radius| {
+        let corners = Corners { radii: [radius; 4], smooth: true, proportional: false };
+        page.effects.insert(panel, Effects { corners: Some(corners), ..eased(0.5) }.into());
+        page.repaint(panel);
+    };
+    let show_clip = |page: &mut PageLayout, time| {
+        let mut scene = Scene::default();
+        let size = Size { width: 420., height: 300. };
+        page.scene_at(Stage::at(time), size, Grid::default(), &mut scene);
+        scene.commands.iter().find_map(|command| match command.step {
+            Step::Group { effect: Effect::Clip(shell), .. } if command.element == panel => Some(shell),
+            _ => None,
+        }).unwrap()
+    };
+    set_radius(&mut page, 12.);
+    let rest = show_clip(&mut page, 0.);
+    assert_eq!((rest.radii, rest.smooth), ([12.; 4], true));
+
+    set_radius(&mut page, 4.);
+    let first = show_clip(&mut page, 0.1);
+    assert_eq!((first.radii, first.smooth), ([12.; 4], false));
+    let middle = show_clip(&mut page, 0.3);
+    assert!((4.0..12.0).contains(&middle.radii[0]));
+    assert!(!middle.smooth);
+    let end = show_clip(&mut page, 0.7);
+    assert_eq!((end.radii, end.smooth), ([4.; 4], true));
 }
 
 fn aside(offset: [f64; 2]) -> Pose {
