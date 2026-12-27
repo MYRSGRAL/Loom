@@ -427,6 +427,9 @@ impl Groups {
                     continue;
                 }
                 let [dx, dy] = source.scroll_snap;
+                let [dx, dy] = geometry.map_or([dx, dy], |sample| {
+                    [dx * sample.delta.a, dy * sample.delta.d]
+                });
                 let x = pose.offset.x + (1. - pose.scale) * (rect.x + rect.width * 0.5) + (batch.scroll_snap[0] - pose.scale * dx);
                 let y = pose.offset.y + (1. - pose.scale) * (rect.y + rect.height * 0.5) + (batch.scroll_snap[1] - pose.scale * dy);
                 let blur = pose.blur_radius > 0.;
@@ -435,16 +438,33 @@ impl Groups {
                 let frosted = items.iter().any(|i| matches!(i.shape, Shape::Backdrop(_)));
                 let masks = mask_parts(items);
                 let direct = pose.scale == 1. || frosted || items.iter().any(|i| matches!(i.shape, Shape::Blend(..)));
-                let reaches_corner = transformed && batch.depth != 0 && {
+                let reaches_corner = (transformed || geometry.is_some()) && batch.depth != 0 && {
                     let scale = stage(|s| f64::from(s.scale));
-                    let moved = Frame {
-                        x: rect.x * pose.scale + x,
-                        y: rect.y * pose.scale + y,
-                        width: rect.width * pose.scale,
-                        height: rect.height * pose.scale,
+                    let clips = &batch.clips[..batch.depth];
+                    let reaches = |frame: Frame| {
+                        let moved = Frame {
+                            x: frame.x * pose.scale + x,
+                            y: frame.y * pose.scale + y,
+                            width: frame.width * pose.scale,
+                            height: frame.height * pose.scale,
+                        };
+                        let area = loom_render::geometry::Edges::frame(moved).device(scale, false);
+                        clips.iter().any(|clip| clip.reaches(area))
                     };
-                    let area = loom_render::geometry::Edges::frame(moved).device(scale, false);
-                    batch.clips[..batch.depth].iter().any(|clip| clip.reaches(area))
+                    if let Some(geometry) = geometry {
+                        items.iter().any(|item| {
+                            let Shape::Image(image) = &item.shape else { return false };
+                            let bounds = placed_image(image.bounds, geometry.delta);
+                            reaches(Frame {
+                                x: f64::from(f32::from(bounds.origin.x)),
+                                y: f64::from(f32::from(bounds.origin.y)),
+                                width: f64::from(f32::from(bounds.size.width)),
+                                height: f64::from(f32::from(bounds.size.height)),
+                            })
+                        })
+                    } else {
+                        reaches(rect)
+                    }
                 };
                 let scales = transformed
                     && !reaches_corner
@@ -453,7 +473,7 @@ impl Groups {
                     Shape::Glass(_) => lens(index).is_some(),
                     ref shape => direct && shifts(shape),
                 });
-                let transformed = transformed && !scales;
+                let transformed = reaches_corner || (transformed && !scales);
                 if blur {
                     soft::loom_blur_begin();
                 }
@@ -545,15 +565,8 @@ impl Groups {
                             if let Some(geometry) = geometry
                                 && let Shape::Image(image) = &mut shape
                             {
-                                let placement = geometry.delta;
-                                let place = |bounds: &mut gpui::Bounds<gpui::Pixels>| {
-                                    bounds.origin.x = gpui::px((f64::from(f32::from(bounds.origin.x)) * placement.a + placement.tx) as f32);
-                                    bounds.origin.y = gpui::px((f64::from(f32::from(bounds.origin.y)) * placement.d + placement.ty) as f32);
-                                    bounds.size.width *= placement.a as f32;
-                                    bounds.size.height *= placement.d as f32;
-                                };
-                                place(&mut image.bounds);
-                                place(&mut image.image);
+                                image.bounds = placed_image(image.bounds, geometry.delta);
+                                image.image = placed_image(image.image, geometry.delta);
                             }
                             if let Shape::Glass(ref mut glass) = shape {
                                 let factor = opacity * fade;
@@ -761,6 +774,19 @@ fn covers(clip: &gpui::Bounds<gpui::Pixels>, shape: &Shape) -> bool {
         Shape::Image(image) => clip.intersect(&image.bounds) == image.bounds,
         _ => false,
     }
+}
+
+fn placed_image(
+    mut bounds: gpui::Bounds<gpui::Pixels>,
+    placement: drawing::Affine,
+) -> gpui::Bounds<gpui::Pixels> {
+    bounds.origin.x =
+        gpui::px((f64::from(f32::from(bounds.origin.x)) * placement.a + placement.tx) as f32);
+    bounds.origin.y =
+        gpui::px((f64::from(f32::from(bounds.origin.y)) * placement.d + placement.ty) as f32);
+    bounds.size.width *= placement.a as f32;
+    bounds.size.height *= placement.d as f32;
+    bounds
 }
 
 fn stretched(
@@ -1290,6 +1316,144 @@ mod tests {
             let expected = rect(x, y, 24., 24.);
             assert_eq!(shadow, expected);
             assert_eq!(image.bounds, expected);
+        }
+        host::swap(&mut local);
+    }
+
+    #[test]
+    fn a_replayed_image_removes_the_old_scroll_snap_at_its_new_scale() {
+        use super::super::super as host;
+        use super::super::{DisplayList, Stage, rect};
+        use loom_render::drawing::{
+            Affine, ExitPlacementSample, ExitSample, Scene as DrawingScene,
+        };
+        use loom_render::motion::{Point, element_transition::Pose};
+
+        let pixels = gpui::BgraImage::from_bgra(1, 1, vec![0, 0, 255, 255]).unwrap();
+        let data = std::sync::Arc::new(gpui::RenderImage::from_frames([gpui::ImageFrame {
+            image: pixels,
+            delay: std::time::Duration::ZERO,
+        }]));
+        let old = [1.625, 2.375];
+        let current = [2.25, 1.75];
+        let old_position = Affine::moved(20. - old[0], 12. - old[1]);
+        let current_position = Affine::moved(20. - current[0], 12. - current[1]);
+        let placed = Affine::scaled(1.5, 0.75).then(current_position);
+        let delta = old_position.inverse().unwrap().then(placed);
+        let frame = current_position.bounds(Frame {
+            x: 0.,
+            y: 0.,
+            width: 24.,
+            height: 24.,
+        });
+        let mut scene = DrawingScene::default();
+        scene.exits.samples.push(ExitSample {
+            id: 42,
+            scope: Some(0),
+            host: None,
+            before: None,
+            sinks: false,
+            frame,
+            pose: Pose {
+                offset: Point { x: 0., y: 0. },
+                scale: 1.,
+                opacity: 1.,
+                blur_radius: 0.,
+                blur_own: 0.,
+            },
+            zoom: None,
+            geometry: Some(ExitPlacementSample {
+                frame,
+                placed,
+                delta,
+                shadow: None,
+            }),
+            time: 0.05,
+        });
+        let mut local = Stage::default();
+        host::swap(&mut local);
+        let screen = rect(0., 0., 64., 64.);
+        for (scale, x, y) in [(1., 18., 10.), (2., 17.5, 10.)] {
+            let snap = |offset| {
+                loom_render::clip::scroll_shift(
+                    loom_render::geometry::Affine::IDENTITY,
+                    offset,
+                    scale,
+                )
+            };
+            let [old_x, old_y] = snap(old);
+            let bounds = rect(
+                (old_position.tx + old_x) as f32,
+                (old_position.ty + old_y) as f32,
+                24.,
+                24.,
+            );
+            host::begin(screen, scale as f32);
+            host::stage(|s| {
+                s.frame.items.push(Item {
+                    clip: screen,
+                    curve: Default::default(),
+                    shape: Shape::Image(crate::desktop::media::Draw::whole(bounds, data.clone())),
+                })
+            });
+            let recorded = host::end().frame.clone().unwrap();
+            let groups = Groups {
+                previous: vec![(
+                    Source {
+                        waves: Vec::new(),
+                        arrivals: Vec::new(),
+                        scroll_snap: [old_x, old_y],
+                        lenses: Vec::new(),
+                        joined: Vec::new(),
+                        id: 42,
+                        items: 0..1,
+                        drops: Default::default(),
+                        shadow_alphas: Default::default(),
+                        scales: Vec::new(),
+                        fades: Vec::new(),
+                        colors: Vec::new(),
+                        matched: Vec::new(),
+                        saved: None,
+                    },
+                    recorded,
+                )],
+            };
+
+            host::begin(screen, scale as f32);
+            let mut batch = Batch::new(DisplayList::default(), false);
+            batch.scroll_snap = snap(current);
+            groups
+                .draw(&scene, &mut batch, false, None, |_| true)
+                .unwrap();
+            let rendered = host::end();
+            let [item] = rendered.items() else {
+                panic!("expected one replayed image")
+            };
+            let Shape::Image(image) = &item.shape else {
+                panic!("expected a replayed image")
+            };
+            let expected = rect(x, y, 36., 18.);
+            assert_eq!(image.bounds, expected, "backing {scale}");
+            assert_eq!(image.image, expected, "backing {scale}");
+
+            host::begin(screen, scale as f32);
+            batch.depth = 1;
+            batch.clips[0] = loom_render::clip::RoundedRect::pixels(
+                super::super::BoxShape {
+                    frame: Frame { x: 7., y: 0., width: 57., height: 64. },
+                    radii: [12.; 4],
+                    smooth: false,
+                },
+                scale,
+            );
+            groups
+                .draw(&scene, &mut batch, false, None, |_| true)
+                .unwrap();
+            let clipped = host::end();
+            let [item] = clipped.items() else {
+                panic!("expected one clipped replay");
+            };
+            assert!(matches!(item.shape, Shape::Turned(_)), "backing {scale}");
         }
         host::swap(&mut local);
     }
