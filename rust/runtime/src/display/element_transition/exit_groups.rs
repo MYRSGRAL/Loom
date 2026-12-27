@@ -229,7 +229,7 @@ impl PageLayout {
                 matches!(side.name, "fade" | "opacity") && side.blur.is_none()
             }
         };
-        let shadow = fades_without_distortion.then(|| self.exit_image_shadow(element, frame, commands)).flatten();
+        let shadow = fades_without_distortion.then(|| self.exit_image_shadow(element, shown.frame, commands)).flatten();
         Some(Box::new(ExitPlacement { motion, origin, anchor: traits.anchor, captured, shadow }))
     }
 
@@ -246,8 +246,9 @@ impl PageLayout {
             return None;
         }
         let track = self.movers.channel_track(image, Channel::ShadowOpacity)?;
-        frame.x -= owner.x;
-        frame.y -= owner.y;
+        let [x, y] = self.content_origin(self.layout.tree.n(element).parent, false);
+        frame.x -= owner.x + x;
+        frame.y -= owner.y + y;
         Some(ExitShadow {
             frame,
             offset: plan.offset,
@@ -336,7 +337,7 @@ impl PageLayout {
         }
     }
 
-    fn content_origin(&self, mut element: u32) -> [f64; 2] {
+    fn content_origin(&self, mut element: u32, include_offsets: bool) -> [f64; 2] {
         let tree = &self.layout.tree;
         let mut origin = [0., 0.];
         while element != NIL {
@@ -344,9 +345,13 @@ impl PageLayout {
             if !node.kind.transparent() {
                 let arrival = self.matching.arriving_frame(element);
                 let frame = arrival.unwrap_or_else(|| self.placed_frame(element));
-                let turn = self.movers.shown(element).map_or_else(|| self.turn(element), |shown| shown.turn);
-                origin[0] += frame.x + turn.offset[0];
-                origin[1] += frame.y + turn.offset[1];
+                let offset = if include_offsets {
+                    self.movers.shown(element).map_or_else(|| self.turn(element), |shown| shown.turn).offset
+                } else {
+                    [0.; 2]
+                };
+                origin[0] += frame.x + offset[0];
+                origin[1] += frame.y + offset[1];
                 if matches!(node.kind, Kind::Scroll | Kind::HScroll) {
                     let offset = tree.offset(element);
                     let slide = self.movers.updates.slide(element);
@@ -375,7 +380,7 @@ impl PageLayout {
             };
         }
         let mut frame = self.movers.shown(element).map_or(layer, |shown| shown.frame);
-        let origin = self.content_origin(tree.n(element).parent);
+        let origin = self.content_origin(tree.n(element).parent, true);
         frame.x += origin[0];
         frame.y += origin[1];
         frame
@@ -504,7 +509,7 @@ impl ExitGroups {
                         && active.host.is_none_or(|(parent, key)| page.present(parent, key));
                     if gone && pose.opacity > 0. && pose.scale > 0. {
                         if let Some((parent, _)) = active.parent {
-                            let current = page.content_origin(parent);
+                            let current = page.content_origin(parent, true);
                             pose.offset.x += current[0] - active.origin[0];
                             pose.offset.y += current[1] - active.origin[1];
                         }
@@ -655,7 +660,7 @@ impl ExitGroups {
         let index = self.sources.len();
         let departure = self.memory.departure(page, element, instance, duration, index)?;
         let parent = page.layout.tree.host(element).map(|e| (e, page.identity(e).0));
-        let parent_origin = parent.map_or([0.; 2], |(parent, _)| page.content_origin(parent));
+        let parent_origin = parent.map_or([0.; 2], |(parent, _)| page.content_origin(parent, true));
         let frame = page.shown_frame(element);
         let steps = commands.get(range.clone())?;
         self.sources.push(Source {
