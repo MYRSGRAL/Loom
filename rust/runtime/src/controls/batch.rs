@@ -14,6 +14,46 @@ use super::{
 };
 use crate::{identity::InstanceId, model::ActionId};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextContentType {
+    Username,
+    Password,
+    OneTimeCode,
+}
+
+impl TextContentType {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "username" => Some(Self::Username),
+            "password" => Some(Self::Password),
+            "oneTimeCode" => Some(Self::OneTimeCode),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Username => "username",
+            Self::Password => "password",
+            Self::OneTimeCode => "oneTimeCode",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextSelectionMode {
+    Standard,
+    Whole,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SelectableTextTarget {
+    pub target: InstanceId,
+    pub instance: u32,
+    pub local: super::Point,
+    pub select_whole: bool,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Target {
     pub identity: crate::identity::InstanceId,
@@ -58,11 +98,18 @@ pub struct Target {
     pub takes_press_first: bool,
     pub takes_text: bool,
     pub is_text: bool,
+    pub selectable: bool,
+    pub select_whole: bool,
     pub role_none: bool,
     pub cursor: Option<u32>,
     pub tooltip: Option<u32>,
+    pub allow: Option<u32>,
+    pub content_type: Option<TextContentType>,
     pub drag_threshold: Option<f64>,
     pub yields_to_controls: bool,
+    pub declines_focus: bool,
+    pub move_disabled: bool,
+    pub row_descends: bool,
     pub is_scroll_control: bool,
     pub scroll: Option<ScrollPosition>,
     pub insets: [f64; 2],
@@ -85,6 +132,13 @@ impl Target {
 
     fn picks_color(&self) -> bool {
         self.is_picker && self.control.kind != Kind::Field && !self.control.disabled
+    }
+
+    pub fn is_pointer_control(&self) -> bool {
+        self.is_scroll_control
+            || self.control.interactive()
+            || self.on_press.is_some()
+            || self.control.kind == Kind::Field
     }
 }
 
@@ -491,6 +545,11 @@ impl Controls {
             .filter(|h| !scene.targets[h.instance as usize].control.busy)
     }
 
+    pub(crate) fn menu_hit(&mut self, scene: &Scene<'_>, point: Point) -> Option<Hit> {
+        let hit = self.hit(scene, point, |_, t| t.on_menu.is_some() && !t.control.disabled)?;
+        (!self.yields(scene, hit.instance, point, false)).then_some(hit)
+    }
+
     fn pressed(&mut self, scene: &Scene<'_>, p: Point) -> Option<Hit> {
         let mut cover = NativeCover::new(scene.tree.nodes.iter().any(|node| node.above_natives));
         let mut control = None;
@@ -571,10 +630,7 @@ impl Controls {
                     }
                 }
                 Input::ContextMenu { point, segments } => {
-                    if let Some(hit) = self.hit(scene, point, |_, t| {
-                        t.on_menu.is_some() && !t.control.disabled
-                    }) && !self.yields(scene, hit.instance, point, false)
-                    {
+                    if let Some(hit) = self.menu_hit(scene, point) {
                         let t = scene.targets[hit.instance as usize];
                         if let Some(action) = t.on_menu {
                             let segment = segments
@@ -1635,7 +1691,7 @@ impl Controls {
         .is_some_and(|h| !within(h.instance))
     }
 
-    fn wheel_blocked(&mut self, scene: &Scene<'_>, point: Point) -> bool {
+    pub(crate) fn wheel_blocked(&mut self, scene: &Scene<'_>, point: Point) -> bool {
         let Some(hit) = self.hit(scene, point, |_, _| true) else {
             return false;
         };

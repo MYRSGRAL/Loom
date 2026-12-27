@@ -31,6 +31,7 @@ pub fn handles(args: &[String]) -> bool {
                     | "drive"
                     | "inspect"
                     | "bench"
+                    | "budget"
                     | "profile"
                     | "survey"
                     | "test"
@@ -150,8 +151,12 @@ pub fn run_with_shot(
             }
             Err(e) => command_result(args, Err(e)),
         },
-        [cmd, args @ ..] if cmd == "contract-test" => {
-            match crate::runner::contracts::command(args) {
+        [cmd, args @ ..] if cmd == "contract-test" || cmd == "budget" => {
+            let command = match cmd.as_str() {
+                "budget" => crate::runner::budget::command,
+                _ => crate::runner::contracts::command,
+            };
+            match command(args) {
                 Ok((text, passed)) => {
                     println!("{text}");
                     if passed {
