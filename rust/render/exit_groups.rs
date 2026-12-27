@@ -102,6 +102,7 @@ impl Arrival {
     }
 }
 
+#[cfg_attr(test, derive(Default))]
 pub(super) struct Source {
     waves: Vec<(usize, Wave)>,
     arrivals: Vec<(usize, Rc<Arrival>)>,
@@ -1400,20 +1401,10 @@ mod tests {
             let groups = Groups {
                 previous: vec![(
                     Source {
-                        waves: Vec::new(),
-                        arrivals: Vec::new(),
                         scroll_snap: [old_x, old_y],
-                        lenses: Vec::new(),
-                        joined: Vec::new(),
                         id: 42,
                         items: 0..1,
-                        drops: Default::default(),
-                        shadow_alphas: Default::default(),
-                        scales: Vec::new(),
-                        fades: Vec::new(),
-                        colors: Vec::new(),
-                        matched: Vec::new(),
-                        saved: None,
+                        ..Source::default()
                     },
                     recorded,
                 )],
