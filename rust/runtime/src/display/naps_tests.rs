@@ -478,6 +478,74 @@ fn animate(page: &mut PageLayout, e: u32, fields: &[(&str, Input<'_>)]) {
 }
 
 #[test]
+fn fading_in_starts_child_keyframes_when_the_document_matches_views() {
+    for matches_views in [false, true] {
+        let mut page = repeaters(2);
+        let root = page.root();
+        let [panel, dot] = page.layout.tree.children(root)[..] else { panic!() };
+        page.layout.tree.m(panel).kind = Kind::ZStack;
+        page.layout.tree.set_children(root, &[]);
+        page.layout.tree.set_children(panel, &[dot]);
+        page.layout.tree.put(panel, Frame { x: 10., y: 10., width: 48., height: 48. });
+        page.layout.tree.put(dot, Frame { x: 4., y: 4., width: 12., height: 12. });
+        page.effects.insert(panel, eased(0.2).into());
+        let opacity = Input::List(&[Input::Int(0), Input::Int(1)]);
+        animate(&mut page, dot, &[("opacity", opacity), ("duration", Input::Double(1.0))]);
+        page.matching.matches_views = matches_views;
+        let size = Size { width: 420., height: 300. };
+        let mut scene = Scene::default();
+        page.scene_at(Stage::at(0.), size, Grid::default(), &mut scene);
+        page.layout.tree.set_children(root, &[panel]);
+        scene = Scene::default();
+        page.entrances.inserted(panel, "fade", false);
+        page.scene_at(Stage::at(0.1), size, Grid::default(), &mut scene);
+        assert!(page.entrances.pose(panel).is_some());
+        assert!(!scene.commands.iter().any(|c| c.element == dot));
+        page.scene_at(Stage::at(0.6), size, Grid::default(), &mut scene);
+        let shown = page.movers.shown(dot).unwrap();
+        assert_eq!(shown.opacity > 0.0, matches_views);
+    }
+}
+
+#[test]
+fn fading_in_visits_the_chosen_and_visible_branch() {
+    for (y, opacity, visible) in [(0., 1., true), (400., 1., false), (0., 0., false)] {
+        let mut page = repeaters(5);
+        let root = page.root();
+        let [panel, group, other, clipper, dot] = page.layout.tree.children(root)[..] else { panic!() };
+        page.layout.tree.m(panel).kind = Kind::Fits;
+        page.layout.tree.m(group).kind = Kind::Group;
+        page.layout.tree.m(clipper).kind = Kind::ZStack;
+        page.layout.tree.set_children(root, &[]);
+        page.layout.tree.set_children(panel, &[group]);
+        page.layout.tree.set_children(group, &[other, clipper]);
+        page.layout.tree.set_children(clipper, &[dot]);
+        page.layout.tree.choose(panel, 1);
+        page.layout.tree.put(panel, Frame { x: 10., y: 10., width: 48., height: 48. });
+        page.layout.tree.put(clipper, Frame { x: 0., y, width: 48., height: 48. });
+        page.layout.tree.put(other, Frame { x: 4., y: 4., width: 12., height: 12. });
+        page.layout.tree.put(dot, Frame { x: 4., y: 4. - y, width: 12., height: 12. });
+        page.paints[clipper as usize].clips = true;
+        page.paints[clipper as usize].opacity = opacity;
+        page.effects.insert(panel, eased(0.2).into());
+        page.effects.remove(&clipper);
+        for child in [other, dot] {
+            let opacity = Input::List(&[Input::Int(0), Input::Int(1)]);
+            animate(&mut page, child, &[("opacity", opacity), ("duration", Input::Double(1.0))]);
+        }
+        page.matching.matches_views = true;
+        let size = Size { width: 420., height: 300. };
+        page.scene_at(Stage::at(0.), size, Grid::default(), &mut Scene::default());
+        page.layout.tree.set_children(root, &[panel]);
+        page.entrances.inserted(panel, "fade", false);
+        page.scene_at(Stage::at(0.1), size, Grid::default(), &mut Scene::default());
+        assert_eq!(page.entrances.pose(panel).unwrap().opacity, 0.);
+        assert!(page.movers.shown(other).is_none());
+        assert_eq!(page.movers.shown(dot).is_some(), visible);
+    }
+}
+
+#[test]
 fn either_the_parent_or_the_dot_can_move_into_view() {
     for parent in [false, true] {
         let mut page = repeaters(1);

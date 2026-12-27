@@ -1246,18 +1246,48 @@ impl Traversal<'_> {
         self.compose_effects(e, scope, grid, into);
     }
 
-    fn move_inside(&mut self, e: u32, scope: &Scope, wake: &mut Option<f64>) {
+    fn move_inside(&mut self, e: u32, scope: &Scope, depth: usize, wake: &mut Option<f64>) {
+        if depth >= MAX_DEPTH || empty(scope.clip) {
+            return;
+        }
+        let chosen = match self.layout.tree.n(e).kind {
+            Kind::Fits => Some(self.layout.tree.chosen(e)),
+            kind if kind.transparent() => scope.chosen,
+            _ => None,
+        };
         for at in 0..self.layout.tree.children(e).len() {
             let child = self.layout.tree.children(e)[at];
-            let node = self.layout.tree.n(child);
-            let (kind, frame) = (node.kind, node.frame);
-            let mut inner = *scope;
-            if !kind.transparent() {
-                let layer = self.layer(child, frame);
-                self.moved(child, kind, layer, scope, wake);
-                inner.origin = [frame.x, frame.y];
+            if self.layout.tree.style(child).has(flag::HIDDEN) || self.paints[child as usize].masks
+                || scope.pinned.contains(&child) || chosen.is_some_and(|id| !self.holds(child, id))
+            {
+                continue;
             }
-            self.move_inside(child, &inner, wake);
+            let node = self.layout.tree.n(child);
+            let (kind, own) = (node.kind, node.frame);
+            let mut inner = Scope { chosen, ..*scope };
+            if !kind.transparent() {
+                let layer = self.layer(child, own);
+                let shown = self.moved(child, kind, layer, scope, wake);
+                let entry = self.entrances.pose(child);
+                let opacity = shown.map_or(self.paints[child as usize].opacity, |s| s.opacity)
+                    * entry.map_or(1., |pose| pose.opacity);
+                if opacity <= UNSEEN && !(entry.is_some() && self.matching.matches_views) {
+                    continue;
+                }
+                if kind == Kind::Scene3D || self.effects.get(&child).is_some_and(|fx| fx.bends_below) {
+                    continue;
+                }
+                let [x, y] = scope.origin;
+                let local = shown.map_or(layer, |s| s.frame);
+                let frame = Frame { x: x + local.x, y: y + local.y, ..local };
+                if self.clips_children(child, kind) {
+                    inner.clip = self.seen_through(child, scope.clip, frame);
+                }
+                let offset = self.layout.tree.offset(child);
+                inner.origin = [frame.x + own.x - layer.x - offset.x, frame.y + own.y - layer.y - offset.y];
+                inner.pinned = &[];
+            }
+            self.move_inside(child, &inner, depth + 1, wake);
         }
     }
 
@@ -1456,9 +1486,13 @@ impl Traversal<'_> {
         let effects = owned_effects.as_deref().or_else(|| self.effects.get(&e).map(Arc::as_ref));
         let leaf = leaf || effects.is_some_and(|fx| fx.bends_below);
         if !transparent && (paint.opacity <= UNSEEN || effects.is_some_and(|fx| fx.one_sided)) {
-            if !unseen && entrance.is_some() && self.movers.lending {
-                let inner = Scope { origin: [frame.x, frame.y], ..*scope };
-                self.move_inside(e, &inner, &mut into.wake);
+            if !leaf && kind != Kind::Scene3D && !unseen && entrance.is_some()
+                && (self.movers.lending || self.matching.matches_views && !effects.is_some_and(|fx| fx.one_sided))
+            {
+                let clip = if self.clips_children_with(e, kind, effects) { self.seen_through(e, clip, frame) } else { clip };
+                let offset = self.layout.tree.offset(e);
+                let inner = Scope { clip, pinned: &[], origin: [content.x - offset.x, content.y - offset.y], ..*scope };
+                self.move_inside(e, &inner, into.depth + 1, &mut into.wake);
             }
             return;
         }

@@ -1152,6 +1152,7 @@ impl PageLayout {
         let doc_tag = (doc.tree.nodes.len(), doc.tree.properties.len(), doc.vectors().len());
         if self.templates.sync_doc(&mut self.layout.tree, doc_tag) || self.revision == 0 {
             self.doc_has_targets = super::geometry::has_target_bindings(&doc.tree.properties);
+            self.matching.configure(&doc.tree.properties);
         }
         self.templates.sync_limits(&mut self.layout.tree, self.limits);
         if self.revision == 0 || self.const_inks_gen != self.theme.generation() {
