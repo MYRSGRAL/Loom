@@ -339,7 +339,13 @@ fn a_tinted_picture_replaces_the_bitmap_colour() {
         &Tile,
     )
     .unwrap();
-    assert_eq!(&result.bgra()[..4], &[0, 0, 255, 255]);
+    assert_eq!(
+        result.bgra(),
+        &[
+            0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 128, 128, 0, 0,
+            128, 128, 0, 0, 128, 128, 0, 0, 255, 255,
+        ]
+    );
 }
 
 #[test]
