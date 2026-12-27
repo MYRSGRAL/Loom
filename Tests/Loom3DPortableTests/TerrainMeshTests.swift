@@ -25,6 +25,15 @@ final class TerrainMeshTests: XCTestCase {
                        (0...8).map { noise.height(0, Float($0) * cell).bitPattern })
     }
 
+    func testNoiseRejectsInvalidDimensionsAndDiscardsFailedHeightMaps() {
+        let noise = TerrainNoise(seed: 7, amplitude: 6, scale: 24, octaves: 4)
+        XCTAssertTrue(noise.heights(width: Int.max, depth: 1, cell: 1).isEmpty)
+        XCTAssertTrue(noise.heights(width: 1, depth: -1, cell: 1).isEmpty)
+        let heights = noise.heights(width: 256, depth: 256, cell: .nan)
+        XCTAssertEqual(heights.count, 257 * 257)
+        XCTAssertTrue(heights.allSatisfy { $0 == 0 })
+    }
+
     func testNoiseRowsMatchPointEvaluation() {
         for cell: Float in [0.01, 0.0625, 0.31, 100] {
             for scale: Float in [0.01, 8, 19.7, 65536] {

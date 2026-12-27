@@ -35,9 +35,14 @@ struct TerrainNoise {
     }
 
     func heights(width: Int, depth: Int, cell: Float) -> [Float] {
-        var result = [Float](repeating: 0, count: (width + 1) * (depth + 1))
-        _ = Loom3DBridge.fillFloats(TerrainOperation.noiseMap,
-            bridgeInput + [UInt32(width), UInt32(depth), cell.bitPattern], into: &result)
+        let dimensions = 0...LoomTerrainLimits.cells(.app)
+        guard dimensions.contains(width), dimensions.contains(depth) else { return [] }
+        let count = (width + 1) * (depth + 1)
+        var result = [Float](repeating: 0, count: count)
+        guard Loom3DBridge.fillFloats(TerrainOperation.noiseMap,
+            bridgeInput + [UInt32(width), UInt32(depth), cell.bitPattern], into: &result) else {
+            return [Float](repeating: 0, count: count)
+        }
         return result
     }
 }
