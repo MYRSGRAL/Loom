@@ -7,20 +7,17 @@ use loom_render::{
     scene_drawing::SceneDrawing,
     software::paint_with_text,
 };
+use loom_tools::runner::shot::{HostedShot, command_with_host};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     loom_tools::driver::run_with_shot(&args, |shot_args| {
-        with_glyphs(|glyphs| {
-            loom_tools::runner::shot::command_with_host(
-                shot_args,
-                |scenario, scale| {
-                    let mut host = DesktopMeasurer::new(scale);
-                    host.proof(scenario.theme.as_deref() == Some("dark"));
-                    host
-                },
-                |surface, snapshot| {
+        command_with_host(shot_args, |shot| {
+            with_glyphs(|glyphs| {
+                let mut host = DesktopMeasurer::new(HostedShot::BACKING);
+                host.proof(shot.scenario.theme.as_deref() == Some("dark"));
+                shot.capture(&mut host, |surface, snapshot| {
                     let mut native = NativePage::default();
                     let prepared = native.proof_scene(&snapshot)?;
                     let runtime = prepared.frame();
@@ -46,8 +43,8 @@ fn main() -> ExitCode {
                         paint_with_text(surface, list, runtime, glyphs)
                     };
                     pixels.map_err(|error| format!("could not paint screenshot: {error:?}"))
-                },
-            )
+                })
+            })
         })
     })
 }

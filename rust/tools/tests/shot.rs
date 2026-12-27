@@ -205,6 +205,10 @@ fn cli_normalizes_output_paths_before_writing() {
     };
     let single = run(&["unused/../one.png"]);
     let batch = run(&["--all", "unused/../batch"]);
+    let existing = folder.join("keep.png");
+    fs::write(&existing, b"keep this file").unwrap();
+    let rejected = ["keep.png/", "keep.png/."].map(|destination| run(&[destination]));
+    let contents = fs::read(existing).unwrap();
     let paths = [
         folder.join("one.png"),
         folder.join("batch/page-default.png"),
@@ -218,6 +222,8 @@ fn cli_normalizes_output_paths_before_writing() {
     assert!(batch.status.success(), "{:?}", batch);
     assert!(wrote_pngs);
     assert!(!created_unused);
+    assert!(rejected.iter().all(|result| !result.status.success()));
+    assert_eq!(contents, b"keep this file");
     let single = json::parse(std::str::from_utf8(&single.stdout).unwrap()).unwrap();
     let batch = json::parse(std::str::from_utf8(&batch.stdout).unwrap()).unwrap();
     assert_eq!(batch.field("png").as_list().unwrap().len(), 2);
@@ -288,22 +294,18 @@ Text(selected ? "after" : "before").id("caption").onTap { selected = true }
         "--scenario".into(),
         "night".into(),
     ];
-    let result = loom_tools::runner::shot::command_with_host(
-        &args,
-        |scenario, scale| {
-            assert_eq!(scenario.theme.as_deref(), Some("dark"));
-            assert_eq!(scale, 2.);
-            Host(&measured)
-        },
-        |surface, frame| {
+    let result = loom_tools::runner::shot::command_with_host(&args, |shot| {
+        assert_eq!(shot.scenario.theme.as_deref(), Some("dark"));
+        shot.capture(&mut Host(&measured), |surface, frame| {
+            assert_eq!(surface.scale, 2.);
             assert_eq!(frame.layout.layout.scale, 2.);
             assert!(frame.layout.theme.dark);
             assert!(!frame.display.layers.is_empty());
             assert!(measured.borrow().iter().any(|text| text == "after"));
             paint(surface, DisplayList::default(), &Display::default())
                 .map_err(|error| format!("{error:?}"))
-        },
-    );
+        })
+    });
     let wrote_png = output.is_file();
     fs::remove_dir_all(folder).unwrap();
     assert!(result.unwrap().contains("128×64"));

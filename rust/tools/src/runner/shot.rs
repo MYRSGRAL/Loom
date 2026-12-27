@@ -111,17 +111,32 @@ pub fn command(args: &[String]) -> Result<String, String> {
     command_using(args, capture_page)
 }
 
-pub fn command_with_host<H: TextHost>(
+pub fn command_with_host(
     args: &[String],
-    mut measure: impl FnMut(&Scenario, f64) -> H,
-    mut paint: impl FnMut(Surface, PageSnapshot<'_, '_>) -> Result<PictureLayer, String>,
+    mut capture: impl FnMut(HostedShot<'_>) -> Result<Snapshot, String>,
 ) -> Result<String, String> {
-    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-    const BACKING: f64 = 2.;
     command_using(args, |page, scenario| {
+        capture(HostedShot { page, scenario })
+    })
+}
+
+pub struct HostedShot<'a> {
+    page: &'a Prepared<'a>,
+    pub scenario: &'a Scenario,
+}
+
+impl HostedShot<'_> {
+    pub const BACKING: f64 = 2.;
+
+    pub fn capture(
+        self,
+        host: &mut impl TextHost,
+        paint: impl FnOnce(Surface, PageSnapshot<'_, '_>) -> Result<PictureLayer, String>,
+    ) -> Result<Snapshot, String> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let Self { page, scenario } = self;
         scenario.validate(&page.compiled, page.registry)?;
-        let mut host = measure(scenario, BACKING);
-        Screen::run_measured(page, scenario, &mut host, BACKING, |screen| {
+        Screen::run_measured(page, scenario, host, Self::BACKING, |screen| {
             for action in &scenario.actions {
                 screen.action(action)?;
             }
@@ -129,14 +144,14 @@ pub fn command_with_host<H: TextHost>(
             let surface = Surface {
                 width: size.width as f32,
                 height: size.height as f32,
-                scale: BACKING as f32,
+                scale: Self::BACKING as f32,
                 effects: true,
             };
             surface
                 .validate()
                 .map_err(|error| format!("invalid screenshot surface: {error:?}"))?;
             let grid = Grid {
-                backing: BACKING,
+                backing: Self::BACKING,
                 ..Grid::default()
             };
             let mut display = Display::default();
@@ -159,7 +174,7 @@ pub fn command_with_host<H: TextHost>(
             };
             snapshot(&paint(surface, frame)?)
         })
-    })
+    }
 }
 
 fn command_using(
@@ -290,7 +305,14 @@ fn command_using(
 
     let name = selected.unwrap_or("default");
     let scenario = render(name, dark)?;
-    let path = output_path(parsed.words[1])?;
+    let destination = parsed.words[1];
+    if matches!(
+        destination.rsplit(std::path::is_separator).next(),
+        Some("" | "." | "..")
+    ) {
+        return Err("the output path must name a file".into());
+    }
+    let path = output_path(destination)?;
     if path
         .canonicalize()
         .ok()
