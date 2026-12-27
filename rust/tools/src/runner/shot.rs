@@ -1,4 +1,4 @@
-use super::{Prepared, Screen, document, prepare};
+use super::{Prepared, Screen, prepare, registry};
 use crate::{
     Value,
     arguments::{Arguments, OPTIONS},
@@ -31,10 +31,36 @@ pub struct Snapshot {
 }
 
 pub fn capture(file: &Path, env: &Environment, scenario: &Scenario) -> Result<Snapshot, String> {
-    let source = fs::read_to_string(file).map_err(|error| error.to_string())?;
-    let (doc, libraries) = document(file, &source, env)?;
-    let page = prepare(doc, &libraries, env, Default::default())?;
+    let libraries = registry(file, env)?;
+    let page = prepare_capture(file, env, &libraries)?;
     capture_page(&page, scenario)
+}
+
+fn prepare_capture<'a>(
+    file: &Path,
+    env: &'a Environment,
+    libraries: &'a loom_compiler::libraries::Libraries,
+) -> Result<Prepared<'a>, String> {
+    let source = fs::read_to_string(file).map_err(|error| error.to_string())?;
+    let root = files::module_root(file);
+    let resolve = |name: &str, from: Option<&str>| env.resolve(root, name, from);
+    let options = loom_compiler::Options {
+        libraries,
+        trust: env.trust,
+        prelude: env.prelude.as_ref(),
+        resolver: Some(&resolve),
+        source_id: file.to_str(),
+        lints: false,
+        pixels: false,
+    };
+    let compiled = files::compile_file(source.trim_start_matches('\u{feff}'), &options, false)
+        .map_err(|error| error.to_string())?;
+    prepare(
+        compiled.document,
+        libraries,
+        env,
+        compiled.document_functions,
+    )
 }
 
 fn capture_page(page: &Prepared<'_>, scenario: &Scenario) -> Result<Snapshot, String> {
@@ -136,9 +162,8 @@ pub fn command(args: &[String]) -> Result<String, String> {
                 outputs.push((filename, render(scenario_name, dark)?));
             }
         }
-        let source = fs::read_to_string(&file).map_err(|error| error.to_string())?;
-        let (doc, libraries) = document(&file, &source, &configured.env)?;
-        let page = prepare(doc, &libraries, &configured.env, Default::default())?;
+        let libraries = registry(&file, &configured.env)?;
+        let page = prepare_capture(&file, &configured.env, &libraries)?;
         fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
         for (filename, _) in &outputs {
             let path = folder.join(filename);

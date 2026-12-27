@@ -25,11 +25,11 @@ pub fn handles(args: &[String]) -> bool {
                     | "contract-test"
                     | "ast"
                     | "diff"
+                    | "shot"
                     | "graph"
                     | "new"
                     | "drive"
                     | "bench"
-                    | "shot"
                     | "survey"
                     | "test"
                     | "skin-check"
@@ -149,14 +149,14 @@ pub fn run(args: &[String]) -> ExitCode {
         }
         [cmd, args @ ..] if cmd == "ast" => command_result(args, crate::runner::ast::command(args)),
         [cmd, args @ ..] if cmd == "diff" => command_result(args, crate::elements::command(args)),
+        [cmd, args @ ..] if cmd == "shot" => {
+            command_result(args, crate::runner::shot::command(args))
+        }
         [cmd, args @ ..] if cmd == "graph" => {
             command_result(args, crate::runner::graph::command(args))
         }
         [cmd, args @ ..] if cmd == "bench" => {
             command_result(args, crate::runner::bench::command(args))
-        }
-        [cmd, args @ ..] if cmd == "shot" => {
-            command_result(args, crate::runner::shot::command(args))
         }
         [cmd, args @ ..] if cmd == "new" => command_result(args, crate::scaffold::command(args)),
         [cmd, args @ ..] if cmd == "drive" || cmd == "survey" => match if cmd == "drive" {
