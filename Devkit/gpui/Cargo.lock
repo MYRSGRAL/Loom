@@ -3305,6 +3305,23 @@ name = "loom-charts"
 version = "0.1.0"
 
 [[package]]
+name = "loom-compiler"
+version = "0.1.0"
+dependencies = [
+ "loom-aseprite-import",
+ "loom-game",
+ "loom-numbers",
+ "loom-regex",
+ "loom-shader-program",
+ "loom-sorting",
+ "loom-strings",
+ "loom-svg",
+ "loom-tiled-import",
+ "loom-vectors",
+ "loom-wire-bytes",
+]
+
+[[package]]
 name = "loom-game"
 version = "0.1.0"
 dependencies = [
@@ -3348,6 +3365,7 @@ dependencies = [
  "log",
  "loom-bridge",
  "loom-render",
+ "loom-tools",
  "loom_media",
  "loom_wayland_window",
  "loom_win32_shell",
@@ -3542,6 +3560,20 @@ dependencies = [
 name = "loom-tiled-import"
 version = "0.1.0"
 dependencies = [
+ "loom-wire-bytes",
+]
+
+[[package]]
+name = "loom-tools"
+version = "0.1.0"
+dependencies = [
+ "loom-compiler",
+ "loom-numbers",
+ "loom-render",
+ "loom-runtime",
+ "loom-strings",
+ "loom-svg",
+ "loom-vectors",
  "loom-wire-bytes",
 ]
 

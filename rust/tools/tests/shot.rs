@@ -233,3 +233,80 @@ fn cli_normalizes_output_paths_before_writing() {
         assert!(reported.ends_with(actual.strip_prefix(&folder).unwrap()));
     }
 }
+
+#[test]
+fn hosted_shot_measures_the_final_scenario_at_capture_scale() {
+    use loom_render::{list::DisplayList, runtime::Display, software::paint};
+    use loom_runtime::layout::{
+        box_model::Size,
+        engine::TextAnswer,
+        page::{TextHost, TextItem},
+    };
+    use std::cell::RefCell;
+
+    struct Host<'a>(&'a RefCell<Vec<String>>);
+
+    impl TextHost for Host<'_> {
+        fn text(&mut self, item: TextItem<'_>, _: f64) -> TextAnswer {
+            self.0.borrow_mut().push(item.text.to_owned());
+            TextAnswer {
+                size: Size {
+                    width: 40.,
+                    height: 15.,
+                },
+                reusable: true,
+            }
+        }
+
+        fn image(&mut self, _: &str) -> Size {
+            Size::default()
+        }
+    }
+
+    let folder = std::env::temp_dir().join(format!("loom-shot-host-{}", std::process::id()));
+    fs::create_dir(&folder).unwrap();
+    let source = folder.join("host.loom");
+    let output = folder.join("capture.png");
+    fs::write(
+        &source,
+        r#"
+state selected = false
+Text(selected ? "after" : "before").id("caption").onTap { selected = true }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        folder.join("host.mock.json"),
+        r#"{"width": 64, "height": 32, "scenarios": {"night": {"theme": "dark", "actions": [{"tap": "caption"}]}}}"#,
+    )
+    .unwrap();
+
+    let measured = RefCell::new(Vec::new());
+    let args = [
+        source.display().to_string(),
+        output.display().to_string(),
+        "--scenario".into(),
+        "night".into(),
+    ];
+    let result = loom_tools::runner::shot::command_with_host(
+        &args,
+        |scenario, scale| {
+            assert_eq!(scenario.theme.as_deref(), Some("dark"));
+            assert_eq!(scale, 2.);
+            Host(&measured)
+        },
+        |surface, frame| {
+            assert_eq!(frame.layout.layout.scale, 2.);
+            assert!(frame.layout.theme.dark);
+            assert!(!frame.display.layers.is_empty());
+            assert!(measured.borrow().iter().any(|text| text == "after"));
+            paint(surface, DisplayList::default(), &Display::default())
+                .map_err(|error| format!("{error:?}"))
+        },
+    );
+    let wrote_png = output.is_file();
+    fs::remove_dir_all(folder).unwrap();
+    assert!(result.unwrap().contains("128×64"));
+    assert!(wrote_png);
+    assert!(measured.into_inner().iter().any(|text| text == "before"));
+}

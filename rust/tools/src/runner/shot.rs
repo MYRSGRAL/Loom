@@ -10,16 +10,17 @@ use crate::{
 use loom_render::{
     Frame,
     list::Surface,
+    picture_layer::PictureLayer,
     runtime::{Display, Grid},
     scene_drawing::SceneDrawing,
     software::{PaintError, paint},
 };
-use loom_runtime::display::Scene;
+use loom_runtime::{display::Scene, layout::page::TextHost, page::Snapshot as PageSnapshot};
 use std::{
     fs,
     io::{ErrorKind, Write},
     path::{Component, Path, PathBuf},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
 mod png;
@@ -64,7 +65,6 @@ fn prepare_capture<'a>(
 }
 
 fn capture_page(page: &Prepared<'_>, scenario: &Scenario) -> Result<Snapshot, String> {
-    const BACKING: f32 = 2.;
     scenario.validate(&page.compiled, page.registry)?;
     Screen::run(page, scenario, |screen| {
         for action in &scenario.actions {
@@ -79,11 +79,11 @@ fn capture_page(page: &Prepared<'_>, scenario: &Scenario) -> Result<Snapshot, St
         let surface = Surface {
             width: size.width as f32,
             height: size.height as f32,
-            scale: BACKING,
+            scale: 2.,
             effects: true,
         };
         let grid = Grid {
-            backing: f64::from(BACKING),
+            backing: f64::from(surface.scale),
             ..Grid::default()
         };
         let mut scene = Scene::default();
@@ -95,16 +95,77 @@ fn capture_page(page: &Prepared<'_>, scenario: &Scenario) -> Result<Snapshot, St
                 PaintError::Unsupported(feature) => format!("screenshot cannot draw {feature}"),
                 PaintError::Invalid(error) => format!("could not draw screenshot: {error:?}"),
             })?;
-        let area = image.area();
-        let width = (area.columns.end - area.columns.start) as u32;
-        let height = (area.rows.end - area.rows.start) as u32;
-        let png =
-            png::encode(width, height, image.bgra()).ok_or("could not encode screenshot PNG")?;
-        Ok(Snapshot { width, height, png })
+        snapshot(&image)
     })
 }
 
+fn snapshot(image: &PictureLayer) -> Result<Snapshot, String> {
+    let area = image.area();
+    let width = (area.columns.end - area.columns.start) as u32;
+    let height = (area.rows.end - area.rows.start) as u32;
+    let png = png::encode(width, height, image.bgra()).ok_or("could not encode screenshot PNG")?;
+    Ok(Snapshot { width, height, png })
+}
+
 pub fn command(args: &[String]) -> Result<String, String> {
+    command_using(args, capture_page)
+}
+
+pub fn command_with_host<H: TextHost>(
+    args: &[String],
+    mut measure: impl FnMut(&Scenario, f64) -> H,
+    mut paint: impl FnMut(Surface, PageSnapshot<'_, '_>) -> Result<PictureLayer, String>,
+) -> Result<String, String> {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    const BACKING: f64 = 2.;
+    command_using(args, |page, scenario| {
+        scenario.validate(&page.compiled, page.registry)?;
+        let mut host = measure(scenario, BACKING);
+        Screen::run_measured(page, scenario, &mut host, BACKING, |screen| {
+            for action in &scenario.actions {
+                screen.action(action)?;
+            }
+            let size = screen.viewport.size;
+            let surface = Surface {
+                width: size.width as f32,
+                height: size.height as f32,
+                scale: BACKING as f32,
+                effects: true,
+            };
+            surface
+                .validate()
+                .map_err(|error| format!("invalid screenshot surface: {error:?}"))?;
+            let grid = Grid {
+                backing: BACKING,
+                ..Grid::default()
+            };
+            let mut display = Display::default();
+            screen.draw_at(grid, &mut display);
+            if !display.is_complete() {
+                return Err("could not prepare complete screenshot display".into());
+            }
+            let session_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let frame = PageSnapshot {
+                session_id,
+                seconds: screen.seconds(),
+                moves_on: false,
+                pager_turns: &[],
+                resources: 0,
+                revision: screen.runtime.revision(),
+                session: &screen.runtime,
+                layout: &screen.viewport.page,
+                display: &display,
+                access: &[],
+            };
+            snapshot(&paint(surface, frame)?)
+        })
+    })
+}
+
+fn command_using(
+    args: &[String],
+    mut capture: impl FnMut(&Prepared<'_>, &Scenario) -> Result<Snapshot, String>,
+) -> Result<String, String> {
     let mut options = OPTIONS.to_vec();
     options.extend(["--scenario", "--all"]);
     let parsed = Arguments::parse("shot", args, &options, &["--dark", "--rtl"])?;
@@ -200,7 +261,7 @@ pub fn command(args: &[String]) -> Result<String, String> {
             }
         }
         for (filename, scenario, _) in &outputs {
-            fs::write(stage.0.join(filename), capture_page(&page, scenario)?.png)
+            fs::write(stage.0.join(filename), capture(&page, scenario)?.png)
                 .map_err(|error| format!("{filename}: {error}"))?;
         }
         let mut written = Vec::new();
@@ -238,7 +299,9 @@ pub fn command(args: &[String]) -> Result<String, String> {
     {
         return Err("the output path would overwrite the input source".into());
     }
-    let shot = capture(&file, &configured.env, &scenario)?;
+    let libraries = registry(&file, &configured.env)?;
+    let page = prepare_capture(&file, &configured.env, &libraries)?;
+    let shot = capture(&page, &scenario)?;
     save(&path, &shot.png)?;
     let theme = scenario.theme.as_deref().unwrap_or("light");
     if parsed.json {

@@ -46,6 +46,13 @@ pub fn handles(args: &[String]) -> bool {
 }
 
 pub fn run(args: &[String]) -> ExitCode {
+    run_with_shot(args, crate::runner::shot::command)
+}
+
+pub fn run_with_shot(
+    args: &[String],
+    shot: impl FnOnce(&[String]) -> Result<String, String>,
+) -> ExitCode {
     if args.first().is_some_and(|s| s == "drive") && args.iter().any(|a| a == "--mcp") {
         let result = (|| {
             let options = crate::arguments::Arguments::parse(
@@ -158,9 +165,7 @@ pub fn run(args: &[String]) -> ExitCode {
         }
         [cmd, args @ ..] if cmd == "ast" => command_result(args, crate::runner::ast::command(args)),
         [cmd, args @ ..] if cmd == "diff" => command_result(args, crate::elements::command(args)),
-        [cmd, args @ ..] if cmd == "shot" => {
-            command_result(args, crate::runner::shot::command(args))
-        }
+        [cmd, args @ ..] if cmd == "shot" => command_result(args, shot(args)),
         [cmd, args @ ..] if cmd == "graph" => {
             command_result(args, crate::runner::graph::command(args))
         }
