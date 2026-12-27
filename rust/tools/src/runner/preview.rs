@@ -3,6 +3,7 @@ use super::{
     drive::{bounds, everything, validation::validate},
     prepare, sites,
 };
+use crate::process_clock::process_cpu_time;
 use crate::{
     budget::Budget,
     fixture,
@@ -13,7 +14,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     fs,
     path::Path,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 const FRAME_LIMIT_MS: f64 = 500.;
@@ -215,19 +216,6 @@ impl<'a> Page<'a> {
         })?;
         values.sort_by_key(|(key, _)| *key);
         Ok((values, scrolled))
-    }
-}
-
-fn process_cpu_time() -> Option<Duration> {
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    {
-        cpu_time::ProcessTime::try_now()
-            .ok()
-            .map(|time| time.as_duration())
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-    {
-        None
     }
 }
 
