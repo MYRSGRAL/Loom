@@ -233,6 +233,7 @@ fn solids(clip: Option<Frame>, boxes: impl ExactSizeIterator<Item = (Frame, u32)
 }
 
 struct Batch<'a> {
+    scene_content: bool,
     runtime: Option<RuntimeFrame<'a>>,
     list: DisplayList<'a>,
     effects: bool,
@@ -245,6 +246,7 @@ struct Batch<'a> {
 impl<'a> Batch<'a> {
     fn new(list: DisplayList<'a>, effects: bool) -> Self {
         Self {
+            scene_content: false,
             runtime: None,
             list,
             effects,

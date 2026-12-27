@@ -36,6 +36,24 @@ fn clusters(cache: &mut Paragraphs, text: &str, spans: &[Span<'_>]) -> Result<Ve
     for span in spans {
         let part = span.bytes.slice(text.as_bytes()).ok_or(Error::Index)?;
         let part = std::str::from_utf8(part).map_err(|_| Error::Index)?;
+        if let Some(advance) = span.attachment {
+            utf16 += part.encode_utf16().count() as u32;
+            while ends.peek().is_some_and(|&n| n < utf16) {
+                ends.next();
+            }
+            if !part.is_empty() {
+                result.push(Cluster {
+                    end: span.bytes.start + span.bytes.count,
+                    advance: advance.into(),
+                    hard: false,
+                    whitespace: false,
+                    blank: false,
+                    tab: false,
+                    allowed: ends.peek() == Some(&utf16),
+                });
+            }
+            continue;
+        }
         let shaped = cache.clusters(part, span.face, span.kern, true)?;
         let mut chars = part.char_indices();
         let mut offset = 0;
@@ -222,6 +240,9 @@ pub(super) fn shape(
     cache: &mut Paragraphs,
     request: &loom_render::page_text::TextRequest<'_>,
     output: &mut loom_render::page_text::TextOutput<'_>,
+    theme: &mut loom_render::runtime::Theme,
+    resolve: impl FnOnce(&mut loom_render::page_images::PageImages) -> Result<(), Error>,
+    missing: impl FnMut(&str, &str) -> Result<(), Error>,
 ) -> Result<resources::ShapedText, Error> {
     use super::{desktop_text, face};
     use loom_render::text::{FirstLineIndent, LineGrid, Value};
@@ -230,7 +251,50 @@ pub(super) fn shape(
         start: 0,
         count: request.text.len().try_into().map_err(|_| Error::Limit)?,
     };
-    let spans = desktop_text::spans(request, font, bytes)?;
+    let mut inline = Vec::new();
+    let mut spans = desktop_text::spans(request, font, bytes, theme, &mut inline, missing)?;
+    let mut marks = Vec::new();
+    if !inline.is_empty() {
+        let (indices, requests): (Vec<_>, Vec<_>) = inline
+            .into_iter()
+            .map(|item| ((item.span, item.emoji), item.request))
+            .unzip();
+        let assets = loom_render::page_images::PageImages::resolve_inline(requests, resolve)?;
+        if assets.len() != indices.len() {
+            return Err(Error::Index);
+        }
+        for ((index, emoji), asset) in indices.into_iter().zip(assets) {
+            let span = &mut spans[index];
+            let piece = std::str::from_utf8(
+                span.bytes
+                    .slice(request.text.as_bytes())
+                    .ok_or(Error::Index)?,
+            )
+            .map_err(|_| Error::Index)?;
+            let mut natural = || -> Result<f32, Error> {
+                Ok(cache
+                    .clusters(piece, span.face, span.kern, true)?
+                    .iter()
+                    .map(|c| c.advance)
+                    .sum())
+            };
+            let width = match &asset {
+                Some(asset) if !emoji => asset.size.width as f32,
+                _ => natural()?,
+            };
+            span.attachment = Some(width);
+            if let Some(asset) = asset {
+                marks.push(loom_render::inline::Mark {
+                    bytes: span.bytes,
+                    image: Some(asset.handle),
+                    height: (!emoji).then_some(asset.size.height),
+                    tint: asset.tint,
+                    emoji,
+                    shown: if span.face.color & 255 == 0 { 0. } else { 1. },
+                });
+            }
+        }
+    }
     let mut limit = 0;
     let mut cut = Cut::End;
     let mut fixed = None;
@@ -286,15 +350,28 @@ pub(super) fn shape(
     );
     let block = resources::ShapedText::prepare(&request.text, font, &spans, &rows)?;
     let mut widths = Vec::new();
-    block
-        .layout(
-            &mut widths,
-            request.inner.width,
-            grid,
-            FirstLineIndent::new(0., request.inner.width, false),
-            false,
-        )?
-        .paint(request, output)?;
+    let measured = block.layout(
+        &mut widths,
+        request.inner.width,
+        grid,
+        FirstLineIndent::new(0., request.inner.width, false),
+        false,
+    )?;
+    if !marks.is_empty() {
+        let mut bands = Vec::new();
+        measured.bands(
+            measured.origin(request),
+            request.alignment,
+            request.natural,
+            &mut bands,
+        )?;
+        let mut pictures = Vec::new();
+        block.inline_pictures(&marks, &bands, &mut pictures)?;
+        for picture in pictures {
+            output.attachment(picture)?;
+        }
+    }
+    measured.paint(request, output)?;
     Ok(block)
 }
 

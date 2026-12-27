@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from first_causes import write_causes
 from pixels import capture, compare
 
 
@@ -39,6 +40,22 @@ class PixelComparison(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "renderer failed"):
                 with capture(command, 5, os.environ, source) as output:
                     self.assertEqual(output.read(), b"")
+
+    def test_first_cause_counts_a_recorded_page_once(self):
+        missing = dict(status="unavailable", error='Error: "frame 2: picture peer:1: Resource"')
+        difference = dict(status="different", step=4, x=1, y=0)
+        rows = [
+            {"page": "pane", "bundle": "0", "status": "different", "1": difference, "2": missing},
+            {"page": "list", "bundle": "1", "status": "unavailable", "1": missing, "2": missing},
+            {"page": "record failure", "recorded": False, "status": "unavailable"},
+            {"page": "same", "status": "equal"},
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / "causes.tsv"
+            write_causes(rows, output)
+            self.assertEqual(output.read_text().splitlines(), [
+                "cause\tpages\texamples", "named picture (peer:)\t2\tlist | pane",
+            ])
 
     def test_incomplete_and_mislabeled_captures(self):
         shot = frame(0, 1, 2, 1, bytes(8))

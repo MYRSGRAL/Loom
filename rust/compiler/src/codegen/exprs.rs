@@ -65,16 +65,23 @@ fn conversion_hint(name: &str) -> &'static str {
 
 impl Codegen<'_> {
     pub(super) fn prop_value(&mut self, e: &Ast, scope: &Scope) -> Result<PropValue> {
+        if let Some(value) = self.folded_property(e, scope)? {
+            return Ok(value);
+        }
+        Ok(PropValue::Expr(self.expr_ref(e, scope)?))
+    }
+
+    pub(super) fn folded_property(&mut self, e: &Ast, scope: &Scope) -> Result<Option<PropValue>> {
         self.check_pixel_value(e, scope)?;
         let count = self.exprs.len();
         let mut code = Vec::new();
         if let Some(value) = self.constant_into(e, scope, &mut code)? {
-            return Ok(PropValue::Constant(value));
+            return Ok(Some(PropValue::Constant(value)));
         }
         if !self.fold_exceeded && self.exprs.len() == count && code.len() <= CODE_LIMIT {
-            return Ok(PropValue::Expr(self.intern(code)));
+            return Ok(Some(PropValue::Expr(self.intern(code))));
         }
-        Ok(PropValue::Expr(self.expr_ref(e, scope)?))
+        Ok(None)
     }
 
     pub(super) fn expr_ref(&mut self, e: &Ast, scope: &Scope) -> Result<i32> {

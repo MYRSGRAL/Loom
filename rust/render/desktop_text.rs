@@ -4,7 +4,7 @@ use loom_render::text::{Value, for_each_run};
 
 pub(super) fn weight(name: &str) -> Option<f32> {
     Some(match name {
-        "ultraLight" => 100.,
+        "ultraLight" | "ultralight" => 100.,
         "thin" => 200.,
         "light" => 300.,
         "regular" => 400.,
@@ -17,15 +17,63 @@ pub(super) fn weight(name: &str) -> Option<f32> {
     })
 }
 
+pub(super) fn monospaced() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "Consolas"
+    } else if cfg!(target_os = "macos") {
+        ".AppleSystemUIFontMonospaced"
+    } else {
+        "DejaVu Sans Mono"
+    }
+}
+
+fn named(value: Value, values: loom_render::text::Values<'_>) -> Result<&str, Error> {
+    match value {
+        Value::String(id) => values.string(id).map_err(|_| Error::Index),
+        _ => Ok(""),
+    }
+}
+
+pub(super) struct Inline {
+    pub span: usize,
+    pub emoji: bool,
+    pub request: loom_render::page_paint::ImageRequest<'static>,
+}
+
 pub(super) fn spans<'a>(
     request: &TextRequest<'a>,
     base: resources::Face<'a>,
     whole: TableRange,
+    theme: &mut loom_render::runtime::Theme,
+    inline: &mut Vec<Inline>,
+    mut missing: impl FnMut(&str, &str) -> Result<(), Error>,
 ) -> Result<Vec<resources::Span<'a>>, Error> {
     let values = request.values;
     let mut result = Vec::new();
+    let prop = |key| {
+        request
+            .properties
+            .iter()
+            .rev()
+            .find(|p| p.key == key && p.action.is_none())
+            .map_or(Value::Null, |p| p.value)
+    };
+    let base_kern = values
+        .double(prop(271))
+        .filter(|x| x.is_finite())
+        .unwrap_or(0.)
+        .clamp(-100., 100.) as f32;
     let mut append = |range: TableRange, attrs| {
         let mut face = base;
+        let mut kern = base_kern;
+        let mut ink = "";
+        let mut link = false;
+        let mut mono = false;
+        let mut rounded = false;
+        let mut code = false;
+        let mut name = "";
+        let mut size = None;
+        let (mut image, mut emoji) = ("", "");
         match attrs {
             Value::Null | Value::String(_) => {}
             Value::Record(id) => {
@@ -36,6 +84,29 @@ pub(super) fn spans<'a>(
                     }
                     match values.string(key).map_err(|_| Error::Index)? {
                         "text" => {}
+                        "image" => image = named(value, values)?,
+                        "emoji" => emoji = named(value, values)?,
+                        "name" => name = named(value, values)?,
+                        "kern" => {
+                            if let Some(n) = values.double(value).filter(|n| n.is_finite()) {
+                                kern = n.clamp(-100., 100.) as f32;
+                            }
+                        }
+                        "size" => {
+                            size = values
+                                .double(value)
+                                .filter(|n| n.is_finite())
+                                .map(|n| n.clamp(1., 200.) as f32)
+                        }
+                        "mono" => mono = values.truth(value).map_err(|_| Error::Index)?,
+                        "rounded" => rounded = values.truth(value).map_err(|_| Error::Index)?,
+                        "code" => code = values.truth(value).map_err(|_| Error::Index)?,
+                        "color" => ink = named(value, values)?,
+                        "link" => link = !named(value, values)?.is_empty(),
+                        "spoiler" if values.truth(value).map_err(|_| Error::Index)? => {
+                            missing("span", "spoiler")?;
+                            face.color &= 0xffffff00;
+                        }
                         "weight" => {
                             let Value::String(id) = value else {
                                 return Err(Error::Resource);
@@ -52,17 +123,92 @@ pub(super) fn spans<'a>(
                                 };
                             }
                         }
-                        _ => return Err(Error::Resource),
+                        attr => missing("span", attr)?,
                     }
                 }
             }
             _ => return Err(Error::Resource),
         }
+        if mono {
+            face.family = monospaced();
+            face.flags &= !8;
+        }
+        if !name.is_empty() && name.len() <= 128 {
+            face.family = name;
+        }
+        if rounded {
+            face.family = if cfg!(target_os = "macos") {
+                ".AppleSystemUIFontRounded"
+            } else {
+                ".SystemUIFont"
+            };
+        }
+        face.size = size.unwrap_or_else(|| {
+            if code {
+                (face.size - 1.).max(1.)
+            } else {
+                face.size
+            }
+        });
+        let hidden = face.color & 255 == 0;
+        if !ink.is_empty() || link {
+            if ink.is_empty() {
+                if let Value::Record(id) = prop(67) {
+                    let (keys, fields) = values.record(id).map_err(|_| Error::Index)?;
+                    for (&k, &v) in keys.iter().zip(fields) {
+                        if values.string(k).map_err(|_| Error::Index)? == "linkColor" {
+                            ink = named(v, values)?;
+                        }
+                    }
+                }
+                if ink.is_empty() {
+                    ink = "link";
+                }
+            }
+            let color = theme.ink(ink, true);
+            face.color = loom_render::runtime::packed(
+                theme.color(color, if link { "accent" } else { "text" }),
+                1.,
+            );
+            if hidden {
+                face.color &= 0xffffff00;
+            }
+        }
+        if !image.is_empty() || !emoji.is_empty() {
+            let is_emoji = image.is_empty();
+            let points = f64::from(face.size);
+            inline.push(Inline {
+                span: result.len(),
+                emoji: is_emoji,
+                request: loom_render::page_paint::ImageRequest {
+                    identity: request.identity,
+                    name: (if is_emoji { emoji } else { image }).to_owned().into(),
+                    shape: loom_render::list::BoxShape {
+                        frame: loom_render::Frame {
+                            width: points,
+                            height: points,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    placement: Default::default(),
+                    sampling: Default::default(),
+                    mode: "fit".into(),
+                    tint_rgba: None,
+                    accent_rgba: face.color,
+                    current_rgba: face.color,
+                    tint: Value::Null,
+                    symbol: Value::Null,
+                    grayscale: false,
+                    original_colors: is_emoji,
+                },
+            });
+        }
         result.push(resources::Span {
             bytes: range,
             face,
             gap: 0.,
-            kern: 0.,
+            kern,
             attachment: None,
         });
         Ok(())

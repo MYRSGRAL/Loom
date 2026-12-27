@@ -9,6 +9,9 @@ extern Answer loom_ca_open(void) __attribute__((weak_import));
 extern uint32_t loom_ca_present(uint64_t,uint64_t,double,uintptr_t,Sink) __attribute__((weak_import));
 extern bool loom_bridge_free(uint64_t) __attribute__((weak_import));
 
+typedef struct { double scale, x, y; } Placement;
+extern Placement loom_ca_path_fit(double,double,double,double,double,double) __attribute__((weak_import));
+
 typedef struct { size_t width, height; double center[4]; uint32_t sliced; } BitmapInfo;
 extern BitmapInfo loom_ca_bitmap_info(uint64_t,uint64_t,uint32_t) __attribute__((weak_import));
 extern bool loom_picture_read(uint64_t,uint8_t *,size_t) __attribute__((weak_import));
@@ -57,6 +60,7 @@ static BOOL beganFrame;
     NSMutableDictionary<NSNumber *,CALayer *> *_layers;
     NSMutableDictionary<NSNumber *,CALayer *> *_prepared;
     NSString *_fallbackReason;
+    NSMutableSet<NSString *> *_missingPictures;
 }
 
 + (void)performFrame:(void (NS_NOESCAPE ^)(void))updates {
@@ -79,6 +83,7 @@ static BOOL beganFrame;
         _root = root;
         _layers = [NSMutableDictionary new];
         _prepared = [NSMutableDictionary new];
+        _missingPictures = [NSMutableSet new];
     }
     return self;
 }
@@ -88,6 +93,20 @@ static BOOL beganFrame;
 }
 
 - (NSString *)fallbackReason { return _fallbackReason; }
+
+static bool missingPicture(LoomMacDisplay *display, NSNumber *key, NSString *name, BOOL mask) {
+    NSString *reason = [NSString stringWithFormat:@"Missing %@ %@", mask ? @"picture mask" : @"picture", name];
+    if (display.requiresResolvedPictures) {
+        display->_fallbackReason = reason;
+        return false;
+    }
+    if (![display->_missingPictures containsObject:reason]) {
+        [display->_missingPictures addObject:reason];
+        NSLog(@"%@", reason);
+    }
+    display->_prepared[key] = CALayer.layer;
+    return true;
+}
 
 static bool apply(uintptr_t context, uint32_t event, uint64_t identifier, uint64_t identity, uint32_t instance,
                   const LayerStyle *s, const uint8_t *bytes, size_t length, const uint64_t *children, size_t count) {
@@ -102,15 +121,17 @@ static bool apply(uintptr_t context, uint32_t event, uint64_t identifier, uint64
                 CALayer *image = decodedLayer(handle,s->kind == 18 ? display->_presentingPage : 0,(uint32_t)s->args[0]);
                 if (image) { display->_prepared[key] = image; return true; }
                 if (s->kind == 18) {
-                    display->_fallbackReason = [NSString stringWithFormat:@"Missing decoded mask %@ for instance %u",name,instance];
-                    return false;
+                    return missingPicture(display,key,name,YES);
                 }
             }
             if (s->kind < LoomMacResourceText || s->kind > LoomMacResourceControl) return true;
             if (s->kind == LoomMacResourceText && s->args[2]) return true;
             NSString *name = [[NSString alloc] initWithBytes:bytes length:length encoding:NSUTF8StringEncoding];
             CALayer *content = display.resourceLayer ? display.resourceLayer(s->kind,identity,instance,name,frame) : nil;
-            if (!content && s->kind == LoomMacResourcePicture && !length) content = CALayer.layer;
+            if (!content && s->kind == LoomMacResourcePicture) {
+                if (length) return missingPicture(display,key,name,NO);
+                content = CALayer.layer;
+            }
             if (content) display->_prepared[key] = content;
             if (!content && s->kind != LoomMacResourceText) {
                 display->_fallbackReason = [NSString stringWithFormat:@"Missing Mac resource %u for instance %u (%@)",s->kind,instance,name];
@@ -147,12 +168,12 @@ static bool apply(uintptr_t context, uint32_t event, uint64_t identifier, uint64
     }
     CALayer *layer = display->_layers[key];
     if (!layer) {
-        layer = (s->kind == 1 || s->kind == 2) ? CAShapeLayer.layer : CALayer.layer;
+        layer = (s->kind == 1 || s->kind == 2 || s->kind == 20) ? CAShapeLayer.layer : CALayer.layer;
         if (s->kind >= 15 && s->kind <= 17) layer = CAGradientLayer.layer;
         layer.anchorPoint = CGPointZero;
         display->_layers[key] = layer;
     }
-    BOOL group = (s->kind >= 4 && s->kind <= 8) || s->kind == 14 || s->kind == 18 || s->kind == 19;
+    BOOL group = (s->kind >= 4 && s->kind <= 8) || s->kind == 14 || s->kind == 18 || s->kind == 19 || s->kind == 21;
     CGRect bounds = (CGRect){group ? frame.origin : CGPointZero,frame.size};
     layer.bounds = bounds;
     layer.position = frame.origin;
@@ -224,6 +245,48 @@ static bool apply(uintptr_t context, uint32_t event, uint64_t identifier, uint64
                 gradient.cornerRadius = 0;
                 gradient.mask = mask;
             }
+            break;
+        }
+        case 20: case 21: {
+            const double (*rows)[7] = (const double (*)[7])bytes;
+            CGMutablePathRef path = CGPathCreateMutable();
+            NSMutableArray *dash = nil;
+            for (size_t i = 0; i < length / sizeof(*rows); ++i) {
+                const double *p = rows[i];
+                switch ((unsigned)p[0]) {
+                    case 0: CGPathMoveToPoint(path,NULL,p[1],p[2]); break;
+                    case 1: CGPathAddLineToPoint(path,NULL,p[1],p[2]); break;
+                    case 2: CGPathAddQuadCurveToPoint(path,NULL,p[1],p[2],p[3],p[4]); break;
+                    case 3: CGPathAddCurveToPoint(path,NULL,p[1],p[2],p[3],p[4],p[5],p[6]); break;
+                    case 4: CGPathCloseSubpath(path); break;
+                    case 5: if (!dash) dash = [NSMutableArray new]; [dash addObject:@(p[1])]; break;
+                }
+            }
+            CAShapeLayer *shape = (CAShapeLayer *)layer;
+            if (s->kind == 21) {
+                shape = (CAShapeLayer *)layer.mask ?: CAShapeLayer.layer;
+                shape.frame = bounds;
+                layer.mask = shape;
+            }
+            if ((s->flags & 1) && !CGPathIsEmpty(path)) {
+                CGRect box = CGPathGetPathBoundingBox(path);
+                Placement p = loom_ca_path_fit(box.origin.x,box.origin.y,box.size.width,box.size.height,bounds.size.width,bounds.size.height);
+                CGAffineTransform fit = CGAffineTransformMake(p.scale,0,0,p.scale,p.x,p.y);
+                CGPathRef fitted = CGPathCreateCopyByTransformingPath(path,&fit);
+                shape.path = fitted;
+                CGPathRelease(fitted);
+            } else shape.path = path;
+            CGPathRelease(path);
+            shape.fillRule = s->flags & 2 ? kCAFillRuleEvenOdd : kCAFillRuleNonZero;
+            shape.fillColor = s->flags & 4 ? color : NULL;
+            shape.strokeColor = s->flags & 8 ? [NSColor colorWithSRGBRed:s->radii[0] green:s->radii[1] blue:s->radii[2] alpha:s->radii[3]].CGColor : NULL;
+            shape.lineWidth = s->args[0];
+            shape.strokeStart = s->args[1];
+            shape.strokeEnd = s->args[2];
+            shape.lineDashPhase = s->args[3];
+            shape.lineDashPattern = dash;
+            shape.lineCap = @[kCALineCapButt,kCALineCapRound,kCALineCapSquare][(s->flags >> 4) & 3];
+            shape.lineJoin = @[kCALineJoinMiter,kCALineJoinRound,kCALineJoinBevel][(s->flags >> 6) & 3];
             break;
         }
         case 19: {

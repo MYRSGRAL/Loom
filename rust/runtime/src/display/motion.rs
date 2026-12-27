@@ -138,6 +138,7 @@ pub struct Shown {
     pub line_width: Option<f64>,
     pub phase: Option<f64>,
     pub shadow_opacity: Option<f64>,
+    pub rect_mask: Option<Frame>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -478,7 +479,7 @@ fn play(playing: &Playing, traits: &Traits, shown: &mut Shown, theme: &Theme, bl
     let has_shadow = shown.shadow.is_some();
     let sees = |channel| traits.sees(channel, has_shadow);
     let has_colors = playing.has_colors(traits.is_shape);
-    if !has_colors && !playing.has(sees) {
+    if shown.rect_mask.is_none() && !has_colors && !playing.has(sees) {
         return false;
     }
     let sample = |channel| if sees(channel) { playing.value(channel, progress) } else { None };
@@ -698,6 +699,7 @@ impl PageLayout {
         let mut is_scrubbed = false;
         if let Some(playing) = &motion.playing {
             let progress = motions.scrub.or_else(|| playing.progress(now));
+            shown.rect_mask = playing.rect_mask(progress);
             let has_shadow = shown.shadow.is_some();
             if let Some(progress) = progress
                 && play(playing, &traits, &mut shown, theme, blur_limit, progress)
@@ -714,7 +716,7 @@ impl PageLayout {
         if motion.settling.is_some() {
             wake = Some(FRAME);
         }
-        (wake.is_some() || is_scrubbed).then_some((shown, wake))
+        (wake.is_some() || is_scrubbed || shown.rect_mask.is_some()).then_some((shown, wake))
     }
 
     pub(crate) fn begin_motion(&mut self, size: [f64; 2]) {

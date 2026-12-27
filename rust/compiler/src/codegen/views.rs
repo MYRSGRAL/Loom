@@ -143,15 +143,15 @@ fn slots_for(children: &[View], scope: &Scope, loc: Location) -> Result<Componen
         if bindings.contains_key(name) {
             return Err(error(format!("duplicate slot {name}"), Some(*l)));
         }
-        bindings.insert(name.clone(), SlotBinding { parameters, body: body.clone() });
+        bindings.insert(name.clone(), SlotBinding { parameters, body: body.clone(), loc: *l, implicit: false });
     }
-    let unused: BTreeSet<String> = bindings.keys().cloned().collect();
     if !content.is_empty() {
         if bindings.contains_key("content") {
             return Err(error("use either trailing content or an explicit content slot", Some(loc)));
         }
-        bindings.insert("content".into(), SlotBinding { parameters: vec![], body: content });
+        bindings.insert("content".into(), SlotBinding { parameters: vec![], body: content, loc, implicit: true });
     }
+    let unused: BTreeSet<String> = bindings.keys().cloned().collect();
     Ok(ComponentSlots { scope: scope.clone(), bindings, unused: unused.into() })
 }
 
@@ -446,6 +446,8 @@ impl Codegen<'_> {
                 }
                 let condition = if let Some(code) = prepared {
                     PropValue::Expr(self.intern(code))
+                } else if let Some(value) = self.folded_property(cond, scope)? {
+                    value
                 } else {
                     self.prop_value(cond, scope)?
                 };
@@ -1146,11 +1148,20 @@ impl Codegen<'_> {
         if let (Some(notes), Some(user)) = (&mut self.notes, user) {
             notes.user = user;
         }
-        if let Some(slots) = inner.slots_in_scope()
-            && let Some(name) =
-                slots.unused.borrow().iter().find(|name| self.unrolling == 0 || !declares_slot(name, &comp.body))
-        {
-            return Err(error(format!("unknown slot {name} for {}", comp.name), Some(loc)));
+        if let Some(slots) = inner.0.component_slots.borrow().as_ref() {
+            let unused = slots.unused.borrow();
+            for name in unused.iter() {
+                let binding = &slots.bindings[name];
+                if !binding.implicit && (self.unrolling == 0 || !declares_slot(name, &comp.body)) {
+                    return Err(error(format!("unknown slot {name} for {}", comp.name), Some(binding.loc)));
+                }
+            }
+            if unused.contains("content") && slots.bindings.get("content").is_some_and(|b|
+                b.implicit && b.body.iter().any(|v| !matches!(v, View::Content)))
+                && !declares_slot("content", &comp.body)
+            {
+                self.report_input(format!("{} has no `content`, so the views in this {{ … }} are never shown. Write content in {} where they belong, or fill one of its slots with slot name {{ … }}", comp.name, comp.name), loc, scope, true);
+            }
         }
         if !modifiers.is_empty() {
             for m in modifiers {

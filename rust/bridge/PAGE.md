@@ -16,6 +16,8 @@ An opening packet is the list [surface, measurements, bindings, slots]. The surf
 
 Open, requirements discovery and environment refresh accept an optional final record of host theme overrides. Each key names a token and each value is an sRGB list [red, green, blue, alpha] in 0…1. The runtime resolves the remaining tokens from the surface appearance. Send the complete set of overrides on each environment refresh, and supply the same palette to hosted child pages.
 
+For sources that already have a current value when the host opens a page, the opening slots list also accepts ["source", name, arguments, value]. Supply the same values during requirements discovery. They publish through the source and its change handler during opening, including subscriptions whose arguments depend on an earlier delivery. The opening frame still reports each subscription and its generation. Subsequent updates arrive as source events.
+
 Measurements come from the host in one batch. A text entry is [0, instance, text, lineLimit, offeredWidth, measuredWidth, measuredHeight, reusable]. An image entry is [1, name, width, height]. Missing required measurements refuse the frame. Advance the resource revision when resource measurements change.
 
 A step packet is [surface, measurements, events, scrolls]. Each scroll is [instance, distance]. Event lists are [0, slot, newValue], [1, handlerName, arguments], [2, time], [3, instance, property, arguments], [4, slot, generation, sourceValue], [5, request, branch, success, replyValue] or [6, instance, fromRow, toRow]. An idle tick accepts the four-byte magic LPI0 followed by binary64 time.

@@ -142,6 +142,8 @@ pub struct PageLayout {
     pub(crate) reaches: Vec<[f32; 4]>,
     pub(crate) effects: EffectTable,
     pub(crate) movers: Movers,
+    pub(crate) row_flights: Vec<crate::display::RowFlight>,
+    pub(crate) matching: crate::display::Matches,
     pub(crate) entrances: crate::display::Entrances,
     pub(crate) pinned: Vec<(u32, Vec<super::window::PinnedRow>)>,
     pub structural_animation: f64,
@@ -191,6 +193,8 @@ impl Default for PageLayout {
             reaches: Vec::new(),
             effects: EffectTable::default(),
             movers: Movers::default(),
+            row_flights: Vec::new(),
+            matching: Default::default(),
             entrances: Default::default(),
             pinned: Vec::new(),
             structural_animation: 0.0,
@@ -888,6 +892,8 @@ impl PageLayout {
             self.poses.remove(&e);
             self.effects.remove(&e);
             self.movers.forget(e);
+            self.row_flights.retain(|row| row.element() != e);
+            self.matching.forget(e);
             self.entrances.forget(e);
             self.layout.legends.remove(&e);
             self.layout.tree.remove(e);
@@ -930,6 +936,9 @@ impl PageLayout {
         let kind = tree.n(e).kind;
         let next = describe(session, &mut self.theme, kind, props, &self.limits)?;
         let transition = next.transition.map(|id| session.values().string(id)).transpose()?.unwrap_or("");
+        let matched = props.iter().rev().find(|p| p.key == 73 && p.action.is_none());
+        let id = match matched.map(|p| p.value) { Some(Value::String(id)) => session.values().string(id)?, _ => "" };
+        self.matching.name(e, id);
         self.entrances.style(e, transition);
         if std::mem::take(&mut self.bound[e as usize].new_for_drawing) {
             if let (Some(index), Some(parent)) = (instance.row_index, instance.parent)

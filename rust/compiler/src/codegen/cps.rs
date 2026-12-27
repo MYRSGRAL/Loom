@@ -4,7 +4,7 @@ use crate::{
 
 use super::{Codegen, CpsContext, CpsWorkItem, MAX_LOCALS, Result, Scope, error};
 use crate::libraries::FunctionKind;
-use crate::syntax::{Expr as Ast, Location, LoomType, Stmt};
+use crate::syntax::{Expr as Ast, Location, LoomType, Stmt, contains_await};
 
 const MAX_GENERATED_ACTIONS: usize = 4096;
 
@@ -37,19 +37,6 @@ fn stmt_needs_cps(s: &Stmt) -> bool {
             contains_await(delay) || key.as_ref().is_some_and(contains_await) || needs_cps(body)
         }
         Stmt::Toggle(..) | Stmt::CancelTimer(..) => false,
-    }
-}
-
-pub(super) fn contains_await(e: &Ast) -> bool {
-    match e {
-        Ast::Await { .. } => true,
-        Ast::Literal(_) | Ast::Ident(..) | Ast::Binding(..) | Ast::EnumCase(_) => false,
-        Ast::Interpolation(parts) | Ast::List(parts) => parts.iter().any(contains_await),
-        Ast::Record(fields) => fields.iter().any(|f| contains_await(&f.1)),
-        Ast::Unary(_, x) | Ast::Field(x, _, _) | Ast::Lambda(_, x, _) => contains_await(x),
-        Ast::Binary(_, a, b) | Ast::Index(a, b) => contains_await(a) || contains_await(b),
-        Ast::Ternary(c, a, b) => contains_await(c) || contains_await(a) || contains_await(b),
-        Ast::Call(_, args, _) => args.iter().any(contains_await),
     }
 }
 
@@ -702,7 +689,16 @@ impl Codegen<'_> {
                         ops.extend(self.compile_lowered(stmts(pre, branch), &scope, tail, ctx)?);
                         return Ok(ops);
                     }
-                    if !needs_cps(then) && !needs_cps(otherwise) {
+                    if self.unrolling > 0 && let Some(value) = self.constant(cond, &scope)? {
+                        let selected = if value.is_truthy() { then } else { otherwise };
+                        let leaves = needs_cps(selected);
+                        let mut branch = ctx;
+                        branch.next_action = if leaves { self.compile_tail(tail, &scope, ctx)? } else { -1 };
+                        ops.extend(self.compile_cps_raw(selected, &scope.child(), branch)?);
+                        if leaves {
+                            return Ok(ops);
+                        }
+                    } else if !needs_cps(then) && !needs_cps(otherwise) {
                         let mut inline = ctx;
                         inline.next_action = -1;
                         let then = self.compile_cps_raw(then, &scope.child(), inline)?;

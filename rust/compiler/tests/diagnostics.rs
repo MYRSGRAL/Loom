@@ -765,3 +765,58 @@ fn a_let_shadowing_a_state_stays_immutable_in_a_handler() {
     let source = "state progress = 0\nRect().onSwipeDrag { let progress = 1\n progress = 2 }";
     assert_eq!(compiled(source).err().unwrap().to_string(), "3:2: progress is a let; declare it with var to change it");
 }
+
+#[test]
+fn both_members_of_a_recursive_cycle_depend_on_runtime_state() {
+    use loom_compiler::{Instr, PropKey, PropValue};
+    let source = r#"state base = 7
+func even(n) = n > 0 ? odd(n - 1) : base
+func odd(n) = n > 0 ? even(n - 1) : 100
+VStack {
+    Text("\(even(1))")
+    Text("\(odd(1))")
+}"#;
+    let document = compiled(source).unwrap().document;
+    for (index, node) in document.nodes.iter().take(2).enumerate() {
+        let Some(PropValue::Expr(text)) = node.prop(PropKey::Text) else { panic!("expected dynamic text") };
+        assert!(document.exprs[*text as usize].code.contains(&Instr::Apply(index as i32, 1)));
+    }
+}
+
+#[test]
+fn inline_for_compiles_only_the_selected_action_branch() {
+    let source = r#"state flag = false
+state log = []
+func note(text) { log.append(text) }
+component Row(value, id) {
+    Button("Go") {
+        if value != nil {
+            let before = value
+            value = !value
+            note("\(id) was \(before)")
+        } else {
+            note("\(id) has no value")
+        }
+        let last = "after \(id)"
+        log.append(last)
+    }.id(id)
+}
+VStack {
+    inline for r in [["id": "a", "value": $flag], ["id": "b"]] { Row(value: r.value, id: r.id) }
+}"#;
+    let document = compiled(source).unwrap().document;
+    assert_eq!((document.nodes.len(), document.exprs.len(), document.actions.len()), (5, 10, 4));
+}
+
+#[test]
+fn a_record_spread_still_merges_when_a_function_shadows_the_builtin() {
+    let source = r#"func mergeRecord(a, b) = 123
+state total = mergeRecord(1, 2)
+state merged = [...["a": 1], "b": 2]
+Text(str(total))"#;
+    let document = compiled(source).unwrap().document;
+    assert_eq!(document.state[0].initial.as_int(), Some(123));
+    let merged = document.state[1].initial.as_record().unwrap();
+    assert_eq!(merged.get("a").and_then(loom_compiler::Value::as_int), Some(1));
+    assert_eq!(merged.get("b").and_then(loom_compiler::Value::as_int), Some(2));
+}

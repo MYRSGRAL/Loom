@@ -25,6 +25,9 @@ mod pixels;
 mod soft;
 mod still;
 mod symbol;
+#[cfg(feature = "desktop")]
+#[path = "../../../../rust/render/named_pictures.rs"]
+pub mod named_pictures;
 pub use hosted::{MAX_SIDE, loom_image_push};
 #[cfg(target_os = "linux")]
 pub use hosted::{MAX_PAGE_SIDE, show_page};

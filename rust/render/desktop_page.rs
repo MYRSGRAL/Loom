@@ -5,7 +5,6 @@ mod desktop_text;
 use super::{Error, Presenter, Revision, Scene, Surface, TableRange, resources};
 use loom_render::{
     bindings::{HostedRevisions, PageResources, PageScene, Prepared},
-    geometry::Affine,
     page_paint::PagePaint,
     page_text::TextRequest,
     runtime::{HostedPage, Snapshot, packed},
@@ -18,6 +17,7 @@ pub struct NativePage {
     paragraphs: resources::Paragraphs,
     resources: PageResources,
     blocks: Vec<resources::ShapedText>,
+    pictures: resources::NamedPictures,
 }
 
 fn face<'a>(request: &TextRequest<'a>) -> Result<resources::Face<'a>, Error> {
@@ -53,7 +53,7 @@ fn face<'a>(request: &TextRequest<'a>) -> Result<resources::Face<'a>, Error> {
                 explicit_weight = Some(desktop_text::weight(text).ok_or(Error::Resource)?)
             }
             53 if text == "digits" => flags |= 8,
-            53 if value == Value::Bool(true) => family = ".AppleSystemUIFontMonospaced",
+            53 if value == Value::Bool(true) => family = desktop_text::monospaced(),
             54 if value == Value::Bool(true) => flags |= 4,
             55 if value == Value::Bool(true) => flags |= 2,
             _ => {}
@@ -81,11 +81,22 @@ impl NativePage {
             .map_err(|(_, error)| error)
     }
 
-    pub fn proof_scene<'a>(&'a mut self, snapshot: &Snapshot<'a, '_>) -> Result<PageScene<'a>, String> {
-        self.prepare_resources(snapshot, true).map_err(|(kind, error)| format!("{kind}: {error:?}"))?;
+    pub fn proof_scene<'a>(
+        &'a mut self,
+        snapshot: &Snapshot<'a, '_>,
+    ) -> Result<PageScene<'a>, String> {
+        self.prepare_resources(snapshot, true)
+            .map_err(|(kind, error)| format!("{kind}: {error:?}"))?;
         let paint = PagePaint::new(snapshot.session);
-        for layer in snapshot.display.layers.iter().filter(|layer| layer.opacity > 0.) {
-            if let Some(slot) = paint.media_slot(layer).map_err(|e| format!("hosted slot: {e:?}"))?
+        for layer in snapshot
+            .display
+            .layers
+            .iter()
+            .filter(|layer| layer.opacity > 0.)
+        {
+            if let Some(slot) = paint
+                .media_slot(layer)
+                .map_err(|e| format!("hosted slot: {e:?}"))?
                 && !slot.source.is_empty()
             {
                 return Err(format!("hosted slot {}", slot.source));
@@ -122,11 +133,40 @@ impl NativePage {
                     return Err(("protected capture".into(), Error::Resource));
                 }
             }
+            self.pictures
+                .prepare(&mut self.resources.images, snapshot)
+                .map_err(|e| ("picture placement".into(), e))?;
             self.blocks.clear();
+            let mut palette = snapshot.layout.theme.clone();
+            let mut resource = None;
+
             self.resources
                 .text
                 .prepare(snapshot, |request, output| {
-                    match desktop_rows::shape(&mut self.paragraphs, &request, output) {
+                    match desktop_rows::shape(
+                        &mut self.paragraphs,
+                        &request,
+                        output,
+                        &mut palette,
+                        |batch| self.pictures.prepare(batch, snapshot),
+                        |kind, name| {
+                            let message = format!(
+                                "{kind} {}",
+                                name.chars()
+                                    .filter(|c| !c.is_control())
+                                    .take(128)
+                                    .collect::<String>()
+                            );
+                            if strict {
+                                resource = Some(message);
+                                return Err(Error::Resource);
+                            }
+                            if self.reported.len() < 4096 && self.reported.insert(message.clone()) {
+                                eprintln!("missing {message}");
+                            }
+                            Ok(())
+                        },
+                    ) {
                         Ok(block) => self.blocks.push(block),
                         Err(Error::Resource) if !strict => {
                             if self.reported.insert("text rows".into()) {
@@ -137,27 +177,11 @@ impl NativePage {
                     }
                     Ok(())
                 })
-                .map_err(|e| ("text rows".into(), e))?;
+                .map_err(|e| (resource.unwrap_or_else(|| "text rows".into()), e))?;
         }
-        let mut missing = None;
-        self.resources
-            .images
-            .prepare(snapshot, Affine::IDENTITY, |request| {
-                if request.name.is_empty() {
-                    Ok(None)
-                } else {
-                    if strict {
-                        missing = Some(format!("picture {}", request.name));
-                        return Err(Error::Resource);
-                    }
-                    if !self.reported.contains(request.name.as_ref()) {
-                        self.reported.insert(request.name.to_string());
-                        eprintln!("missing picture {}", request.name);
-                    }
-                    Ok(None)
-                }
-            })
-            .map_err(|e| (missing.unwrap_or_else(|| "picture placement".into()), e))?;
+        if strict && let Some(name) = self.pictures.missing.first() {
+            return Err((format!("picture {name}"), Error::Resource));
+        }
         Ok(())
     }
 }

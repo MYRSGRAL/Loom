@@ -106,16 +106,31 @@ impl PageText {
             if s.layout.element(layer.instance as usize) != Some(layer.element) {
                 return Err(Error::Index);
             }
-            let (text, spans) = s
-                .layout
-                .content(s.session, layer.instance)
-                .map_err(|_| Error::Resource)?;
-            let padding = s.layout.insets(layer.element);
-            let inner = Frame {
-                x: frame.x + padding.leading,
-                y: frame.y + padding.top,
-                width: (frame.width - padding.horizontal()).max(0.),
-                height: (frame.height - padding.vertical()).max(0.),
+            let field =
+                loom_runtime::controls::field_label::FieldLabel::read(s.layout, s.session, layer)
+                    .map_err(|_| Error::Resource)?;
+            let (text, spans, inner) = if let Some(field) = field {
+                (field.text, Value::Null, frame)
+            } else if s.layout.layout.tree.n(layer.element).kind
+                == loom_runtime::layout::tree::Kind::TextField
+            {
+                return Err(Error::Resource);
+            } else {
+                let (text, spans) = s
+                    .layout
+                    .content(s.session, layer.instance)
+                    .map_err(|_| Error::Resource)?;
+                let padding = s.layout.insets(layer.element);
+                (
+                    text,
+                    spans,
+                    Frame {
+                        x: frame.x + padding.leading,
+                        y: frame.y + padding.top,
+                        width: (frame.width - padding.horizontal()).max(0.),
+                        height: (frame.height - padding.vertical()).max(0.),
+                    },
+                )
             };
             let request = TextRequest {
                 identity: item.identity,

@@ -475,6 +475,9 @@ void loom_access_selection(uint32_t anchor_run, uint32_t anchor_character, uint3
 void loom_host_redraw(void);
 void loom_host_drawing(void);
 void loom_host_page_fallback(const char *_Nonnull page, const char *_Nonnull reason);
+typedef struct { uint32_t id; double width, height; uint64_t ticket; bool is_template; } LoomPageImage;
+typedef LoomPageImage (*LoomPageImageSource)(const char *_Nonnull name, const char *_Nonnull mode, double width, double height, double scale, uint32_t current);
+void loom_host_page_image_source(LoomPageImageSource _Nullable source);
 void loom_host_page_begin(void);
 bool loom_host_page_place(uint64_t handle, float width, float height, float scale, float x, float y, uint32_t background);
 bool loom_host_page_child(const char *_Nonnull name, uint64_t handle);
@@ -639,9 +642,9 @@ LoomFileState loom_file_state(const char *_Nonnull path);
 LoomShellPicture loom_file_icon_picture(int32_t index, uint32_t side);
 bool loom_thumbnail_start(uint32_t id, const char *_Nonnull path, int32_t side, int32_t flags, void (*_Nonnull reply)(uint32_t id, LoomShellPicture picture));
 void loom_thumbnail_cancel(uint32_t id);
-bool loom_picture_read(LoomClipboardBuffer bytes);
+bool loom_shell_picture_read(LoomClipboardBuffer bytes);
 static inline bool loom_copy_picture(uint8_t *_Nonnull data, size_t length) {
-    return loom_picture_read((LoomClipboardBuffer){data, length});
+    return loom_shell_picture_read((LoomClipboardBuffer){data, length});
 }
 void loom_input_observe(void (*_Nonnull received)(void));
 int64_t loom_idle_last_input(void);

@@ -306,3 +306,5 @@ pub use glyph::{
 mod measured;
 pub use loom_render::text::{FirstLineIndent, LineGrid, TextAnswer, TextHost, TextItem};
 pub use measured::Measured;
+
+pub use media::named_pictures::NamedPictures;

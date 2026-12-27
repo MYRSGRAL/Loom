@@ -1687,6 +1687,47 @@ mod page_tests {
     }
 
     #[test]
+    fn opening_source_answers_follow_arguments_and_notify_the_document() {
+        let doc = [
+            76, 79, 79, 77, 4, 0, 6, 0, 6, 112, 101, 114, 105, 111, 100, 5, 116, 105, 99, 107, 115,
+            4, 115, 101, 101, 110, 8, 116, 105, 109, 101, 46, 110, 111, 119, 6, 99, 104, 97, 110,
+            103, 101, 0, 3, 1, 3, 2, 2, 3, 0, 3, 3, 0, 1, 4, 3, 1, 1, 0, 3, 2, 0, 0, 5, 2, 6, 5, 1,
+            1, 1, 1, 1, 7, 1, 1, 0, 2, 2, 0, 1, 17, 0, 2, 10, 0, 3, 60, 11, 0, 3, 60, 0, 0, 1, 5,
+            1, 0, 1, 1, 0, 1, 0, 7, 0,
+        ];
+        let name = |s: &str| {
+            let mut bytes = vec![5];
+            bytes.extend((s.len() as u32).to_le_bytes());
+            bytes.extend(s.as_bytes());
+            bytes
+        };
+        let binding = list(&[name("time.now"), int(2), int(0), int(0), int(1)]);
+        let answer = |period, value| {
+            list(&[
+                name("source"),
+                name("time.now"),
+                list(&[int(period)]),
+                int(value),
+            ])
+        };
+        let cfg = packet(list(&[binding]), list(&[answer(2, 32), answer(1, 19)]));
+        let page = loom_page_open(doc.as_ptr(), doc.len(), 2, cfg.as_ptr(), cfg.len());
+        assert_eq!(page.state, DONE);
+        let state = || crate::with_page_snapshot(page.id, |s| s.session.state().to_vec()).unwrap();
+        let turn = |event| {
+            let batch = packet(list(&[event]), list(&[]));
+            frame(loom_page_step(page.id, batch.as_ptr(), batch.len()));
+        };
+        use loom_runtime::model::Value::Int;
+        assert_eq!(state(), [Int(1), Int(19), Int(19)]);
+        turn(list(&[int(0), int(0), int(2)]));
+        assert_eq!(state(), [Int(2), Int(19), Int(19)]);
+        turn(list(&[int(4), int(1), int(2), int(42)]));
+        assert_eq!(state(), [Int(2), Int(42), Int(42)]);
+        assert!(loom_bridge_free(page.id));
+    }
+
+    #[test]
     fn list_deltas_and_source_handlers_cross_the_same_page_turn() {
         let doc = [
             76, 79, 79, 77, 6, 0, 6, 0, 4, 114, 111, 119, 115, 4, 114, 101, 115, 116, 4, 116, 105,

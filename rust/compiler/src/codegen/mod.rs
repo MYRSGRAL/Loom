@@ -301,6 +301,8 @@ impl Scope {
 pub(crate) struct SlotBinding {
     parameters: Vec<String>,
     body: Vec<View>,
+    loc: Location,
+    implicit: bool,
 }
 
 pub(crate) struct ComponentSlots {
@@ -525,6 +527,7 @@ fn refuse(kind: Kind, name: &str, loc: Option<Location>) -> Result<()> {
                 | "attach"
                 | "game"
                 | "italic"
+                | "vertical"
                 | "flightSource"
                 | "onLook"
                 | "flightTarget"
@@ -1436,23 +1439,36 @@ impl<'a> Codegen<'a> {
         if let Some(&known) = self.foldable.get(&f) {
             return known;
         }
-        self.foldable.insert(f, true);
-        let mut ok = true;
-        let code = self.exprs[f as usize].code.clone();
-        for i in &code {
-            match i {
-                Instr::Slot(_) | Instr::Host(..) => ok = false,
-                Instr::Call(b, _) if b.needs_environment() => ok = false,
-                Instr::Apply(g, _) => ok = ok && self.is_foldable(*g),
-                Instr::Each(_, g, _) => ok = ok && self.is_foldable(*g),
-                _ => {}
-            }
-            if !ok {
-                break;
+        let mut visited = HashSet::from([f]);
+        let mut pending = vec![f];
+        while let Some(current) = pending.pop() {
+            let code = &self.exprs[current as usize].code;
+            self.charge(code.len());
+            for instruction in code {
+                let callee = match instruction {
+                    Instr::Apply(callee, _) | Instr::Each(_, callee, _) => *callee,
+                    Instr::Slot(_) | Instr::Host(..) => {
+                        self.foldable.insert(f, false);
+                        return false;
+                    }
+                    Instr::Call(builtin, _) if builtin.needs_environment() => {
+                        self.foldable.insert(f, false);
+                        return false;
+                    }
+                    _ => continue,
+                };
+                match self.foldable.get(&callee) {
+                    Some(false) => {
+                        self.foldable.insert(f, false);
+                        return false;
+                    }
+                    None if visited.insert(callee) => pending.push(callee),
+                    _ => {}
+                }
             }
         }
-        self.foldable.insert(f, ok);
-        ok
+        self.foldable.extend(visited.into_iter().map(|index| (index, true)));
+        true
     }
 
     fn lowest_capture(&self, f: i32, depth: usize) -> usize {

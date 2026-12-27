@@ -642,8 +642,20 @@ impl Codegen<'_> {
                 return ty;
             }
         }
+        if user { return LoomType::Unknown; }
         match name {
-            "mergeRecord" => arguments.first().map_or(named("record"), infer),
+            "mergeRecord" | "$mergeRecord" => {
+                let Some(base) = arguments.first().map(infer) else { return named("record") };
+                let Some(TypeShape::Record(fields)) = self.declaration(&base) else { return base };
+                if arguments[1..].iter().all(|patch| {
+                    if let Ast::Record(entries) = patch {
+                        self.charge(entries.len());
+                        entries.iter().all(|(k,_)| fields.contains_key(k))
+                    } else {
+                        self.canonical(&infer(patch)) == self.canonical(&base)
+                    }
+                }) { base } else { LoomType::Unknown }
+            }
             "jsonDecode" => {
                 if arguments.len() == 2
                     && let Some(name) = self.json_decode_type_name(&arguments[1], scope)
@@ -659,7 +671,7 @@ impl Codegen<'_> {
             "parseDouble" => optional(named("double")),
             "dateDayRange" => optional(list(named("date"))),
             "indexOf" if !user => named("int"),
-            "removeAt" | "#moveAt" if !user => arguments.first().map_or(LoomType::Unknown, infer),
+            "removeAt" | "$removeAt" | "#moveAt" => arguments.first().map_or(LoomType::Unknown, infer),
             "filter" | "sort" | "sortBy" | "reverse" | "slice" | "unique" => {
                 let ty = arguments.first().map_or(LoomType::Unknown, infer);
                 if matches!(ty.unwrapped(), LoomType::Dictionary(..))

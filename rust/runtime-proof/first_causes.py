@@ -47,7 +47,16 @@ def cause(outcome, bundle, scale):
     if match:
         kind = match[2].rstrip('"')
         if kind.startswith("picture "):
-            kind = "named picture" if not kind.startswith("picture placement:") else "picture placement"
+            name = kind.removeprefix("picture ").removesuffix(": Resource")
+            prefix, separator, _ = name.partition(":")
+            if name.startswith("placement:"):
+                kind = "picture placement"
+            elif separator and prefix in ("theme", "peer", "photo"):
+                kind = f"named picture ({prefix}:)"
+            elif name.startswith("icon."):
+                kind = "named picture (icon.)"
+            else:
+                kind = "named picture"
         if kind.startswith("hosted slot "):
             kind = "hosted slot"
         return int(match[1]), kind

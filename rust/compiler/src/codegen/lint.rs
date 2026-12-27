@@ -18,7 +18,7 @@ const THEME_COLOR_KEYS: [PropKey; 12] = [
     PropKey::DisabledTint,
 ];
 
-const KEPT_ON_TRANSPARENT: [PropKey; 11] = [
+const KEPT_ON_TRANSPARENT: [PropKey; 14] = [
     PropKey::Foreground,
     PropKey::Font,
     PropKey::FontSize,
@@ -26,7 +26,10 @@ const KEPT_ON_TRANSPARENT: [PropKey; 11] = [
     PropKey::FontDesign,
     PropKey::FontFeatures,
     PropKey::Monospaced,
-    PropKey::Italic,
+    PropKey::OnAppear,
+    PropKey::OnDisappear,
+    PropKey::ChangeOf,
+    PropKey::OnChangeOf,
     PropKey::Hidden,
     PropKey::AboveNatives,
     PropKey::BelowNatives,
@@ -367,7 +370,7 @@ impl Codegen<'_> {
         if !self.linted_transparent.insert(format!("{}:{}", scope.module(), loc.offset)) {
             return;
         }
-        let root = if kind == NodeKind::ForEach { "a for loop" } else { "an if" };
+        let root = match kind { NodeKind::ForEach => "a for loop", NodeKind::Group => "a Group", _ => "an if" };
         let list = names.iter().map(|n| format!(".{n}")).collect::<Vec<_>>().join(", ");
         let note = if names.contains(&"transition") { " (.transition keeps only its exit side)" } else { "" };
         let verb = if names.len() == 1 { "is" } else { "are" };

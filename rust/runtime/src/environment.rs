@@ -99,6 +99,7 @@ pub struct Environment<'a> {
     pub(crate) source_host: Option<&'a dyn crate::host::SourceHost>,
     pub(crate) millisecond_clock: bool,
     pub(crate) synchronous_sources: bool,
+    pub(crate) opening_sources: Option<std::sync::Arc<dyn crate::host::LibraryHost>>,
     pub(crate) library_host: Option<std::sync::Arc<dyn crate::host::LibraryHost>>,
     pub(crate) forms: Option<std::sync::Arc<Forms>>,
     pub(crate) pure: Option<&'a dyn crate::host::PureHost>,
@@ -217,6 +218,14 @@ impl<'a> Environment<'a> {
 
     pub fn with_millisecond_clock(mut self) -> Self {
         self.millisecond_clock = true;
+        self
+    }
+
+    pub fn with_opening_sources(
+        mut self,
+        host: std::sync::Arc<dyn crate::host::LibraryHost>,
+    ) -> Self {
+        self.opening_sources = Some(host);
         self
     }
 

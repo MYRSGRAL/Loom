@@ -310,7 +310,7 @@ fn configured(
         let [settings, metrics, bindings, slots, rest @ ..] = list(root)? else {
             return None;
         };
-        let (library, env) = environment(rest, discover)?;
+        let (library, mut env) = environment(rest, discover)?;
         let surface = surface(*settings)?;
         let mut host = Measurements::new(*metrics)?;
         host.requests = discover.then(Default::default);
@@ -319,15 +319,24 @@ fn configured(
             .copied()
             .map(binding)
             .collect::<Option<Vec<_>>>()?;
-        let initial = list(*slots)?
-            .iter()
-            .map(|&slot| {
-                let &[id, value] = list(slot)? else {
-                    return None;
-                };
-                Some((SlotId(integer(id)?), value))
-            })
-            .collect::<Option<Vec<_>>>()?;
+        let mut initial = Vec::new();
+        let mut source_answers = Vec::new();
+        for &entry in list(*slots)? {
+            match list(entry)? {
+                &[id, value] => initial.push((SlotId(integer(id)?), value)),
+                [Input::Text("source"), row @ ..] if row.len() == 3 => {
+                    source_answers.push(Input::List(row))
+                }
+                _ => return None,
+            }
+        }
+        if !source_answers.is_empty() {
+            let sources = library::Library::new(
+                library::Replies::read(&[Input::List(&source_answers)])?,
+                false,
+            )?;
+            env = env.with_opening_sources(std::sync::Arc::new(sources));
+        }
         let page = Page::open_owned_with_environment(
             document, access, &initial, &bindings, env, surface, &mut host,
         );

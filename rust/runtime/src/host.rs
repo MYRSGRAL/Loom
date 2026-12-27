@@ -60,6 +60,22 @@ impl LibraryCall<'_, '_> {
     }
 }
 
+pub(crate) fn library_answer(
+    host: &dyn LibraryHost,
+    name: &str,
+    args: &[Value],
+    constants: &crate::binary::Constants<'_>,
+    arena: &mut Arena,
+) -> Result<Option<Value>> {
+    let mut call = LibraryCall {
+        constants,
+        arena,
+        answer: None,
+    };
+    host.resolve(name, args, &mut call)?;
+    Ok(call.answer)
+}
+
 pub trait LibraryHost: Send + Sync {
     fn resolve(&self, name: &str, args: &[Value], call: &mut LibraryCall<'_, '_>) -> Result<()>;
 }
@@ -271,13 +287,7 @@ impl<'a> Hosts<'a> {
             .as_ref()
             .and_then(|env| env.library_host.as_deref())
         {
-            let mut call = LibraryCall {
-                constants: &doc.constants,
-                arena,
-                answer: None,
-            };
-            host.resolve(name, args, &mut call)?;
-            if let Some(value) = call.answer {
+            if let Some(value) = library_answer(host, name, args, &doc.constants, arena)? {
                 return Ok(value);
             }
         }

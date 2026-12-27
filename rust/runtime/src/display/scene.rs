@@ -386,18 +386,18 @@ fn intervals(pattern: &[f64]) -> Option<Vec<f64>> {
 
 impl PageLayout {
     pub fn scene(&mut self, viewport: Size, grid: Grid, into: &mut Scene) -> bool {
-        self.stage_scene(None, viewport, grid, into)
+        self.stage_scene(None, viewport, grid, into, None, false)
     }
 
     pub fn scene_at(&mut self, stage: Stage, viewport: Size, grid: Grid, into: &mut Scene) -> bool {
-        self.stage_scene(Some(stage), viewport, grid, into)
+        self.stage_scene(Some(stage), viewport, grid, into, None, false)
     }
 
-    fn stage_scene(&mut self, stage: Option<Stage>, viewport: Size, grid: Grid, into: &mut Scene) -> bool {
+    pub(super) fn stage_scene(&mut self, stage: Option<Stage>, viewport: Size, grid: Grid, into: &mut Scene, entrance_wake: Option<Option<f64>>, flights: bool) -> bool {
         let rules = stage.map(|stage| [stage.reduces_motion, stage.is_tracking]);
         let shown = Some((self.stamp(), viewport, grid, rules));
         let now = stage.map_or(f64::NEG_INFINITY, |stage| stage.time);
-        if into.shown == shown && (now < into.due || now == into.drawn) {
+        if !flights && into.shown == shown && (now < into.due || now == into.drawn) {
             into.wake = into.wake.map(|wake| wake + into.drawn - now);
             into.drawn = now;
             return false;
@@ -405,7 +405,11 @@ impl PageLayout {
         into.clear();
         self.movers.time = stage.map(|stage| stage.time);
         self.movers.is_calm = stage.is_some_and(|stage| stage.reduces_motion);
-        self.begin_entrances(stage, viewport, grid, &mut into.wake);
+        if let Some(wake) = entrance_wake {
+            into.wake = wake;
+        } else {
+            self.begin_entrances(stage, viewport, grid, &mut into.wake);
+        }
         if stage.is_some() {
             self.begin_motion([viewport.width, viewport.height]);
         }
@@ -443,7 +447,7 @@ impl PageLayout {
         Turn { scale: [all * across, all * down], angle: pose.rotation, offset }
     }
 
-    fn turned(&self, e: u32, turn: Turn, frame: Frame) -> Affine {
+    pub(super) fn turned(&self, e: u32, turn: Turn, frame: Frame) -> Affine {
         let is_mirrored = self.layout.tree.n(e).has(bit::RTL);
         let anchor = self.effects.get(&e).and_then(|effects| effects.anchor);
         let [x, y] = anchor.map_or([0.5; 2], |anchor| anchor.unit(is_mirrored));
@@ -458,9 +462,8 @@ impl PageLayout {
         let shown = |ink: Ink| (ink, ink.shown().map(|ink| theme.rgba(ink)));
         match kind {
             Kind::Circle | Kind::Rect => shown(paint.background.or(paint.foreground)),
-            Kind::TextField => (paint.background, Some(theme.color(paint.background, "surface"))),
-            Kind::SearchField => {
-                (paint.background, Some(theme.color_or(paint.background, "searchField", "surface")))
+            Kind::TextField | Kind::SearchField => {
+                (paint.background, crate::controls::field_display::surface(kind, paint.background, theme))
             }
             Kind::Divider
             | Kind::Slider
@@ -514,6 +517,7 @@ impl PageLayout {
             line_width: None,
             phase: None,
             shadow_opacity: None,
+            rect_mask: None,
         }
     }
 
@@ -663,6 +667,14 @@ impl Traversal<'_> {
         }
         let above = into.open.len();
         let mut pen = Pen { element: e, instance: self.instance_of(e), into };
+        if let Some(row) = self.row_flight(e) {
+            row.buttons(frame, |clip,shell,color| {
+                let level = pen.into.open.len();
+                pen.open(Effect::Clip(Shell {frame: clip,radii:[0.;4],smooth:false}));
+                pen.put(Step::Fill {shell,color});
+                pen.close(level);
+            });
+        }
         let first = pen.into.commands.len();
         let first_glass = pen.into.glass.len();
         let first_band = pen.into.moving_masks.len();
@@ -681,6 +693,11 @@ impl Traversal<'_> {
             }
             _ => pose,
         };
+        let pose = match self.matching.transform(e) {
+            Some(travel) => Some(pose.map_or(travel, |p| p.then(travel))),
+            None => pose,
+        };
+        let pose = self.row_flight(e).map(|r| Affine::moved(r.offset(),0.)).map_or(pose,|shift|Some(pose.map_or(shift,|t|t.then(shift))));
         if let Some(pose) = pose {
             match pose.inverse() {
                 Some(back) => clip = back.bounds(clip),
@@ -699,6 +716,10 @@ impl Traversal<'_> {
             clip = all_source();
         }
         let shell = self.shell(e, kind, &paint, effects, shown.map(|shown| shown.radii), frame);
+        if let Some(mask) = shown.and_then(|shown| shown.rect_mask) {
+            let region = Frame { x: frame.x + mask.x, y: frame.y + mask.y, ..mask };
+            pen.open(Effect::Clip(Shell { frame: region, radii: [0.; 4], smooth: false }));
+        }
         let mut stencil = None;
         if !transparent {
             stencil = self.open_effects(e, &paint, effects, shell, entrance, &mut pen);
@@ -843,10 +864,10 @@ impl PageLayout {
             None if rounds(kind) => [paint.radius.clamp(0.0, half); 4],
             None => [0.0; 4],
         };
-        let radii = match kind {
-            Kind::TextField if radii == [0.0; 4] => [half.min(6.0); 4],
-            Kind::SearchField if radii == [0.0; 4] => [frame.height / 2.0; 4],
-            _ => radii,
+        let radii = if radii == [0.0; 4] {
+            [crate::controls::field_display::default_radius(kind, frame); 4]
+        } else {
+            radii
         };
         Shell { frame, radii, smooth: corners.is_some_and(|corners| corners.smooth) }
     }

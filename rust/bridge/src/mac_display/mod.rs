@@ -37,6 +37,7 @@ struct Node {
     instance: u32,
     children: Vec<u64>,
     stops: Vec<[f64; 5]>,
+    path: Vec<[f64; 7]>,
 }
 
 type Key = (u64, u32, u32);
@@ -62,7 +63,13 @@ type Sink =
     extern "C" fn(usize, u32, u64, u64, u32, &Style, *const u8, usize, *const u64, usize) -> bool;
 
 fn send(sink: Sink, context: usize, event: u32, id: u64, node: &Node) -> bool {
-    let gradient = event == 2 && !node.stops.is_empty();
+    let (bytes, length) = if event == 2 && !node.stops.is_empty() {
+        (node.stops.as_ptr().cast(), node.stops.len() * size_of::<[f64; 5]>())
+    } else if event == 2 && matches!(node.style.kind, 20 | 21) {
+        (node.path.as_ptr().cast(), node.path.len() * size_of::<[f64; 7]>())
+    } else {
+        (node.name.as_ptr(), node.name.len())
+    };
     sink(
         context,
         event,
@@ -70,32 +77,51 @@ fn send(sink: Sink, context: usize, event: u32, id: u64, node: &Node) -> bool {
         node.identity,
         node.instance,
         &node.style,
-        if gradient {
-            node.stops.as_ptr().cast()
-        } else {
-            node.name.as_ptr()
-        },
-        if gradient {
-            node.stops.len() * size_of::<[f64; 5]>()
-        } else {
-            node.name.len()
-        },
+        bytes,
+        length,
         node.children.as_ptr(),
         node.children.len(),
     )
 }
 
+fn mac_path(data: &str) -> Option<Vec<[f64; 7]>> {
+    use loom_vectors::path::{CLOSE, CUBIC, LINE, MOVE, Path, QUAD};
+    let path = Path::parse(data.as_bytes())?;
+    let mut rows = Vec::with_capacity(path.verbs.len());
+    let mut points = path.points.iter();
+    for verb in path.verbs {
+        let count = match verb { MOVE | LINE => 1, QUAD => 2, CUBIC => 3, CLOSE => 0, _ => return None };
+        let mut row = [0.; 7];
+        row[0] = f64::from(verb);
+        for point in row[1..1 + count * 2].chunks_exact_mut(2) {
+            let xy = points.next()?;
+            if !xy.iter().all(|x| x.is_finite()) { return None; }
+            point.copy_from_slice(xy);
+        }
+        rows.push(row);
+    }
+    Some(rows)
+}
+
 impl Presenter {
     fn collect(&mut self, s: Snapshot<'_, '_>, scale: f64) -> Option<Tree> {
-        if !s.layout.display_scene(s.display, &mut self.scene) {
+        let scene = if let Some(scene) = s.display.drawing() {
+            scene
+        } else if s.layout.display_scene(s.display, &mut self.scene) {
+            &self.scene
+        } else {
+            self.reason = "Incomplete display scene".into();
+            return None;
+        };
+        if !scene.is_complete() {
             self.reason = "Incomplete display scene".into();
             return None;
         }
-        if self.scene.guarded {
+        if scene.guarded {
             self.reason = "Scene requires capture protection".into();
             return None;
         }
-        if let Some((element, properties)) = self.scene.missing.first() {
+        if let Some((element, properties)) = scene.missing.first() {
             self.reason = format!("Missing display operands {properties:#x} at element {element}");
             return None;
         }
@@ -108,11 +134,11 @@ impl Presenter {
         };
         let mut tree = Tree::default();
         tree.nodes.push((0, Node::default()));
-        let mut groups = vec![(self.scene.commands.len(), 0usize)];
+        let mut groups = vec![(scene.commands.len(), 0usize)];
         let mut occurrences = HashMap::new();
         let mut stencil_starts = HashMap::new();
         let page = PagePaint::new(s.session);
-        for (i, cmd) in self.scene.commands.iter().enumerate() {
+        for (i, cmd) in scene.commands.iter().enumerate() {
             while groups.last().is_some_and(|p| p.0 == i) {
                 groups.pop();
             }
@@ -218,13 +244,32 @@ impl Presenter {
                                 style.kind = 19;
                                 style.rect(bounds);
                                 stencil_starts.insert(tree.nodes.len(), stencil as usize);
+                            } else if let Some(loom_runtime::display::MaskOperand::Path {
+                                data, even_odd, outline, stroke, cap, join,
+                            }) = scene.masks.get(operand as usize) {
+                                if !outline.is_empty() {
+                                    self.reason = format!("Unsupported outlined path mask at element {}", cmd.element);
+                                    return None;
+                                }
+                                style.kind = 21;
+                                style.rect(bounds);
+                                style.flags = u32::from(*even_odd) << 1;
+                                if *stroke > 0. {
+                                    style.flags |= 8 | (*cap as u32) << 4 | (*join as u32) << 6;
+                                    style.radii = [1.; 4];
+                                    style.args = [*stroke, 0., 1., 0., 0., 0.];
+                                } else {
+                                    style.flags |= 4;
+                                    style.color = [1.; 4];
+                                }
+                                node.path = mac_path(data)?;
                             } else if let Some(shell) = kind.shell(bounds) {
                                 style.kind = 14;
                                 style.shell(shell);
                             } else if let Some(loom_runtime::display::MaskOperand::Image {
                                 name,
                                 ..
-                            }) = self.scene.masks.get(operand as usize)
+                            }) = scene.masks.get(operand as usize)
                             {
                                 style.kind = 18;
                                 style.rect(bounds);
@@ -403,9 +448,25 @@ impl Presenter {
                     style.flags = kind as u32;
                     node.resource = s.resources;
                 }
+                Step::Path { path, frame, fits, fill, even_odd, stroke } => {
+                    let data = scene.paths.get(path as usize)?;
+                    node.path = mac_path(data)?;
+                    style.kind = 20;
+                    style.rect(frame);
+                    style.flags = u32::from(fits) | u32::from(even_odd) << 1 | u32::from(fill.is_some()) << 2;
+                    style.color = fill.unwrap_or_default();
+                    if let Some(line) = stroke {
+                        style.flags |= 8 | (line.cap as u32) << 4 | (line.join as u32) << 6;
+                        style.radii = line.color;
+                        let [start, end] = line.trim.unwrap_or([0., 1.]);
+                        style.args = [line.width, start, end, line.phase, 0., 0.];
+                        for &dash in line.dash.slice(&scene.dashes)? {
+                            node.path.push([5., dash, 0., 0., 0., 0., 0.]);
+                        }
+                    }
+                }
                 step => {
                     let kind = match step {
-                        Step::Path { .. } => "path",
                         Step::Backdrop { .. } => "backdrop",
                         Step::Pixels { .. } => "wallpaper gradient",
                         Step::Pattern { .. } => "wallpaper pattern",
@@ -491,6 +552,7 @@ fn present(handle: u64, page: u64, scale: f64, ctx: usize, sink: Sink) -> Option
         if *id != 0
             && before.is_none_or(|o| {
                 o.style != n.style
+                    || o.path != n.path
                     || o.stops != n.stops
                     || o.name != n.name
                     || o.resource != n.resource

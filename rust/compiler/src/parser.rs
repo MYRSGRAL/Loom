@@ -642,6 +642,10 @@ impl Parser {
         let (saved_p, saved_depth) = (self.p, self.depth);
         let warnings = self.warnings.len();
         let pure_failure = match self.pure_function_block() {
+            Ok((bindings, body)) if crate::syntax::contains_await(&body)
+                || bindings.iter().any(|binding| crate::syntax::contains_await(&binding.value)) => {
+                Self::error_at("await is only allowed inside actions", l)
+            }
             Ok((bindings, body)) => {
                 if !bindings.is_empty() {
                     if generics.is_empty()
@@ -694,6 +698,7 @@ impl Parser {
             }
         }
         (self.p, self.depth) = (saved_p, saved_depth);
+        self.warnings.truncate(warnings);
         self.next();
         let attempt = self.expr().and_then(|body| self.expect("}").map(|_| body));
         match attempt {
@@ -1774,7 +1779,7 @@ impl Parser {
             if !fields.is_empty() {
                 spread_parts.push(Expr::Record(fields));
             }
-            return Ok(Expr::Call("mergeRecord".into(), spread_parts, l));
+            return Ok(Expr::Call("$mergeRecord".into(), spread_parts, l));
         }
         if !fields.is_empty() && items.is_empty() {
             return Ok(Expr::Record(self.finished_list(fields)));
@@ -1808,7 +1813,7 @@ impl Parser {
         if parts.is_empty() || parts.len() > 16 {
             return Err(self.error("record spread needs 1…16 segments"));
         }
-        Ok(Expr::Call("mergeRecord".into(), parts, l))
+        Ok(Expr::Call("$mergeRecord".into(), parts, l))
     }
 
     fn is_method_call(&self) -> bool {

@@ -94,8 +94,10 @@ pub struct DisplayLayer {
 
 #[derive(Default)]
 pub struct Display {
+    pub(crate) flights: Vec<super::FlightGroup>,
     pub layers: Vec<DisplayLayer>,
     pub ops: Vec<Op>,
+    drawing: Option<Box<super::Scene>>,
     above: Vec<[f64; 2]>,
     order: Vec<u32>,
     overflow: bool,
@@ -103,6 +105,10 @@ pub struct Display {
 }
 
 impl Display {
+    pub fn drawing(&self) -> Option<&super::Scene> {
+        self.drawing.as_deref()
+    }
+
     pub fn ops(&self, layer: usize) -> &[Op] {
         let first = self.layers[layer].ops as usize;
         let end = self.layers.get(layer + 1).map_or(self.ops.len(), |next| next.ops as usize);
@@ -114,7 +120,7 @@ impl Display {
     }
 
     pub fn is_complete(&self) -> bool {
-        !self.overflow
+        !self.overflow && self.drawing.as_ref().is_none_or(|scene| scene.is_complete())
     }
 }
 
@@ -215,12 +221,35 @@ impl PageLayout {
         &self.paints[e as usize]
     }
 
+    pub fn display_at(&mut self, stage: super::Stage, viewport: Size, grid: Grid, into: &mut Display) -> bool {
+        let mut drawing = into.drawing.take();
+        let mut entrance_wake = None;
+        self.tick_rows(stage.time);
+        self.matching.begin(stage, viewport, grid);
+        self.begin_entrances(Some(stage), viewport, grid, &mut entrance_wake);
+        let flights = self.has_entrances() || !self.row_flights.is_empty() || !into.flights.is_empty();
+        if flights {
+            into.shown = None;
+        }
+        let flat = self.display(viewport, grid, into);
+        self.matching.end();
+        if self.effects.is_empty() {
+            return flat || drawing.is_some();
+        }
+        let scene = drawing.get_or_insert_with(Default::default);
+        let changed = self.stage_scene(Some(stage), viewport, grid, scene, Some(entrance_wake), flights);
+        into.drawing = drawing;
+        changed || flat
+    }
+
     pub fn display(&mut self, viewport: Size, grid: Grid, into: &mut Display) -> bool {
+        into.drawing = None;
         let shown = Some((self.stamp(), viewport, grid));
         if into.shown == shown {
             return false;
         }
         into.shown = shown;
+        into.flights.clear();
         into.layers.clear();
         into.ops.clear();
         into.above.clear();
@@ -255,6 +284,50 @@ impl PageLayout {
     }
 
     fn show_element(&mut self, e: u32, scope: &Scope, grid: Grid, into: &mut Display) {
+        let entrance = self.entrances.pose(e);
+        if entrance.is_some() || self.matching.named(e) || self.row_flight(e).is_some() {
+            let mut frame = self.layout.tree.n(e).frame;
+            for by in into.above.iter().rev() {
+                frame.x += by[0];
+                frame.y += by[1];
+            }
+            if scope.skips && self.matching.named(e) {
+                let curve = self.effects.get(&e).and_then(|fx| fx.motions.as_ref()).and_then(|m| m.moves());
+                self.matching.sample(e, frame, curve);
+            }
+            let mut matched = self.matching.transform(e);
+            if let Some(swipe) = self.row_flight(e) {
+                let instance = self.instance_of(e);
+                swipe.buttons(frame, |clip,shell,color| {
+                    if into.layers.len() >= MAX_LAYERS { into.overflow=true; return; }
+                    into.layers.push(DisplayLayer {element:e,instance,frame:shell.frame,clip:crossing(scope.clip,clip),opacity:1.,ops:into.ops.len() as u32});
+                    into.ops.push(Op::Fill {frame:shell.frame,color,radius:shell.radii[0],ellipse:false});
+                });
+                let shift=super::Affine::moved(swipe.offset(),0.);
+                matched=Some(matched.map_or(shift,|t|t.then(shift)));
+            }
+            if entrance.is_none() && matched.is_none() {
+                return self.show_body(e, scope, grid, into);
+            }
+            let first = into.layers.len() as u32;
+            let index = into.flights.len();
+            let mut group = self.flight_group(e, entrance.unwrap_or(loom_motion::element_transition::Pose { opacity:1., scale:1.,offset:Default::default(),blur_own:1.,blur_radius:0. }), frame, first);
+            if let Some(t) = matched { group.transform = group.transform.then(t); }
+            into.flights.push(group);
+            self.show_body(e, scope, grid, into);
+            let count = into.layers.len() as u32 - first;
+            if count == 0 {
+                into.flights.truncate(index);
+            } else {
+                into.flights[index].count = count;
+                into.flights[index].next = into.flights.len();
+            }
+        } else {
+            self.show_body(e, scope, grid, into);
+        }
+    }
+
+    fn show_body(&mut self, e: u32, scope: &Scope, grid: Grid, into: &mut Display) {
         let node = self.layout.tree.n(e);
         let (kind, own, leaf) = (node.kind, node.frame, node.kids.count == 0);
         if self.layout.tree.style(e).has(flag::HIDDEN) {
@@ -264,7 +337,7 @@ impl PageLayout {
             into.overflow = true;
             return;
         }
-        if !leaf && scope.skips && !self.reaches_into(e, scope.clip, scope.origin) {
+        if !leaf && scope.skips && !self.entrances.affects_reach(e) && !self.reaches_into(e, scope.clip, scope.origin) {
             return;
         }
         let mut frame = own;
@@ -409,6 +482,11 @@ impl PageLayout {
         let r = frame;
         let half = r.width.min(r.height) / 2.0;
         let shown = |ink: Ink| ink.shown().map(|ink| theme.rgba(ink));
+        let radius = if paint.radius == 0.0 {
+            crate::controls::field_display::default_radius(kind, frame)
+        } else {
+            paint.radius
+        };
         match kind {
             Kind::Circle | Kind::Rect => {
                 if let Some(color) = shown(paint.background.or(paint.foreground)) {
@@ -423,14 +501,16 @@ impl PageLayout {
             }
             Kind::Divider => ops.extend(self.content_op(e, kind, paint, frame, foreground, grid)),
             _ => {
-                if let Some(color) = shown(paint.background) {
+                let color = crate::controls::field_display::surface(kind, paint.background, theme)
+                    .or_else(|| shown(paint.background));
+                if let Some(color) = color {
                     ops.push(if paint.corners {
                         Op::Corners { frame: r, color }
                     } else {
                         Op::Fill {
                             frame: r,
                             color,
-                            radius: paint.radius,
+                            radius,
                             ellipse: false,
                         }
                     });
@@ -442,7 +522,7 @@ impl PageLayout {
                 frame: r,
                 color: theme.color(paint.border_ink, "separator"),
                 width: grid.stroke(paint.border),
-                radius: if kind == Kind::Circle { half } else { paint.radius },
+                radius: if kind == Kind::Circle { half } else { radius },
             });
         }
         if kind != Kind::Divider {
