@@ -19,3 +19,6 @@ loom-svg = { path = "../svg" }
 loom-vectors = { path = "../vectors" }
 loom-wire-bytes = { path = "../wire-bytes" }
 loom-render = { path = "../render" }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
+cpu-time = "1"
