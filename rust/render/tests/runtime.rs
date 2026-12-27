@@ -2811,6 +2811,47 @@ Path("M0 0L40 0L40 40L0 40Z")
 }
 
 #[test]
+fn bare_search_field_preserves_the_fractional_text_center() {
+    use loom_render::{page_text::PageText, search_field::SearchField};
+    use loom_runtime::page::Surface;
+
+    let bytes = compiled(
+        r#"
+state query = "music"
+SearchField(text: $query, chrome: false).frame(width: 200, height: 35)
+"#,
+    );
+    for (backing, right_to_left) in [(1., false), (1., true), (2., false), (2., true)] {
+        let surface = Surface {
+            viewport: Size {
+                width: 200.,
+                height: 35.,
+            },
+            grid: Grid {
+                backing,
+                ..Grid::default()
+            },
+            right_to_left,
+            ..Surface::default()
+        };
+        let page = Page::open_bytes(&bytes, Trust::App, &[], &[], surface, &mut Room).unwrap();
+        let snapshot = page.snapshot().unwrap();
+        let mut search_top = None;
+        PageText::default()
+            .prepare_layers(&snapshot, |layer, field, request, _| {
+                assert!(field.is_some_and(|field| !field.wraps()));
+                assert_eq!(request.text, "music");
+                assert!(SearchField::read(&snapshot, layer, &request)?.is_none());
+                let [_, y] = request.block_origin(Size { width: 35., height: 16. });
+                search_top = Some(y - request.inner.y);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(search_top, Some(9.5), "{backing}x, RTL {right_to_left}");
+    }
+}
+
+#[test]
 fn field_control_keeps_layout_size_while_frame_animates() {
     use loom_render::drawing::Step;
     use loom_runtime::model::SlotId;
