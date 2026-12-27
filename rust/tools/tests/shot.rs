@@ -1,0 +1,182 @@
+#![forbid(unsafe_code)]
+use loom_tools::{check::Environment, json, runner::shot::capture, scenario::Scenario};
+use std::{fs, process::Command};
+
+#[test]
+fn captures_a_page_to_png_at_two_times_backing() {
+    let file = std::env::temp_dir().join(format!("loom-shot-{}.loom", std::process::id()));
+    fs::write(&file, "Rect().fill(\"#dc4242\").fillWidth().fillHeight()").unwrap();
+    let scenario = Scenario {
+        width: Some(120.),
+        height: Some(90.),
+        ..Default::default()
+    };
+    let result = capture(&file, &Environment::default(), &scenario);
+    fs::remove_file(file).unwrap();
+    let shot = result.unwrap();
+    assert_eq!((shot.width, shot.height), (240, 180));
+    assert_eq!(&shot.png[..8], b"\x89PNG\r\n\x1a\n");
+    let chunk_size = u32::from_be_bytes(shot.png[33..37].try_into().unwrap()) as usize;
+    assert_eq!(&shot.png[37..41], b"IDAT");
+    let row_size = 1 + 4 * shot.width as usize;
+    let rgba = loom_wire_bytes::inflate_zlib(
+        &shot.png[41..41 + chunk_size],
+        row_size * shot.height as usize,
+    )
+    .unwrap();
+    assert!(rgba.chunks_exact(row_size).all(|row| {
+        row[0] == 0
+            && row[1..]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| *pixel == [220, 66, 66, 255])
+    }));
+}
+
+#[test]
+fn captures_the_state_after_the_scenario_actions() {
+    let file = std::env::temp_dir().join(format!("loom-shot-tap-{}.loom", std::process::id()));
+    fs::write(
+        &file,
+        r##"
+state picked = false
+Rect().fill(picked ? "#266ac4" : "#dc4242").fillWidth().fillHeight().id("tile").onTap { picked = true }
+"##,
+    )
+    .unwrap();
+    let scenario = Scenario {
+        width: Some(12.),
+        height: Some(8.),
+        actions: vec![json::parse(r#"{"tap":"tile"}"#).unwrap()],
+        ..Default::default()
+    };
+    let result = capture(&file, &Environment::default(), &scenario);
+    fs::remove_file(file).unwrap();
+    let shot = result.unwrap();
+    let size = u32::from_be_bytes(shot.png[33..37].try_into().unwrap()) as usize;
+    let row_size = 1 + 4 * shot.width as usize;
+    let rgba =
+        loom_wire_bytes::inflate_zlib(&shot.png[41..41 + size], row_size * shot.height as usize)
+            .unwrap();
+    assert_eq!(&rgba[1..5], &[38, 106, 196, 255]);
+}
+
+#[test]
+fn unsupported_text_is_not_a_blank_screenshot() {
+    let file = std::env::temp_dir().join(format!("loom-shot-text-{}.loom", std::process::id()));
+    fs::write(&file, r#"Text("hello")"#).unwrap();
+    let result = capture(&file, &Environment::default(), &Scenario::default());
+    fs::remove_file(file).unwrap();
+    let Err(error) = result else {
+        panic!("text was accepted by the box painter")
+    };
+    assert_eq!(error, "screenshot cannot draw text");
+}
+
+#[test]
+fn cli_shot_all_uses_each_scenarios_theme_and_direction_suffix() {
+    let folder = std::env::temp_dir().join(format!("loom-shot-all-{}", std::process::id()));
+    fs::create_dir(&folder).unwrap();
+    fs::write(
+        folder.join("page.loom"),
+        r##"Rect().fill("#dc4242").fillWidth().fillHeight()"##,
+    )
+    .unwrap();
+    fs::write(
+        folder.join("page.mock.json"),
+        r#"{"width": 24, "height": 20, "scenarios": {"night": {"theme": "dark"}}}"#,
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_loom-tools"))
+        .current_dir(&folder)
+        .args(["shot", "page.loom", "--all", "out", "--rtl"])
+        .output()
+        .unwrap();
+    let mut names: Vec<_> = fs::read_dir(folder.join("out"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    fs::remove_dir_all(folder).unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        names,
+        [
+            "page-default-dark-rtl.png",
+            "page-default-rtl.png",
+            "page-night-rtl.png"
+        ],
+    );
+}
+
+#[test]
+fn cli_rejects_colliding_shot_names_before_publishing() {
+    let folder = std::env::temp_dir().join(format!("loom-shot-collision-{}", std::process::id()));
+    fs::create_dir(&folder).unwrap();
+    let source = r##"Rect().fill("#dc4242").fillWidth().fillHeight()"##;
+    fs::write(folder.join("page.loom"), source).unwrap();
+    fs::write(
+        folder.join("page.mock.json"),
+        r#"{"width": 24, "height": 20, "scenarios": {"default-dark": {"theme": "dark"}}}"#,
+    )
+    .unwrap();
+    let cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_loom-tools"))
+            .current_dir(&folder)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let collision = cli(&["shot", "page.loom", "--all", "out"]);
+    assert!(!collision.status.success());
+    assert!(
+        String::from_utf8_lossy(&collision.stderr).contains("cannot reserve page-default-dark.png")
+    );
+    assert_eq!(fs::read_dir(folder.join("out")).unwrap().count(), 0);
+    let overwrite = cli(&["shot", "page.loom", "page.loom"]);
+    assert!(!overwrite.status.success());
+    assert_eq!(
+        fs::read_to_string(folder.join("page.loom")).unwrap(),
+        source
+    );
+    fs::remove_file(folder.join("page.mock.json")).unwrap();
+    fs::write(folder.join("out/page-default.png"), b"previous").unwrap();
+    fs::create_dir(folder.join("out/page-default-dark.png")).unwrap();
+    let blocked = cli(&["shot", "page.loom", "--all", "out"]);
+    assert!(!blocked.status.success());
+    assert_eq!(
+        fs::read(folder.join("out/page-default.png")).unwrap(),
+        b"previous"
+    );
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_writes_a_png_with_a_full_length_filename() {
+    let folder = std::env::temp_dir().join(format!("loom-shot-long-name-{}", std::process::id()));
+    fs::create_dir(&folder).unwrap();
+    fs::write(
+        folder.join("page.loom"),
+        r##"Rect().fill("#dc4242").frame(width: 8, height: 6)"##,
+    )
+    .unwrap();
+    let name = "a".repeat(251) + ".png";
+    let output = Command::new(env!("CARGO_BIN_EXE_loom-tools"))
+        .current_dir(&folder)
+        .args(["shot", "page.loom", &name])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(fs::read(folder.join(name)).unwrap().starts_with(b"\x89PNG"));
+    fs::remove_dir_all(folder).unwrap();
+}

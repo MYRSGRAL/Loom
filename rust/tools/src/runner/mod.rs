@@ -7,6 +7,7 @@ pub mod expression;
 mod lookup;
 mod mocks;
 mod screen;
+pub mod shot;
 pub mod strings;
 mod values;
 mod viewport;

@@ -298,6 +298,13 @@ impl Screen<'_> {
             .page
             .display_at(stage, size, Grid::default(), display);
     }
+
+    pub(super) fn snapshot_scene(&mut self, grid: Grid, scene: &mut loom_runtime::display::Scene) {
+        let mut stage = Stage::at(self.time / 1000.);
+        stage.reduces_motion = self.reduces_motion();
+        self.viewport.page.scene_at(stage, self.viewport.size, grid, scene);
+    }
+
     pub(super) fn layout(&mut self) -> Result<(), String> {
         for _ in 0..32 {
             let revision = self.runtime.revision();

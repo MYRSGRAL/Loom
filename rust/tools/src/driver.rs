@@ -29,6 +29,7 @@ pub fn handles(args: &[String]) -> bool {
                     | "new"
                     | "drive"
                     | "bench"
+                    | "shot"
                     | "survey"
                     | "test"
                     | "skin-check"
@@ -153,6 +154,9 @@ pub fn run(args: &[String]) -> ExitCode {
         }
         [cmd, args @ ..] if cmd == "bench" => {
             command_result(args, crate::runner::bench::command(args))
+        }
+        [cmd, args @ ..] if cmd == "shot" => {
+            command_result(args, crate::runner::shot::command(args))
         }
         [cmd, args @ ..] if cmd == "new" => command_result(args, crate::scaffold::command(args)),
         [cmd, args @ ..] if cmd == "drive" || cmd == "survey" => match if cmd == "drive" {
