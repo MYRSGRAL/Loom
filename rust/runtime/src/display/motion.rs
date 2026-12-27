@@ -813,7 +813,8 @@ impl PageLayout {
             movers.painted += 1;
             if !is_new && motion.paint != paint.wrapping_sub(1) {
                 let playing = motion.playing.take();
-                **motion = Motion { playing, ..Motion::new(model, &traits) };
+                let moves_mask = motion.moves_mask;
+                **motion = Motion { playing, moves_mask, ..Motion::new(model, &traits) };
             }
         }
         motion.paint = paint;

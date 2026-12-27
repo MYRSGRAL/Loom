@@ -541,6 +541,33 @@ fn a_new_path_mask_starts_its_existing_stroke_keyframes() {
 }
 
 #[test]
+fn returning_path_mask_keeps_the_phase_of_its_repeating_stroke() {
+    use crate::display::{Cap, Join, MaskOperand};
+
+    let mut page = repeaters(1);
+    let root = page.root();
+    let dot = page.layout.tree.children(root)[0];
+    let end = Input::List(&[Input::Int(0), Input::Int(1)]);
+    animate(&mut page, dot, &[
+        ("strokeEnd", end), ("duration", Input::Double(1.0)), ("repeat", Input::Bool(true)), ("curve", Input::Text("linear")),
+    ]);
+    let mut fx = page.effects.remove(&dot).unwrap();
+    std::sync::Arc::make_mut(&mut fx).mask = Some(MaskOperand::Path {
+        trim: None, data: "M0 0 L12 12".into(), outline: vec![], stroke: 4., cap: Cap::Round, join: Join::Round, even_odd: false,
+    });
+    page.effects.insert(dot, fx);
+    let size = Size { width: 420., height: 300. };
+    page.scene_at(Stage::at(0.0), size, Grid::default(), &mut Scene::default());
+    page.layout.tree.set_children(root, &[]);
+    page.scene_at(Stage::at(0.5), size, Grid::default(), &mut Scene::default());
+    page.layout.tree.set_children(root, &[dot]);
+    let mut scene = Scene::default();
+    page.scene_at(Stage::at(0.75), size, Grid::default(), &mut scene);
+    let MaskOperand::Path { trim: Some([_, end]), .. } = scene.masks[0] else { panic!("missing animated mask") };
+    assert!((end - 0.75).abs() < 1e-5, "phase {end}");
+}
+
+#[test]
 fn either_the_parent_or_the_dot_can_move_into_view() {
     for parent in [false, true] {
         let mut page = repeaters(1);
