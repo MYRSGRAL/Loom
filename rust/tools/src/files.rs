@@ -139,23 +139,62 @@ pub fn compile_file(
             loom_compiler::compile(source, options)
         };
     };
+    with_assets(file, |resource, binary| {
+        loom_compiler::compile_with_assets(
+            source,
+            options,
+            resource,
+            binary,
+            None,
+            performance_checks,
+        )
+    })
+}
+
+pub fn compile_symbols(
+    file: &Path,
+    source: &str,
+    options: &loom_compiler::Options<'_>,
+) -> Result<loom_compiler::Compiled, loom_compiler::CompileError> {
+    with_assets(file, |resource, binary| {
+        loom_compiler::compile_with_symbols(source, options, resource, binary)
+    })
+}
+
+fn with_assets<T>(
+    file: &Path,
+    compile: impl FnOnce(loom_compiler::Resources<'_>, loom_compiler::BinaryAssets<'_>) -> T,
+) -> T {
     let root = module_root(file);
     let resource = |name: &str| text_resource(file, name);
     let binary = |name: &str, importer: Option<&str>| {
         module_file(root, name, importer).map(|(_, bytes)| bytes)
     };
-    loom_compiler::compile_with_assets(source, options, &resource, &binary, None, performance_checks)
+    compile(&resource, &binary)
+}
+
+pub fn check(
+    source: &str,
+    options: &loom_compiler::Options<'_>,
+    on_parsed: &mut dyn FnMut(),
+) -> Result<loom_compiler::Compiled, loom_compiler::CompileError> {
+    let Some(file) = options.source_id.map(Path::new) else {
+        return loom_compiler::check(source, options, on_parsed);
+    };
+    with_assets(file, |resource, binary| {
+        loom_compiler::check_with_assets(source, options, resource, binary, on_parsed)
+    })
 }
 
 pub fn is_module(source: &str) -> bool {
+    parse_module(source).is_some()
+}
+
+pub fn parse_module(source: &str) -> Option<loom_compiler::syntax::FileAst> {
     use loom_compiler::{Lexer, Parser, syntax::Stmt};
-    let Ok(tokens) = Lexer::new(source, 0, 1).tokens() else {
-        return false;
-    };
-    let Ok(file) = Parser::new(tokens, false).file(false) else {
-        return false;
-    };
-    file.roots.is_empty()
+    let tokens = Lexer::new(source, 0, 1).tokens().ok()?;
+    let file = Parser::new(tokens, false).file(false).ok()?;
+    let is_module = file.roots.is_empty()
         && file.handlers.is_empty()
         && file.sources.is_empty()
         && file.meta.is_empty()
@@ -179,7 +218,8 @@ pub fn is_module(source: &str) -> bool {
             })
             || !file.state.is_empty()
             || !file.types.is_empty()
-            || !file.module_imports.is_empty())
+            || !file.module_imports.is_empty());
+    is_module.then_some(file)
 }
 
 pub fn screens(root: &Path, exclude_modules: bool) -> std::collections::BTreeMap<String, PathBuf> {

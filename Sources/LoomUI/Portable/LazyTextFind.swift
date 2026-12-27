@@ -1,3 +1,4 @@
+import CLoomBridge
 import Foundation
 import LoomCore
 
@@ -5,9 +6,7 @@ public struct LoomTextFindLocation: Hashable {
     fileprivate let list: ObjectIdentifier, key: Value, path: [Int], range: NSRange, text: String
 }
 
-public struct LoomLazyTextMatch: Hashable {
-    fileprivate let search: UUID, index: Int
-}
+public struct LoomLazyTextMatch: Hashable { fileprivate let search: UUID, index: Int }
 
 public final class LoomLazyTextSearch {
     public typealias Status = LoomLazyTextFindStatus
@@ -15,18 +14,14 @@ public final class LoomLazyTextSearch {
     public var status: Status { buffer.status }
     public private(set) var matches: [LoomLazyTextMatch] = []
     public var processedRows: Int { buffer.processedRows }
-    public var isCurrent: Bool {
-        precondition(Thread.isMainThread)
-        return validate()
-    }
+    public var isCurrent: Bool { precondition(Thread.isMainThread); return validate() }
     public var totalRows: Int { buffer.totalRows }
 
     private let id = UUID()
     private weak var view: LoomView?, list: Element?, runtime: LoomRuntime?
     private let scope: LoomTextFindScope, themeIdentity: Int, visibilityGeneration: UInt64
     private let viewSize: CGSize, query: String, projection: LoomTextFindProjection
-    private var buffer: LoomLazyTextFindBuffer
-    private var retainsSelection = true
+    private var buffer: LoomLazyTextFindBuffer, retainsSelection = true
 
     fileprivate init(view: LoomView, list: Element, query: String, projection: LoomTextFindProjection) {
         (self.view, self.list, runtime) = (view, list, view.runtime)
@@ -52,36 +47,39 @@ public final class LoomLazyTextSearch {
 
     public func cancel() {
         precondition(Thread.isMainThread)
-        buffer.cancel()
-        releaseSelection()
-        matches.removeAll()
+        buffer.cancel(); releaseSelection(); matches.removeAll()
     }
 
     public func advance(maximumRows: Int = LoomLazyTextFindPlan.defaultBatchRows) {
         precondition(Thread.isMainThread)
         guard status == .searching, validate(), let view, let list, let runtime else { return }
-        let end = buffer.batchEnd(maximumRows: maximumRows)
-        let first = processedRows
-        let deadline = LoomHostClock.now + LoomLazyTextFindPlan.rowBudgetSeconds
+        let first = processedRows, deadline = LoomHostClock.now + LoomLazyTextFindPlan.rowBudgetSeconds
+        let end = loomRustControls ? 0 : buffer.batchEnd(maximumRows: maximumRows)
         let batch = LoomRuntime.TextProjectionBatch(runtime)
         let rows = view.findRows(of: list, scope: scope, projection: projection)
-        while processedRows < end {
-            if LoomLazyTextFindPlan.shouldStopForDeadline(processed: processedRows, first: first, now: LoomHostClock.now, deadline: deadline) { return }
+        while loomRustControls || processedRows < end {
+            if loomRustControls {
+                let next = loom_find_walk(processedRows, totalRows, first, maximumRows, buffer.remainingGlyphs, matches.count, LoomHostClock.now, deadline)
+                if next == -1 { break }
+                if next == -2 { return }
+                if next == -3 { _ = buffer.advanceRow(); buffer.markOmittedAndIncomplete(); return }
+            } else if LoomLazyTextFindPlan.shouldStopForDeadline(processed: processedRows, first: first, now: LoomHostClock.now, deadline: deadline) { return }
             let index = buffer.advanceRow()
-            guard buffer.canScanNextRow else { buffer.markOmittedAndIncomplete(); return }
+            guard loomRustControls || buffer.canScanNextRow else { buffer.markOmittedAndIncomplete(); return }
             let kept = rows?.row(at: index, glyphs: buffer.remainingGlyphs, projection: projection)
             guard let row = kept ?? readRow(index, of: list, in: runtime, for: view, batch: batch) else { buffer.markOmitted(); continue }
             if !row.texts.isComplete { buffer.markOmitted() }
             for match in row.texts.matches(query) {
-                guard buffer.records.count < LoomLazyTextFindBuffer.maximumResults else { buffer.markOmitted(); break }
+                guard loomRustControls || buffer.records.count < LoomLazyTextFindBuffer.maximumResults else { buffer.markOmitted(); break }
                 guard let path = row.paths[match.segmentID.index] else { buffer.markOmitted(); continue }
                 let segment = row.texts.segments[match.segmentID.index], text = (segment.text as NSString).substring(with: match.range)
                 guard let matchIndex = buffer.append(key: row.key, row: index, path: path, location: segment.sourceRange.location + match.range.location, length: match.range.length, text: text) else { break }
                 matches.append(LoomLazyTextMatch(search: id, index: matchIndex))
             }
-            buffer.remainingGlyphs -= row.glyphs
+            buffer.remainingGlyphs = loomRustControls ? loom_find_balance(buffer.remainingGlyphs, row.glyphs) : buffer.remainingGlyphs - row.glyphs
             if !validate() { return }
-            if kept == nil, list.lazyRows?[index].map(view.hasOpenSpoiler) != true { rows?.keep(row, at: index) }
+            let spoiler = kept == nil && list.lazyRows?[index].map(view.hasOpenSpoiler) == true
+            if loomRustControls ? loom_find_retain(kept != nil, spoiler) : kept == nil && !spoiler { rows?.keep(row, at: index) }
         }
         buffer.finishBatchIfComplete()
     }
@@ -108,7 +106,7 @@ public final class LoomLazyTextSearch {
         view.scroll(target.scroll, toOffset: target.offset, animated: false)
         view.updateNow()
         guard let element = LoomTextFindPath.element(at: result.path, within: row, build: { _ = view.buildRow($1, of: $0) }), let text = view.laidText(of: element),
-              resultRange.upperBound <= text.length, text.substring(with: resultRange) == result.text else { return nil }
+              LoomShownTextSelection.holds(resultRange, length: text.length), text.substring(with: resultRange) == result.text else { return nil }
         LoomTextFindPath.center(element, frame: \.layoutFrameInRoot) { strip, distance in
             view.scroll(strip, byX: distance)
             view.updateNow()
@@ -126,10 +124,10 @@ public final class LoomLazyTextSearch {
         guard let row = list.lazyRows?[result.row], row.key == result.key,
               let element = LoomTextFindPath.element(at: result.path, within: row) else { return nil }
         for (index, entry) in state.entries.enumerated() where entry.element === element {
-            if NSIntersectionRange(entry.sourceRange, resultRange) == resultRange,
-               entry.text?.substring(with: resultRange) == result.text {
-                return LoomRenderedTextMatch(segmentID: LoomRenderedTextID(generation: snapshot.generation, index: index), range: NSRange(location: resultRange.location - entry.sourceRange.location, length: resultRange.length))
-            }
+            let offset = loomRustControls ? loom_find_within(entry.sourceRange.location, entry.sourceRange.length, result.location, result.length, entry.text?.length ?? 0)
+                : NSIntersectionRange(entry.sourceRange, resultRange) == resultRange ? result.location - entry.sourceRange.location : -1
+            guard offset >= 0, entry.text?.substring(with: resultRange) == result.text else { continue }
+            return LoomRenderedTextMatch(segmentID: LoomRenderedTextID(generation: snapshot.generation, index: index), range: NSRange(location: offset, length: result.length))
         }
         return nil
     }
@@ -149,14 +147,11 @@ public final class LoomLazyTextSearch {
 
     private func validate() -> Bool {
         guard status != .cancelled, status != .invalidated else { return false }
-        guard let view, let list, let runtime, view.runtime === runtime, !view.hasPendingUpdate,
-              !view.isHiddenOrHasHiddenAncestor, view.interactionHidden.isEmpty,
-              view.theme.identity == themeIdentity,
-              view.textVisibilityGeneration == visibilityGeneration, view.bounds.size == viewSize,
+        guard let view, let list, let runtime, view.permitsTextSearch(true),
+              loomRustControls ? loom_find_valid(view.runtime === runtime, view.theme.identity, themeIdentity, view.textVisibilityGeneration, visibilityGeneration, view.bounds.width, view.bounds.height, viewSize.width, viewSize.height)
+                : (view.runtime === runtime && view.theme.identity == themeIdentity && view.textVisibilityGeneration == visibilityGeneration && view.bounds.size == viewSize),
               scope.holds(for: list, in: runtime) else {
-            buffer.invalidate()
-            releaseSelection()
-            matches.removeAll()
+            buffer.invalidate(); releaseSelection(); matches.removeAll()
             return false
         }
         return true
@@ -164,10 +159,13 @@ public final class LoomLazyTextSearch {
 }
 
 extension LoomView {
+    fileprivate func permitsTextSearch(_ trusted: Bool) -> Bool {
+        loomRustControls ? loom_find_access(trusted, hasPendingUpdate, isHiddenOrHasHiddenAncestor, !interactionHidden.isEmpty)
+            : trusted && !hasPendingUpdate && !isHiddenOrHasHiddenAncestor && interactionHidden.isEmpty
+    }
     public func makeTextSearch(in list: Element, query: String, projection: LoomTextFindProjection = LoomTextFindProjection()) -> LoomLazyTextSearch? {
         precondition(Thread.isMainThread)
-        guard trust == .app, !hasPendingUpdate, !isHiddenOrHasHiddenAncestor, interactionHidden.isEmpty,
-              LoomTextFindScope.canSearch(list, in: runtime) else { return nil }
+        guard permitsTextSearch(trust == .app), LoomTextFindScope.canSearch(list, in: runtime) else { return nil }
         return LoomLazyTextSearch(view: self, list: list, query: query, projection: projection)
     }
 }

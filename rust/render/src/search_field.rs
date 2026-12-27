@@ -110,9 +110,13 @@ impl SearchField {
         drawn.map(|at| images.len() + at).or(images.len().checked_sub(1))
     }
 
+    pub fn query_area(&self, output: &crate::page_text::TextOutput<'_>) -> Frame {
+        Self::clip(self.frame, self.rtl, self.model.loading, output.written_pictures(), output.written_icons())
+    }
+
     pub fn icon(
         request: &TextRequest<'_>,
-        name: &'static str,
+        name: impl Into<std::borrow::Cow<'static, str>>,
         side: f64,
         tint: Option<u32>,
         gray: u32,

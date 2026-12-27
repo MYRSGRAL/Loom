@@ -61,18 +61,18 @@ extension LoomLayerScrollMotion {
         LoomGlideTrace.log("input phase=\(sample.phase.rawValue) momentum=\(sample.momentumPhase.rawValue) dy=\(LoomGlideTrace.f(CGFloat(-sample.acceleratedDeltaY))) raw=\(LoomGlideTrace.f(CGFloat(-sample.unacceleratedDeltaY))) count=\(sample.scrollCount) precise=\(event.hasPreciseScrollingDeltas ? 1 : 0) t=\(String(format: "%.4f", sample.timestamp - LoomTraceClock.origin)) age=\(String(format: "%.1f", (now - sample.timestamp) * 1000)) touched=\(touchedScroll == nil ? 0 : 1) glide=\(glide.owned ? 1 : 0)")
     }
 
-    func absorbSystemMomentum(_ event: LoomInputEvent) -> Bool {
+    func absorbSystemMomentum(_ event: LoomInputEvent, _ policy: LoomWheelPolicy?) -> Bool {
         let momentum = event.eventMomentum
-        guard event.eventPhase.isEmpty, !momentum.isEmpty else { return false }
+        guard policy?.momentum ?? (event.eventPhase.isEmpty && !momentum.isEmpty) else { return false }
         if LoomLayerScrolling.logsMomentum {
             NSLog("loom.momentum t=%.5f dy=%.3f momentum=%lu glide=%d", event.timestamp, Double(-event.scrollingDeltaY), momentum.rawValue, glide.owned ? 1 : 0)
         }
         guard glide.owned, trackpad != nil else { return true }
         trackpad?.receive(event.loomTrackpadSample, momentum: true)
-        guard momentum.contains(.ended) || momentum.contains(.cancelled), let e = glide.element, let model = trackpad else { return true }
+        guard policy?.momentumEnded ?? (momentum.contains(.ended) || momentum.contains(.cancelled)), let e = glide.element, let model = trackpad else { return true }
         let now = glide.now?() ?? LoomHostClock.now
         var shown = e.scrollOffset.y
-        if let layer = e.renderObject as? ScrollLayer, let track = layer.glideTrack {
+        if view?.rustScrollSurface != true, let layer = e.renderObject as? ScrollLayer, let track = layer.glideTrack {
             shown = track.offset(at: layer.content.convertTime(now, from: nil))
         }
         if model.freezes(shown) {
@@ -83,10 +83,9 @@ extension LoomLayerScrollMotion {
     }
 
     func beginTrackpad(_ e: Element, _ sample: ScrollGestureVelocityModel.Event) {
-        let scale = max(1, (e.renderObject as? LoomMotionLayer)?.contentsScale ?? 2)
+        let scale = max(1, view?.rustScrollSurface == true ? view?.renderer.scale ?? 2 : (e.renderObject as? LoomMotionLayer)?.contentsScale ?? 2)
         trackpad = LoomTrackpad(sample, track(e), e.scrollOffset.y, scale)
-        trackpadElement = e
-        trackpadGestureEnded = false
+        (trackpadElement, trackpadGestureEnded) = (e, false)
     }
 
     func synchronizeDeferredTrackpad() {
@@ -107,7 +106,7 @@ extension LoomLayerScrollMotion {
         guard step.by != 0 else { return }
         if step.place { place(e, step.origin) } else { view.scrollByUser(e, by: step.by) }
         movedUnderPointer = e
-        if !view.rustDeferredLayout { (e.renderObject as? ScrollLayer)?.flashIndicator() }
+        if !view.rustScrollSurface { (e.renderObject as? ScrollLayer)?.flashIndicator() }
     }
 
     func releaseTrackpad(_ e: Element, _ s: State) {
@@ -115,34 +114,36 @@ extension LoomLayerScrollMotion {
         trackpadGestureEnded = true
         move(e, with: trackpad, lift: true)
         let seed = CGFloat(trackpad.releaseVelocity)
-        let outOfBounds = e.overscrollY != 0
-        if seed != 0 || outOfBounds, startPhysicsGlide(e, velocity: seed) { return }
-        if outOfBounds { place(e, min(max(0, e.scrollOffset.y), e.maxScrollOffset), force: true) }
+        if loomRustControls {
+            let recovery = loom_wheel_release(e.scrollPosition, e.maxScrollOffset, seed)
+            if !recovery.isNaN, startPhysicsGlide(e, velocity: seed) { return }
+            if recovery.isFinite { place(e, recovery, force: true) }
+        } else {
+            let outOfBounds = e.overscrollY != 0
+            if seed != 0 || outOfBounds, startPhysicsGlide(e, velocity: seed) { return }
+            if outOfBounds { place(e, min(max(0, e.scrollOffset.y), e.maxScrollOffset), force: true) }
+        }
         scheduleLiveEnd(s, e)
     }
 
     @discardableResult
     func startPhysicsGlide(_ e: Element, velocity v: CGFloat) -> Bool {
-        guard let view, e.rendered, let layer = e.renderObject as? ScrollLayer, !layer.horizontal else { return false }
+        guard let view, e.rendered, e.kind != .hscroll else { return false }
+        let layer = view.rustScrollSurface ? nil : e.renderObject as? ScrollLayer
+        guard view.rustScrollSurface || layer?.horizontal == false else { return false }
         if glide.owned { stopGlide(touching: true, reason: "release") }
         let t = glide.now?() ?? LoomHostClock.now
         let model = e.scrollOffset.y
-        let plan = glidePlan(e, layer, at: t, from: model, velocity: v)
+        let plan = track(e).glide(at: t, from: model, velocity: v, scale: layer?.contentsScale ?? view.renderer.scale, frames: glideFrames(at: t))
         guard plan.finish > t else { return false }
         glide.release()
-        glide.element = e
-        glide.owned = true
-        glide.projectsLazyRows = view.runtime.lazyForEaches.contains { $0.verticalListPlace?.scroll === e }
+        (glide.element, glide.owned) = (e, true)
+        glide.projectsLazyRows = layer != nil && view.runtime.lazyForEaches.contains { $0.verticalListPlace?.scroll === e }
         glide.reachFraction = glide.projectsLazyRows ? LoomLayerScrolling.glideRampStart : 1
-        reportGlidePath(of: layer, e)
-        glide.lastModel = model
-        glide.lastMaxY = e.maxScrollOffset
-        glide.issued = false
-        glide.plan = plan
-        glide.reason = "release"
-        LoomTraceClock.glideActive = true
-        gliding = true
-        lastInput = LoomHostClock.now
+        if let layer { reportGlidePath(of: layer, e) }
+        (glide.lastModel, glide.lastMaxY) = (model, e.maxScrollOffset)
+        (glide.issued, glide.plan, glide.reason) = (false, plan, "release")
+        (LoomTraceClock.glideActive, gliding, lastInput) = (true, true, LoomHostClock.now)
         if LoomGlideTrace.enabled {
             LoomGlideTrace.log("physics v=\(String(format: "%.1f", Double(v))) model=\(LoomGlideTrace.f(model)) rest=\(LoomGlideTrace.f(plan.rest)) bounce=\(plan.bounceTime.map { String(format: "%.3f", $0 - t) } ?? "-") finish=\(String(format: "%.3f", plan.finish - t))")
         }

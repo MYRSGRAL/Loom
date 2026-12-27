@@ -33,17 +33,27 @@ impl Margins {
         };
         let (keys, fields) = values.record(meta)?;
         let mut margins = Self::default();
+        let mut suppress_row_motion = false;
         for (&key, &field) in keys.iter().zip(fields) {
             let margin = values.double(field).filter(|m| m.is_finite() && *m >= 0.0);
             match values.string(key)? {
                 "lazyMargin" => margins.list = margin,
                 "lazyGridMargin" => margins.grid = margin,
                 "structuralAnimation" => margins.structural = margin,
+                "table" => suppress_row_motion = values.truth(values.lookup(field, "suppressRowMotion")?)?,
                 "pixelSnap" => margins.fractional = true,
                 _ => {}
             }
         }
+        if suppress_row_motion {
+            margins.structural = Some(0.0);
+        }
         Ok(margins)
+    }
+
+    pub fn keep_nearest(&mut self) {
+        self.list = Some(ROW_PADDING);
+        self.grid = None;
     }
 
     fn ahead(self, grid: bool) -> f64 {
@@ -510,8 +520,9 @@ impl PageLayout {
             let mut index = if grid { state.row_start(low) } else { low };
             while index < count && state.offsets[index] < last && pin.len() < limit {
                 let (row, height) = (state.elements[index], state.heights[index]);
-                let shown = height > 0.5 && state.offsets[index] + height > first + 0.5;
-                if row != NIL && index != sticky && shown && !(grid && state.section_start(index).1) {
+                if row != NIL && Self::can_pin_row(
+                    state.offsets[index], height, first, index == sticky, grid && state.section_start(index).1,
+                ) {
                     pin.push(PinnedRow {
                         row,
                         identity: self.identity(row),
@@ -550,6 +561,10 @@ impl PageLayout {
         }
     }
 
+    pub fn can_pin_row(offset: f64, height: f64, first: f64, sticky: bool, header: bool) -> bool {
+        !sticky && !header && height > 0.5 && offset + height > first + 0.5
+    }
+
     fn survivor(
         &self,
         pin: &Pin,
@@ -568,6 +583,10 @@ impl PageLayout {
         }
         places.clear();
         places.extend(iter);
+        Self::stable_row(places, starts)
+    }
+
+    pub fn stable_row(places: &[(usize, f64)], starts: &mut Vec<f64>) -> Option<(usize, f64)> {
         if places.is_sorted_by(|a, b| a.1 <= b.1) {
             return places.first().copied();
         }

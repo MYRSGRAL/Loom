@@ -726,3 +726,867 @@ mod tests {
         );
     }
 }
+
+use loom_runtime::controls::scroll::{PageDirection, ScrollPosition};
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Viewport {
+    value: f64,
+    limit: f64,
+    length: f64,
+    leading: f64,
+    trailing: f64,
+    horizontal: bool,
+}
+
+impl Viewport {
+    pub fn position(self) -> ScrollPosition {
+        ScrollPosition {
+            value: self.value,
+            furthest: self.limit,
+            viewport: self.length,
+            page_length: ScrollPosition::page_step(
+                self.length,
+                if self.horizontal {
+                    [0., 0.]
+                } else {
+                    [self.leading, self.trailing]
+                },
+            ),
+            horizontal: self.horizontal,
+            sticks_to_bottom: false,
+        }
+    }
+
+    pub fn turn(self, direction: u8) -> f64 {
+        let page = match direction {
+            0 => PageDirection::Left,
+            1 => PageDirection::Right,
+            2 => PageDirection::Up,
+            _ => PageDirection::Down,
+        };
+        self.position().turning(page, None).unwrap_or(f64::NAN)
+    }
+
+    pub fn motion(self, delta: f64) -> f64 {
+        let mut position = self.position();
+        if position.move_by(delta) {
+            position.value
+        } else {
+            f64::NAN
+        }
+    }
+}
+
+#[repr(C)]
+pub struct GlideTick {
+    offset: f64,
+    done: bool,
+    elastic: bool,
+    position: bool,
+}
+
+impl GlideTick {
+    pub fn at(plan: &GlidePlan, time: f64, current: f64, limit: f64, prepare: bool) -> Self {
+        let done = time >= plan.finish();
+        let offset = if done { plan.rest() } else { plan.offset(time) };
+        Self::new(offset, done, current, limit, prepare && !done)
+    }
+    pub fn new(offset: f64, done: bool, current: f64, limit: f64, prepare: bool) -> Self {
+        let elastic = offset < 0. || offset > limit;
+        Self {
+            offset,
+            done,
+            elastic,
+            position: prepare || current != offset || elastic,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct WheelPolicy {
+    clear_touch: bool,
+    momentum: bool,
+    momentum_ended: bool,
+    gesture: bool,
+    deferred: bool,
+    lifted: bool,
+    touch_down: bool,
+    may_begin: bool,
+    began: bool,
+    defer_start: bool,
+    defer_change: bool,
+}
+
+impl WheelPolicy {
+    pub fn event(phase: u64, momentum: u64, precise: bool, can_defer: bool, hold: bool) -> Self {
+        let contains = |flags: u64, mask: Phase| flags & mask.0 != 0;
+        let ended = |flags| contains(flags, Phase::ENDED) || contains(flags, Phase::CANCELLED);
+        let may_begin = contains(phase, Phase::MAY_BEGIN);
+        let began = contains(phase, Phase::BEGAN);
+        let phase = Phase(phase);
+        let defer_start = phase == Phase::BEGAN && can_defer && hold;
+        let defer_change = phase == Phase::CHANGED && can_defer;
+        Self {
+            clear_touch: phase == Phase::NONE && momentum == 0,
+            momentum: phase == Phase::NONE && momentum != 0,
+            momentum_ended: ended(momentum),
+            gesture: precise && phase != Phase::NONE,
+            deferred: defer_change
+                || (can_defer && phase == Phase::NONE)
+                || (precise && defer_start),
+            lifted: ended(phase.0),
+            touch_down: may_begin || began,
+            may_begin,
+            began,
+            defer_start,
+            defer_change,
+        }
+    }
+}
+
+pub fn steps_directly(period: f64, divisor: f64, elapsed: f64) -> bool {
+    let native = if period > 0. {
+        period / divisor.max(1.)
+    } else {
+        1. / 120.
+    };
+    elapsed >= native * 0.75
+}
+
+pub fn wheel_queue(queued: f64, dy: f64, offset: f64, limit: f64) -> f64 {
+    let start = loom_motion::clamped(offset, limit);
+    queued.max(-start).min(limit - start) + dy
+}
+
+pub fn reversed(queued: f64, dy: f64) -> bool {
+    (queued < 0. && dy > 0.) || (queued > 0. && dy < 0.)
+}
+pub fn caught(value: f64, limit: f64, residual: f64) -> ControlRect {
+    let viewport = Viewport {
+        value,
+        limit,
+        length: 0.,
+        leading: 0.,
+        trailing: 0.,
+        horizontal: false,
+    };
+    let caught = viewport.position().caught(residual);
+    ControlRect {
+        x: caught.offset,
+        y: caught.overshoot.unwrap_or(f64::NAN),
+        ..Default::default()
+    }
+}
+
+pub fn glide_value(sample: f64, translation: f64, position: f64, lead: f64) -> f64 {
+    let offset = if sample.is_nan() {
+        -position
+    } else {
+        translation + sample
+    };
+    if lead.is_nan() {
+        offset
+    } else {
+        lead - offset - position
+    }
+}
+impl From<JumpPlan> for NavigationPlan {
+    fn from(plan: JumpPlan) -> Self {
+        Self {
+            origin: plan.origin,
+            far: plan.far,
+            settle_may_near: plan.may_near,
+            resets_residuals: plan.reset,
+            far_from: plan.far_from,
+            near_from: plan.near_from,
+            trail_from: plan.trail_from,
+            trail_until: plan.trail_until,
+            to_bottom: plan.bottom,
+        }
+    }
+}
+pub fn spring_parameters(duration: f64, settle: f64) -> ControlRect {
+    let omega = settle / duration.max(0.05);
+    ControlRect {
+        x: omega * omega,
+        y: 2. * omega,
+        ..Default::default()
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct IndicatorStyle {
+    width: f64,
+    expanded: f64,
+    inset: f64,
+    radius: f64,
+    top: f64,
+    bottom: f64,
+    styled: bool,
+}
+fn value_or(value: f64, fallback: f64) -> f64 {
+    if value.is_nan() { fallback } else { value }
+}
+impl IndicatorStyle {
+    pub fn width(self, hover: bool) -> f64 {
+        let width = value_or(self.width, Scroller::WIDTH);
+        if hover {
+            value_or(self.expanded, Scroller::HOVER_WIDTH.max(width))
+        } else {
+            width
+        }
+    }
+    pub fn inset(self) -> f64 {
+        value_or(self.inset, Scroller::INSET)
+    }
+    pub fn radius(self, width: f64, hover: bool) -> f64 {
+        if hover {
+            width / 2.
+        } else {
+            value_or(self.radius, width / 2.).min(width / 2.)
+        }
+    }
+    pub fn insets(self, top: f64, bottom: f64, chrome_top: f64, chrome_bottom: f64) -> ControlRect {
+        let inset = |scroll: f64, chrome: f64, extra: f64| {
+            if extra.is_nan() {
+                scroll
+            } else {
+                scroll.max(chrome) + extra
+            }
+        };
+        ControlRect {
+            x: inset(top, chrome_top, self.top),
+            y: inset(bottom, chrome_bottom, self.bottom),
+            ..Default::default()
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct Track {
+    top: f64,
+    length: f64,
+    start: f64,
+    track: f64,
+    needed: bool,
+}
+pub fn indicator_track(
+    style: IndicatorStyle,
+    height: f64,
+    content: f64,
+    top: f64,
+    bottom: f64,
+    chrome_top: f64,
+    chrome_bottom: f64,
+    margin: f64,
+    minimum: f64,
+) -> Track {
+    let insets = style.insets(top, bottom, chrome_top, chrome_bottom);
+    let (top, bottom) = if style.styled {
+        (insets.x, insets.y)
+    } else {
+        (top.max(0.), bottom.max(0.))
+    };
+    let length = height - top - bottom;
+    let start = top + margin;
+    let track = if minimum > 0. {
+        minimum.max(length - margin * 2.)
+    } else {
+        length - margin * 2.
+    };
+    let bar = Scroller {
+        start,
+        track,
+        visible: height,
+        content,
+    };
+    Track {
+        top,
+        length,
+        start,
+        track,
+        needed: (minimum > 0. || length > margin * 2.) && bar.needed(),
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Knob {
+    bar: ScrollBar,
+    style: IndicatorStyle,
+    width: f64,
+    normal: f64,
+    hover: f64,
+    offset: f64,
+}
+impl Knob {
+    pub fn frame(self, expanded: bool, scale: f64) -> ControlRect {
+        let bar = Scroller::from(self.bar);
+        let rounded = |value: f64| {
+            if scale.is_nan() {
+                value
+            } else {
+                (value * scale).round() / scale
+            }
+        };
+        let height = rounded(bar.length(self.offset));
+        let y = rounded(bar.position(self.offset, height));
+        let width = value_or(
+            if expanded { self.hover } else { self.normal },
+            self.style.width(expanded),
+        );
+        ControlRect {
+            x: self.width - self.style.inset() - width,
+            y,
+            width,
+            height,
+        }
+    }
+    pub fn contains(self, x: f64, y: f64, top: f64, length: f64) -> bool {
+        let edge = self.width - Scroller::REACH;
+        let left = if self.style.styled {
+            edge.min(self.frame(false, f64::NAN).x)
+                .min(self.frame(true, f64::NAN).x)
+        } else {
+            edge
+        };
+        x >= left && x <= self.width && y >= top && y < top + length
+    }
+    pub fn drag(self, y: f64, grab: f64, scale: f64) -> f64 {
+        Scroller::from(self.bar).offset(y, grab, self.frame(false, scale).height)
+    }
+}
+
+use loom_runtime::controls::wheel::{Phase as RoutePhase, ScrollOutcome, ScrollRoute};
+
+#[repr(C)]
+#[derive(Default)]
+pub struct WheelRoute {
+    target: u8,
+    momentum: u8,
+    delivery: u8,
+    phase: u8,
+    inertia: u8,
+    resolved: bool,
+    claims: bool,
+    needs_hit: bool,
+}
+
+pub fn route(
+    phase: u64,
+    momentum: u64,
+    target: bool,
+    resolved: bool,
+    coasting: bool,
+    claims: bool,
+    hit: i8,
+) -> WheelRoute {
+    let mut state =
+        ScrollRoute::from_bindings(target.then_some(1), resolved, coasting.then_some(2), claims);
+    let phase = RoutePhase::from_flags(phase);
+    let momentum = RoutePhase::from_flags(momentum);
+    if hit < 0 && state.needs_hit(phase, momentum) {
+        return WheelRoute {
+            needs_hit: true,
+            ..Default::default()
+        };
+    }
+    let outcome = state.route(phase, momentum, || (hit > 0).then_some(3));
+    let (target, resolved, coasting, claims) = state.bindings();
+    let code = |phase| match phase {
+        RoutePhase::None => 0,
+        RoutePhase::Began => 1,
+        RoutePhase::Ended => 3,
+        RoutePhase::Cancelled => 4,
+        _ => 2,
+    };
+    let (delivery, phase, inertia) = match outcome {
+        ScrollOutcome::Pass => (0, 0, 0),
+        ScrollOutcome::Swallow => (4, 0, 0),
+        ScrollOutcome::Deliver {
+            instance,
+            phase,
+            momentum,
+        } => (instance as u8, code(phase), code(momentum)),
+    };
+    WheelRoute {
+        target: target.unwrap_or_default() as u8,
+        momentum: coasting.unwrap_or_default() as u8,
+        delivery,
+        phase,
+        inertia,
+        resolved,
+        claims,
+        needs_hit: false,
+    }
+}
+
+pub fn destination(
+    to: f64,
+    shown: f64,
+    position: f64,
+    limit: f64,
+    bottom: bool,
+    aim: f64,
+    explicit: bool,
+) -> f64 {
+    if bottom && !explicit {
+        limit
+    } else {
+        loom_motion::clamped(
+            if explicit {
+                aim
+            } else {
+                to + (position - shown)
+            },
+            limit,
+        )
+    }
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct ScrollDecision {
+    pub move_by: f64,
+    pub wait: bool,
+    pub fly: bool,
+    pub cancel: bool,
+}
+
+pub fn decision(target: f64, old: f64, animated: bool, duration: f64) -> ScrollDecision {
+    let active = animated && duration > 0.;
+    ScrollDecision {
+        move_by: target - old,
+        wait: active && target == old,
+        fly: active && target != old,
+        cancel: !animated || duration <= 0.,
+    }
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct Pin {
+    edge: bool,
+    populated: bool,
+}
+
+pub fn pin(
+    held: bool,
+    bottom: bool,
+    sticky: bool,
+    rtl: bool,
+    value: f64,
+    limit: f64,
+    height: f64,
+    lead: f64,
+    top: f64,
+    end: f64,
+    padding: f64,
+) -> Pin {
+    let edge = !held
+        && if bottom {
+            sticky
+        } else if rtl {
+            value >= limit - 0.5
+        } else {
+            value <= 0.5
+        };
+    Pin {
+        edge,
+        populated: height - lead > top + end + padding + 0.5,
+    }
+}
+
+pub fn pin_target(
+    value: f64,
+    before: f64,
+    after: f64,
+    elastic: bool,
+    rtl: bool,
+    old: f64,
+    new: f64,
+) -> f64 {
+    let next = value + if rtl { old - new } else { new - old };
+    if elastic && (value < 0. || value > before + 0.5) {
+        next
+    } else {
+        loom_motion::clamped(next, after)
+    }
+}
+
+#[cfg(test)]
+mod wheel_route_tests {
+    use super::*;
+    #[test]
+    fn resolution_is_lazy_and_lost_momentum_is_swallowed() {
+        assert!(!route(32, 0, false, false, false, false, -1).needs_hit);
+        assert!(route(1, 0, false, false, false, false, -1).needs_hit);
+        let begin = route(1, 0, false, false, false, false, 1);
+        assert!(begin.resolved);
+        assert_eq!((begin.delivery, begin.target, begin.phase), (3, 3, 1));
+        let end = route(8, 0, true, true, false, false, -1);
+        assert_eq!((end.delivery, end.momentum, end.phase), (1, 1, 3));
+        assert!(!end.resolved && end.claims);
+        assert_eq!(route(0, 4, false, false, true, true, -1).delivery, 2);
+        let gone = route(0, 8, false, false, false, true, -1);
+        assert_eq!(gone.delivery, 4);
+        assert!(!gone.claims);
+    }
+
+    #[test]
+    fn row_pins_follow_the_visible_edge_and_keep_overscroll() {
+        assert!(pin(false, false, false, true, 199.5, 200., 40., 0., 0., 0., 0.).edge);
+        assert_eq!(pin_target(199., 200., 200., false, true, 10., 1.), 200.);
+        assert_eq!(pin_target(-8., 200., 200., true, false, 10., 1.), -17.);
+        assert_eq!(destination(199., 100., 93., 202., true, 0., false), 202.);
+        assert_eq!(destination(199., 100., 93., 202., true, 41., true), 41.);
+    }
+}
+
+#[derive(Default)]
+#[repr(C)]
+pub struct WheelMotion {
+    reset: bool,
+    defer: bool,
+    acquire: bool,
+    release: bool,
+    prime: bool,
+    mark: bool,
+    frames: bool,
+}
+impl WheelPolicy {
+    pub fn motion(
+        self,
+        same: bool,
+        ended: bool,
+        direct: bool,
+        can_defer: bool,
+        holds: bool,
+        tracking: bool,
+        gliding: bool,
+        primed: bool,
+    ) -> WheelMotion {
+        let reset = self.may_begin || self.began || !same || ended;
+        let defer = !self.may_begin && (self.defer_start || self.defer_change && !direct);
+        let tracking = if self.may_begin {
+            can_defer && holds
+        } else {
+            (self.began || tracking) && (!self.lifted || defer)
+        };
+        WheelMotion {
+            reset,
+            defer,
+            acquire: self.touch_down && !self.lifted,
+            release: !defer && !self.may_begin && self.lifted,
+            prime: self.may_begin && tracking,
+            mark: !self.may_begin && !defer && tracking && !primed,
+            frames: defer || can_defer && (tracking || !self.may_begin && gliding),
+        }
+    }
+}
+
+#[derive(Default)]
+#[repr(C)]
+pub struct WheelMove {
+    start: f64,
+    settle: bool,
+    report: bool,
+}
+pub fn wheel_move(value: f64, limit: f64, delta: f64) -> WheelMove {
+    let start = loom_motion::clamped(value, limit);
+    WheelMove {
+        start,
+        settle: value != start,
+        report: loom_motion::clamped(start + delta, limit) != start,
+    }
+}
+pub fn release_bounce(value: f64, limit: f64, velocity: f64) -> f64 {
+    let held = loom_motion::clamped(value, limit);
+    if value != held {
+        held
+    } else if velocity != 0. {
+        f64::INFINITY
+    } else {
+        f64::NAN
+    }
+}
+pub fn bounce_speed(delta: f64, now: f64, last: f64) -> f64 {
+    let dt = if last.is_nan() {
+        1. / 60.
+    } else {
+        (now - last).clamp(1. / 240., 0.1)
+    };
+    -delta / dt
+}
+
+#[cfg(test)]
+mod wheel_action_tests {
+    use super::*;
+    #[test]
+    fn touch_defers_until_frames_and_releases_on_lift() {
+        let motion = |phase: Phase, direct| {
+            WheelPolicy::event(phase.0, 0, true, true, true)
+                .motion(true, false, direct, true, true, true, false, true)
+        };
+        let down = motion(Phase::BEGAN, false);
+        assert!(down.reset && down.defer && down.frames && down.acquire);
+        assert!(!motion(Phase::CHANGED, true).defer);
+        let up = motion(Phase::ENDED, false);
+        assert!(up.release && !up.reset && !up.defer);
+    }
+    #[test]
+    fn wheel_at_an_edge_recovers_before_requesting_the_next_delta() {
+        let step = wheel_move(-15., 80., -1.);
+        assert_eq!(step.start, 0.);
+        assert!(step.settle && !step.report);
+        assert!(wheel_move(-15., 80., 1.).report);
+        assert_eq!(release_bounce(108., 80., 0.), 80.);
+        assert!(release_bounce(60., 80., 0.).is_nan());
+    }
+}
+
+pub fn stretches(edges: ScrollEdges, scroll: bool, offset: f64, delta: f64) -> bool {
+    scroll
+        && (if delta > 0. {
+            offset <= 0.
+        } else {
+            offset >= edges.limit
+        })
+        && stretch::reaches(edges.into(), offset - delta)
+}
+
+use loom_runtime::layout::page::PageLayout;
+
+pub fn pin_survivor(positions: &[f64], grid: bool) -> isize {
+    let mut valid = positions
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(_, y)| !y.is_nan());
+    let choice = if grid || positions.len() == 1 {
+        valid.next()
+    } else {
+        PageLayout::stable_row(&valid.collect::<Vec<_>>(), &mut Vec::new())
+    };
+    choice.map_or(-1, |(index, _)| index as isize)
+}
+pub fn pin_window(
+    offset: f64,
+    top: f64,
+    rtl: bool,
+    width: f64,
+    height: f64,
+    across: bool,
+) -> ControlRect {
+    let first = (if rtl { -offset } else { offset }) - top;
+    let last = first + if across { width } else { height };
+    ControlRect {
+        x: first,
+        y: last,
+        ..Default::default()
+    }
+}
+
+pub fn stay(
+    plan: Option<&GlidePlan>,
+    from: f64,
+    velocity: f64,
+    top: f64,
+    bottom: f64,
+    height: f64,
+    now: f64,
+) -> f64 {
+    let forward = plan.map_or(velocity >= 0., |p| p.rest() >= p.anchor());
+    let time = |offset: f64| {
+        if let Some(plan) = plan {
+            return plan.time_reaching(offset).max(now);
+        }
+        let distance = if forward {
+            offset - from
+        } else {
+            from - offset
+        };
+        if distance <= 0. {
+            now
+        } else if velocity == 0. {
+            f64::INFINITY
+        } else {
+            now + distance / velocity.abs()
+        }
+    };
+    let above = top - height;
+    let (enters, leaves) = if forward {
+        (time(above), time(bottom))
+    } else {
+        (time(bottom), time(above))
+    };
+    if leaves.is_finite() {
+        leaves - enters
+    } else {
+        f64::INFINITY
+    }
+}
+
+fn crossed(times: &[f64], offsets: &[f64], origin: f64, kinks: &[f64]) -> Option<GlideSamples> {
+    let count = times.len().min(offsets.len());
+    if count > 1_048_576 || kinks.len() > 1_048_576 {
+        return None;
+    }
+    let mut sorted = kinks
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .collect::<Vec<_>>();
+    sorted.sort_by(f64::total_cmp);
+    let mut result = GlideSamples::default();
+    result.times.reserve(count);
+    result.offsets.reserve(count);
+    for i in 0..count {
+        let track = origin + offsets[i];
+        if i > 0 && !sorted.is_empty() {
+            let prev = origin + offsets[i - 1];
+            let low = sorted.partition_point(|&v| v <= prev.min(track));
+            let high = sorted.partition_point(|&v| v < prev.max(track));
+            if high > low {
+                if high - low + result.times.len() > 1_048_576 {
+                    return None;
+                }
+                for at in low..high {
+                    let kink = sorted[if prev < track {
+                        at
+                    } else {
+                        low + (high - 1 - at)
+                    }];
+                    let p = (kink - prev) / (track - prev);
+                    result
+                        .times
+                        .push(times[i - 1] + (times[i] - times[i - 1]) * p);
+                    result.offsets.push(prev + (track - prev) * p);
+                }
+            }
+        }
+        result.times.push(times[i]);
+        result.offsets.push(track);
+    }
+    Some(result)
+}
+pub fn follow(times: &[f64], offsets: &[f64], origin: f64, kinks: &[f64]) -> LoomBridgeAnswer {
+    keep(
+        |s: &GlideSamples| s.times.len(),
+        || crossed(times, offsets, origin, kinks),
+    )
+}
+pub fn course(id: u64, from: f64, v: f64, top: f64, bottom: f64, height: f64, now: f64) -> f64 {
+    if id == 0 {
+        return stay(None, from, v, top, bottom, height, now);
+    }
+    with::<GlidePlan, _>(id, |plan| {
+        stay(Some(plan), from, v, top, bottom, height, now)
+    })
+    .unwrap_or(f64::INFINITY)
+}
+
+#[cfg(test)]
+mod anchor_tests {
+    use super::*;
+    #[test]
+    fn offset_crossings_follow_backwards_and_forwards_in_order() {
+        let result = crossed(&[1., 2., 3.], &[10., 0., 10.], 5., &[7., 13., 7., 5., 15.]).unwrap();
+        assert_eq!(result.offsets, [15., 13., 7., 7., 5., 7., 7., 13., 15.]);
+        assert_eq!(result.times, [1., 1.2, 1.8, 1.8, 2., 2.2, 2.2, 2.8, 3.]);
+    }
+    #[test]
+    fn order_preserves_the_earliest_surviving_anchor() {
+        assert_eq!(pin_survivor(&[50., f64::NAN, 5., 8., 8.], false), 2);
+        assert_eq!(pin_survivor(&[50., f64::NAN, 5., 8., 8.], true), 0);
+        assert_eq!(pin_survivor(&[f64::NAN], false), -1);
+        assert_eq!(stay(None, 50., -10., 30., 55., 5., 0.), 2.5);
+    }
+}
+
+#[derive(Default, Copy, Clone)]
+#[repr(C)]
+pub struct Slide {
+    pub distance: f64,
+    pub action: u8,
+}
+impl Slide {
+    pub fn step(
+        distance: f64,
+        missing: bool,
+        moved: bool,
+        vertical: bool,
+        bounce: f64,
+        scale: f64,
+    ) -> Self {
+        let invalid = Self {
+            action: 2,
+            ..Self::default()
+        };
+        if missing || !distance.is_finite() {
+            return invalid;
+        }
+        if distance.abs() <= 0.01 {
+            return Self::default();
+        }
+        if moved || !vertical {
+            return invalid;
+        }
+        let distance = if bounce == 0. {
+            distance
+        } else {
+            align_bounce(distance, scale)
+        };
+        Self {
+            distance,
+            action: 1,
+        }
+    }
+}
+pub fn align_bounce(distance: f64, scale: f64) -> f64 {
+    if scale > 0. && scale.is_finite() {
+        (distance * scale).round() / scale
+    } else {
+        distance
+    }
+}
+pub fn slide_delta(
+    current: f64,
+    offset_x: f64,
+    offset_y: f64,
+    horizontal: bool,
+    anchor: f64,
+    top: f64,
+    leading: f64,
+) -> f64 {
+    if anchor.is_finite() {
+        anchor - (top + leading - current)
+    } else {
+        current - if horizontal { offset_x } else { offset_y }
+    }
+}
+pub fn slide_request(distance: f64, bounce: f64) -> f64 {
+    let by = distance - bounce;
+    if by.abs() > 0.01 { by } else { 0. }
+}
+#[cfg(test)]
+mod slide_tests {
+    use super::*;
+    #[test]
+    fn the_page_only_slides_one_vertical_scroller() {
+        assert_eq!(Slide::step(0.01, false, true, false, 0., 2.).action, 0);
+        assert_eq!(Slide::step(0., true, false, true, 0., 2.).action, 2);
+        assert_eq!(Slide::step(1., false, true, true, 0., 2.).action, 2);
+        assert_eq!(Slide::step(1., false, false, false, 0., 2.).action, 2);
+        let step = Slide::step(-1.25, false, false, true, -0.1, 2.);
+        assert_eq!((step.action, step.distance), (1, -1.5));
+        assert_eq!(slide_delta(80., 3., 4., false, 27., 75., 2.), 30.);
+        assert_eq!(slide_delta(80., 3., 4., true, f64::NAN, 0., 0.), 77.);
+        assert_eq!(slide_request(3., 3.005), 0.);
+    }
+}

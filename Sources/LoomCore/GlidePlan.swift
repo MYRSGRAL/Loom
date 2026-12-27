@@ -1,27 +1,21 @@
 import CLoomBridge
 import LoomBridge
 import Foundation
+import LoomGeometry
 
-package let loomRustControls = ProcessInfo.processInfo.environment["TG_RUST_UI"] != "0"
+package let loomRustControls = loomRustGeometry
 
 package struct LoomGlideFrames: Equatable {
     static let fallbackPeriod: TimeInterval = 1.0 / 60
 
-    package let phase: TimeInterval
-    package let period: TimeInterval
+    package let phase: TimeInterval, period: TimeInterval
 
     package init(phase: TimeInterval, period: TimeInterval) {
-        self.phase = phase
-        self.period = period.isFinite && period > 0 ? period : Self.fallbackPeriod
+        (self.phase, self.period) = (phase, period.isFinite && period > 0 ? period : Self.fallbackPeriod)
     }
 
-    func frame(_ index: Double) -> TimeInterval {
-        phase + index * period
-    }
-
-    func nearestIndex(to t: TimeInterval) -> Double {
-        ((t - phase) / period).rounded()
-    }
+    func frame(_ index: Double) -> TimeInterval { phase + index * period }
+    func nearestIndex(to t: TimeInterval) -> Double { ((t - phase) / period).rounded() }
 }
 
 package struct LoomGlidePlan {
@@ -133,6 +127,10 @@ package struct LoomGlidePlan {
         return CGFloat(abs(momentum.speed(at: max(0, t - anchorTime))))
     }
 
+    package func tick(at t: Double, current: CGFloat, limit: CGFloat, prepare: Bool) -> LoomGlideTick? {
+        rust?.use { loom_glide_tick($0, t, current, limit, prepare) }
+    }
+
     package func offset(at t: TimeInterval) -> CGFloat {
         if let rust { return rust.use { loom_glide_offset($0, t) } }
         if t >= finish { return rest }
@@ -142,32 +140,29 @@ package struct LoomGlidePlan {
         return CGFloat(position)
     }
 
+    package func stay(_ top: CGFloat, _ bottom: CGFloat, _ height: CGFloat, _ now: Double) -> Double? {
+        rust?.use { loom_course_time($0, 0, 0, top, bottom, height, now) }
+    }
+    static func read(_ answer: LoomBridgeAnswer) -> (times: [TimeInterval], offsets: [CGFloat]) {
+        guard let samples = try? LoomBridgeObject(answer) else { return ([], []) }
+        var times = [Double](repeating: 0, count: answer.length), offsets = times
+        guard samples.use({ loom_glide_read($0, &times, &offsets, answer.length) }) else { return ([], []) }
+        return (times, offsets.map { CGFloat($0) })
+    }
     package func samples(from start: TimeInterval, until limit: TimeInterval? = nil) -> (times: [TimeInterval], offsets: [CGFloat]) {
-        if let rust {
-            let answer = rust.use { loom_glide_samples($0, start, limit ?? finish) }
-            guard let samples = try? LoomBridgeObject(answer) else { return ([], []) }
-            var times = [Double](repeating: 0, count: answer.length), offsets = times
-            guard samples.use({ loom_glide_read($0, &times, &offsets, answer.length) }) else { return ([], []) }
-            return (times, offsets.map { CGFloat($0) })
-        }
+        if let rust { return Self.read(rust.use { loom_glide_samples($0, start, limit ?? finish) }) }
         let done = max(min(finish, limit ?? finish), start), last = done == .infinity ? start : done
         let half = frames.period / 2
-        var index = frames.nearestIndex(to: start)
-        var value = offset(at: frames.frame(index))
-        var times: [TimeInterval] = [start]
-        var offsets: [CGFloat] = [value]
+        var index = frames.nearestIndex(to: start), value = offset(at: frames.frame(index))
+        var times: [TimeInterval] = [start], offsets: [CGFloat] = [value]
         while true {
             index += 1
-            let frame = frames.frame(index)
-            let key = frame - half
+            let frame = frames.frame(index), key = frame - half
             guard key < last else { break }
             let y = offset(at: frame)
             guard y != value else { continue }
             value = y
-            if key <= start {
-                offsets[0] = y
-                continue
-            }
+            if key <= start { offsets[0] = y; continue }
             times.append(key)
             offsets.append(y)
         }

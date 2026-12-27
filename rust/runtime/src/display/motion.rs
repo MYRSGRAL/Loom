@@ -2,6 +2,7 @@ use super::effects::Effects;
 use super::keyframes::{Channel, Keyframes, Playing, Settling};
 use super::letters::{Moment, ShownLetters, Timeline};
 use super::theme::{Ink, Rgba, Theme};
+use super::scene::is_plain;
 use super::update::{Updates, is_near};
 use crate::hashing::Map;
 use crate::layout::page::PageLayout;
@@ -9,6 +10,7 @@ use crate::layout::tree::{Kind, NIL, bit};
 use crate::model::Frame;
 use loom_motion::Curve;
 use loom_motion::transforms::Matrix;
+use std::ops::Range;
 use std::sync::Arc;
 
 pub(crate) const FRAME: f64 = 1.0 / 60.0;
@@ -334,16 +336,23 @@ impl MovingShadow {
 
 #[path = "path_motion.rs"]
 pub(super) mod path_motion;
+#[path = "moving_sides.rs"]
+mod moving_sides;
+use moving_sides::MovingSides;
+pub(super) use moving_sides::Sides;
 
 pub(crate) struct Motion {
     keyed_path: Option<Arc<str>>,
     mask_progress: Option<f64>,
+    shade_progress: Option<f64>,
     moves_mask: bool,
     keyed_matrix: Option<Box<Matrix>>,
     letters: Option<Box<ShownLetters>>,
     path: Option<Box<path_motion::Outline>>,
+    sides: Option<Box<MovingSides>>,
     paint: u32,
     pub lent: bool,
+    unseen: bool,
     shown: Option<Shown>,
     center: Track<[f64; 2]>,
     size: Track<Lengths<2>>,
@@ -357,6 +366,7 @@ pub(crate) struct Motion {
     trim: Track<[f64; 2]>,
     shadow: MovingShadow,
     playing: Option<Playing>,
+    looped: Option<super::Loop>,
     settling: Option<Settling>,
     settled: bool,
     pub(super) followed: Option<(Arc<super::Effects>, Arc<super::Effects>)>,
@@ -375,7 +385,138 @@ impl Track<[f64; 2]> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Glide {
+    center: Track<[f64; 2]>,
+    size: Track<Lengths<2>>,
+    radii: Track<Radii>,
+}
+
+impl Glide {
+    fn since(&self, start: f64, now: f64) -> Slid {
+        let places = [start, now].map(|time| {
+            let ([x, y], Lengths([width, height])) = (self.center.value(time), self.size.value(time));
+            [x - width / 2., y - height / 2., width, height]
+        });
+        let radii = [start, now].map(|time| self.radii.value(time).values);
+        let [dx, dy, dw, dh] = std::array::from_fn(|at| places[1][at] - places[0][at]);
+        Slid { by: [dx, dy], growth: [dw, dh], radii: Some(radii) }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Slid {
+    pub by: [f64; 2],
+    pub growth: [f64; 2],
+    pub radii: Option<[[f64; 4]; 2]>,
+}
+
+struct Part {
+    at: u32,
+    element: u32,
+    own: u32,
+    above: [u32; 2],
+}
+
+const STILL: u32 = u32::MAX;
+
+#[derive(Default)]
+pub struct ExitSlides {
+    glides: Vec<(u32, Glide)>,
+    above: Vec<u32>,
+    parts: Vec<Part>,
+}
+
+impl ExitSlides {
+    pub fn is_empty(&self) -> bool {
+        self.parts.is_empty()
+    }
+
+    pub fn places(&self, parts: Range<usize>) -> impl Iterator<Item = (usize, usize)> {
+        parts.clone().zip(&self.parts[parts]).map(|(index, part)| (index, part.at as usize))
+    }
+
+    pub fn find(&self, parts: Range<usize>, at: usize) -> Option<usize> {
+        let found = self.parts[parts.clone()].binary_search_by_key(&at, |part| part.at as usize).ok()?;
+        Some(parts.start + found)
+    }
+
+    pub fn at(&self, part: usize, since: f64, now: f64) -> Slid {
+        let Part { own, above: [first, last], .. } = self.parts[part];
+        let mut slid = self.glides.get(own as usize).map_or_else(Slid::default, |(_, own)| own.since(since, now));
+        for &glide in &self.above[first as usize..last as usize] {
+            let above = self.glides[glide as usize].1.since(since, now);
+            slid.by = std::array::from_fn(|axis| slid.by[axis] + above.by[axis]);
+        }
+        slid
+    }
+
+    pub(super) fn fits(&self, commands: &[super::Command]) -> bool {
+        self.parts.iter().all(|part| commands[part.at as usize].element == part.element)
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.glides.clear();
+        self.above.clear();
+        self.parts.clear();
+    }
+
+    pub(super) fn capture(&mut self, page: &PageLayout, commands: &[super::Command], steps: Range<usize>, owner: u32, is_carried: bool) -> Range<usize> {
+        let (first, from) = (self.parts.len(), self.glides.len());
+        let (mut last, mut under) = (NIL, None);
+        let (mut own, mut above) = (STILL, [0; 2]);
+        for at in steps {
+            let element = commands[at].element;
+            if last != element {
+                last = element;
+                let parent = if element == owner { NIL } else { page.layout.tree.n(element).parent };
+                if under != Some(parent) {
+                    under = Some(parent);
+                    let start = self.above.len() as u32;
+                    let mut e = parent;
+                    while e != NIL {
+                        let glide = self.glide(page, from, e, is_carried && e == owner);
+                        self.above.extend(Some(glide).filter(|&glide| glide != STILL));
+                        e = if e == owner { NIL } else { page.layout.tree.n(e).parent };
+                    }
+                    above = [start, self.above.len() as u32];
+                }
+                own = self.glide(page, from, element, is_carried && element == owner);
+            }
+            if own != STILL || above[0] < above[1] {
+                self.parts.push(Part { at: at as u32, element, own, above });
+            }
+        }
+        first..self.parts.len()
+    }
+
+    fn glide(&mut self, page: &PageLayout, from: usize, e: u32, is_carried: bool) -> u32 {
+        if let Some(at) = self.glides[from..].iter().position(|(known, _)| *known == e) {
+            return (from + at) as u32;
+        }
+        let motion = page.movers.motions.get(&e).filter(|motion| motion.paint == page.movers.paint && motion.glides());
+        let Some(Motion { center, size, radii, .. }) = motion.map(|motion| &**motion) else { return STILL };
+        let mut glide = Glide { center: *center, size: *size, radii: *radii };
+        if is_carried {
+            glide.center = Track::new(glide.center.target);
+        }
+        self.glides.push((e, glide));
+        self.glides.len() as u32 - 1
+    }
+}
+
 impl Motion {
+    fn starts(&self, now: f64) -> bool {
+        fn starts<T>(track: &Track<T>, now: f64) -> bool {
+            track.start.as_ref().is_some_and(|(_, pace)| pace.start == now)
+        }
+        starts(&self.center, now) || starts(&self.size, now)
+    }
+
+    fn glides(&self) -> bool {
+        self.center.runs() || self.size.runs()
+    }
+
     fn origin(&self) -> [f64; 2] {
         let ([x, y], Lengths([width, height])) = (self.center.target, self.size.target);
         [x - width / 2.0, y - height / 2.0]
@@ -386,13 +527,16 @@ impl Motion {
         Self {
             keyed_path: None,
             mask_progress: None,
+            shade_progress: None,
             moves_mask: false,
             followed: None,
             keyed_matrix: None,
             letters: None,
             path: traits.path.map(path_motion::Outline::new),
+            sides: traits.sides.map(|sides| Box::new(MovingSides::new(sides, [width, height]))),
             paint: 0,
             lent: false,
+            unseen: false,
             shown: None,
             center: Track::new([x + width / 2.0, y + height / 2.0]),
             size: Track::new(Lengths([width, height])),
@@ -406,6 +550,7 @@ impl Motion {
             trim: Track::new(traits.trim),
             shadow: MovingShadow::new(shown.shadow),
             playing: None,
+            looped: None,
             settling: None,
             settled: false,
         }
@@ -459,6 +604,7 @@ impl Motion {
             || self.edge.runs()
             || self.blur.runs()
             || self.path.as_ref().is_some_and(|path| path.running())
+            || self.sides.as_ref().is_some_and(|sides| sides.runs())
             || self.trim.runs()
             || self.shadow.runs()
     }
@@ -477,6 +623,9 @@ impl Motion {
         self.shadow.move_on(by);
         if let Some(path) = &mut self.path {
             path.move_on(by);
+        }
+        if let Some(sides) = &mut self.sides {
+            sides.move_on(by);
         }
         if let Some(playing) = &mut self.playing {
             playing.move_on(by);
@@ -612,6 +761,9 @@ pub(crate) struct Movers {
     pub motions: Map<u32, Box<Motion>>,
     pub paint: u32,
     pub(super) painted: usize,
+    pub(super) runs: usize,
+    pub(super) glides: bool,
+    pub(super) is_turned: bool,
     size: [f64; 2],
     pub is_still: bool,
     pub is_settled: bool,
@@ -622,6 +774,9 @@ pub(crate) struct Movers {
     pub lag: f64,
     pub tail: f64,
     pub is_calm: bool,
+    pub hands_loops: bool,
+    pub begins_loops: bool,
+    pub shows_exits: bool,
     pub updates: Updates,
     pub naps: super::Naps,
 }
@@ -644,9 +799,9 @@ impl Movers {
         if self.painted < self.motions.len() {
             let paint = self.paint;
             self.motions.retain(|&e, motion| {
-                let stays = motion.paint == paint || motion.repeating().is_some_and(|keys| {
+                let stays = !motion.unseen && (motion.paint == paint || motion.repeating().is_some_and(|keys| {
                     effects.get(&e).and_then(|fx| fx.motions.as_ref()?.keyframes.as_ref()) == Some(keys)
-                });
+                }));
                 if !stays && motion.lent {
                     dropped(e);
                 }
@@ -658,6 +813,9 @@ impl Movers {
             self.lending = !self.updates.left.is_empty() || self.motions.values().any(|motion| motion.lent);
         }
         self.painted = 0;
+        self.runs = 0;
+        self.glides = false;
+        self.is_turned = false;
         self.lettered = false;
         self.paint = self.paint.wrapping_add(1);
         self.is_still = size != self.size;
@@ -686,6 +844,11 @@ impl Movers {
         }
     }
 
+    pub fn keyed_stops(&self, e: u32, shades: &super::effects::Shades, theme: &Theme, into: &mut Vec<(f64, Rgba)>) -> Option<()> {
+        let motion = self.motions.get(&e).filter(|m| m.paint == self.paint)?;
+        motion.playing.as_ref()?.stops(motion.shade_progress?, shades, theme, into)
+    }
+
     pub fn keyed_matrix(&self, e: u32) -> Option<&Matrix> {
         self.motions.get(&e).filter(|m| m.paint == self.paint)?.keyed_matrix.as_deref()
     }
@@ -695,6 +858,10 @@ impl Movers {
             return None;
         }
         self.motions.get(&e).filter(|m| m.paint == self.paint)?.letters.as_deref()
+    }
+
+    pub fn moving_sides(&self, e: u32) -> Option<Sides> {
+        self.motions.get(&e).filter(|m| m.paint == self.paint)?.sides.as_ref()?.shown
     }
 
     pub fn shown_path(&self, e: u32) -> Option<&Arc<str>> {
@@ -745,19 +912,35 @@ impl Movers {
         motion.fill.runs().then_some(motion.fill)
     }
 
+    pub(super) fn gliding(&self) -> impl Iterator<Item = u32> {
+        let glides = |motion: &Motion| motion.paint == self.paint && motion.glides();
+        self.motions.iter().filter(move |(_, motion)| glides(motion)).map(|(&e, _)| e)
+    }
+
     pub fn shown(&self, e: u32) -> Option<Shown> {
         self.motions.get(&e).filter(|motion| motion.paint == self.paint)?.shown
     }
 
+    pub(super) fn looped(&self, e: u32) -> Option<&super::Loop> {
+        self.motions.get(&e).filter(|motion| motion.paint == self.paint)?.looped.as_ref()
+    }
+
     pub fn add(&mut self, e: u32, mut motion: Motion) {
         motion.paint = self.paint;
-        if self.motions.insert(e, Box::new(motion)).is_none_or(|old| old.paint != self.paint) {
+        if self.motions.insert(e, Box::new(motion)).is_none_or(|old| old.paint != self.paint || old.unseen) {
             self.painted += 1;
         }
     }
 
     pub fn covers(&self, e: u32) -> bool {
         self.lending && (self.motions.contains_key(&e) || self.updates.left.contains_key(&e))
+    }
+
+    pub(super) fn leave_unseen(&mut self, e: u32) {
+        if let Some(motion) = self.motions.get_mut(&e).filter(|motion| motion.paint == self.paint && !motion.unseen) {
+            motion.unseen = true;
+            self.painted -= 1;
+        }
     }
 
     pub fn forget(&mut self, e: u32) {
@@ -767,7 +950,7 @@ impl Movers {
 
     fn drop(&mut self, e: u32) {
         if !self.motions.is_empty()
-            && self.motions.remove(&e).is_some_and(|motion| motion.paint == self.paint)
+            && self.motions.remove(&e).is_some_and(|motion| motion.paint == self.paint && !motion.unseen)
         {
             self.painted -= 1;
         }
@@ -800,6 +983,7 @@ impl ExitGeometry {
 
 pub(crate) struct Traits<'a> {
     path: Option<&'a Arc<str>>,
+    sides: Option<[f64; 4]>,
     pub is_shape: bool,
     pub is_path: bool,
     pub is_svg: bool,
@@ -1033,6 +1217,7 @@ impl PageLayout {
         let has_dash = line.is_some_and(|line| !line.dash.is_empty());
         Traits {
             path: effects.and_then(Effects::path),
+            sides: effects.and_then(Effects::sides).map(|sides| self.placed_sides(e, sides)),
             is_shape: matches!(kind, Kind::Rect | Kind::Circle | Kind::Divider) || is_path,
             is_path,
             is_svg,
@@ -1070,7 +1255,7 @@ impl PageLayout {
         let known = self.movers.motions.contains_key(&e);
         let left = if known { None } else { self.movers.updates.left.get(&e).copied() };
         let is_new = !known && left.is_none();
-        let limits = self.limits;
+        let (limits, native) = (self.limits, self.native_loops);
         let blur_limit = limits.blur;
         let fx_opt = self.effects.get(&e).map(Arc::as_ref);
         let effects = fx_opt.unwrap_or(Effects::empty());
@@ -1112,11 +1297,15 @@ impl PageLayout {
         }
         motion.paint = paint;
         let mut shown = *model;
+        let mut is_turned = is_new;
         if !is_new {
             if lag != 0.0 {
                 shown = motion.look(model, played);
                 if let Some(path) = motion.path.as_mut() {
                     path.look(played);
+                }
+                if let Some(sides) = motion.sides.as_mut() {
+                    sides.look(played);
                 }
             } else {
                 let own = motions.moves();
@@ -1154,6 +1343,8 @@ impl PageLayout {
                     fill,
                     keeps: motion.lent && !lands,
                 };
+                is_turned = by.keeps && by.slide.is_none()
+                    && (motion.center.target != center || motion.size.target.0 != [width, height] || motion.radii.target.values != model.radii);
                 shown = motion.aim(model, &traits, &by, played, tail);
                 if let Some(data) = traits.path {
                     let path = motion.path.get_or_insert_with(|| path_motion::Outline::new(data));
@@ -1161,11 +1352,24 @@ impl PageLayout {
                 } else {
                     motion.path = None;
                 }
+                if traits.sides.is_some() || motion.sides.is_some() {
+                    let sides = traits.sides.unwrap_or_default();
+                    let size = [model.frame.width, model.frame.height];
+                    let moving = motion.sides.get_or_insert_with(|| Box::new(MovingSides::new([0.; 4], size)));
+                    moving.aim(sides, size, by.dress, by.keeps, played, tail);
+                }
             }
         }
         let mut wake = motion.runs().then_some(FRAME);
+        movers.runs += usize::from(wake.is_some() || motion.playing.is_some());
+        if motion.glides() {
+            movers.glides = true;
+            movers.is_turned |= is_turned || motion.starts(played);
+        }
+        let looped = motion.looped.take();
         motion.keyed_path = None;
         motion.mask_progress = None;
+        motion.shade_progress = None;
         motion.keyed_matrix = None;
         if stage.reduces_motion {
             (motion.playing, motion.settling, motion.settled, motion.letters) = (None, None, false, None);
@@ -1212,7 +1416,12 @@ impl PageLayout {
         let mut is_scrubbed = false;
         let mut keeps_shown = false;
         if let Some(playing) = &mut motion.playing {
-            let progress = motions.scrub.or_else(|| playing.progress(played));
+            if movers.hands_loops && motions.scrub.is_none() && motion.settling.is_none() {
+                let has_line = traits.is_path && is_plain(kind) && !matches!(effects.mask(), Some(super::MaskOperand::Path { .. }));
+                motion.looped = super::Loop::of(playing, shown.turn, has_line, traits.is_mirrored, lag, looped, movers.begins_loops).filter(|_| !traits.flips);
+                keeps_shown = motion.looped.is_some();
+            }
+            let progress = motions.scrub.or_else(|| playing.progress(played)).filter(|_| motion.looped.is_none());
             if playing.source.is_timed() {
                 let timeline = timeline.filter(|_| motions.scrub.is_none());
                 let moment = playing.moment(timeline, progress, played);
@@ -1240,13 +1449,15 @@ impl PageLayout {
             {
                 motion.mask_progress = progress;
             }
+            motion.shade_progress = progress.filter(|_| !native && effects.gradient.is_some() && playing.source.shades());
             motion.keyed_matrix = progress.and_then(|u| playing.matrix(u)).map(|keyed| {
                 Box::new(effects.matrix().map_or(keyed, |own| keyed.concat(**own)))
             });
             let has_shadow = shown.shadow.is_some();
             if let Some(progress) = progress
                 && (play(playing, &traits, &mut shown, theme, blur_limit, progress)
-                    || motion.keyed_path.is_some() || motion.mask_progress.is_some())
+                    || motion.keyed_path.is_some() || motion.mask_progress.is_some()
+                    || motion.shade_progress.is_some())
             {
                 is_scrubbed = motions.scrub.is_some();
                 if playing.is_still() {

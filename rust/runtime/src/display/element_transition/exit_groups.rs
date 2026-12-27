@@ -1,6 +1,6 @@
-use super::{Departure, ExitStyle, FRAME, Grid, InstanceId, Kind, NIL, PageLayout, Side, Size, Stage};
+use super::{Departure, ExitStyle, FRAME, Grid, InstanceId, Kind, NIL, PageLayout, Side, Size, Stage, sides};
 use crate::display::{
-    ExitColor, ExitOpacity, Op, Rgba, Turn,
+    ExitColor, ExitOpacity, ExitSlides, Op, Rgba, Turn,
     affine::Affine,
     keyframes::{Channel, ExitScale, Playing},
     motion::{ExitGeometry, Track},
@@ -14,6 +14,10 @@ use loom_motion::element_transition::Pose;
 use std::{ops::Range, sync::Arc};
 
 mod memory;
+mod partings;
+
+pub(crate) use partings::Partings;
+use partings::WayOut;
 
 const LIMIT: usize = 512;
 const TRAIL: usize = 64;
@@ -34,6 +38,7 @@ struct Place {
     parent: u32,
     host: Option<u32>,
     start: usize,
+    run: Range<usize>,
     element: u32,
     id: u64,
 }
@@ -50,7 +55,9 @@ pub struct Source {
     pub fades: Vec<(Range<usize>, ExitOpacity)>,
     pub colors: Vec<(Range<usize>, ExitColor)>,
     pub matched: Vec<(Range<usize>, u32)>,
+    pub slides: Range<usize>,
     waves: Vec<u64>,
+    pub entered: Option<Pose>,
     pub id: u64,
     pub start: usize,
     pub end: usize,
@@ -174,7 +181,7 @@ struct Active {
 
 struct OrderedExit {
     exit: HostedExit<Active>,
-    followers: Followers,
+    trail: Trail,
     place: (usize, bool),
     order: Order,
 }
@@ -186,6 +193,22 @@ struct Order {
     rank: usize,
 }
 
+struct Trail {
+    views: Followers,
+    over: Arc<[(u32, u64, usize)]>,
+    parent: Host,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Found {
+    round: u32,
+    host: Option<u32>,
+    own: Option<u32>,
+    last: Option<u32>,
+    inside: Option<u32>,
+    any: u32,
+}
+
 #[derive(Default)]
 pub struct ExitGroups {
     pub unseen: Vec<usize>,
@@ -195,18 +218,30 @@ pub struct ExitGroups {
     pub(in crate::display) waves: Vec<u64>,
     active: Vec<OrderedExit>,
     places: Vec<Place>,
+    starts: Vec<usize>,
     places_sorted: bool,
     pending: Vec<(usize, usize, Host, Host, Host)>,
     chain: Vec<u32>,
     open: Vec<(u32, Option<usize>)>,
     orders: Vec<Order>,
+    beyond: partings::Beyond,
+    found: Vec<Found>,
+    round: u32,
     taken: Vec<(u64, u32)>,
     taken_parts: Vec<(u64, u32, Option<u32>)>,
     dressed: Vec<u32>,
     dresses: Vec<u32>,
     screen: Option<(InstanceId, Size, Grid)>,
-    time: f64,
+    pub time: f64,
+    known: [usize; 2],
+    pub slides: Arc<ExitSlides>,
     memory: memory::Memory,
+}
+
+impl Source {
+    fn is_carried(&self) -> bool {
+        matches!(self.motion, Some(ExitMotion::Translation(_)))
+    }
 }
 
 impl PageLayout {
@@ -365,6 +400,36 @@ impl PageLayout {
         self.exit_owner(parent, None).map(|_| moving)
     }
 
+    pub fn entering(&self, element: u32, [x, y]: [f64; 2]) -> Option<(f64, Affine)> {
+        let pose = self.entrances.pose(element).filter(|pose| pose.opacity > 0. && self.leaves_whole(element))?;
+        if pose.scale == 1. && pose.offset.x == 0. && pose.offset.y == 0. {
+            return Some((pose.opacity, Affine::moved(0., 0.)));
+        }
+        let Frame { width, height, .. } = self.layer(element, self.layout.tree.n(element).frame);
+        let turn = Turn { scale: [pose.scale; 2], ..Turn::STILL };
+        let turned = self.turned(element, turn, Frame { x, y, width, height });
+        Some((pose.opacity, turned.then(Affine::moved(pose.offset.x, pose.offset.y))))
+    }
+
+    pub(in crate::display) fn leave_unseen(&mut self, element: u32) {
+        let mut rest = self.layout.tree.children(element).to_vec();
+        while let Some(child) = rest.pop() {
+            self.movers.leave_unseen(child);
+            rest.extend_from_slice(self.layout.tree.children(child));
+        }
+    }
+
+    fn leaves_whole(&self, element: u32) -> bool {
+        (self.entrances.has_style(element) || self.leaves_alone(element))
+            && !(self.matching.matches_views && self.holds_matched(element))
+    }
+
+    fn holds_matched(&self, element: u32) -> bool {
+        let tree = &self.layout.tree;
+        tree.n(element).kind == Kind::Media || self.matching.named(element)
+            || tree.children(element).iter().any(|&child| self.holds_matched(child))
+    }
+
     fn exit_owner(&self, mut e: u32, host: Host) -> Option<u32> {
         while e != NIL && host.is_none_or(|(stop, _)| stop != e) {
             if self.entrances.has_style(e) || self.leaves_alone(e) {
@@ -392,6 +457,29 @@ impl PageLayout {
             at = tree.n(at).parent;
         }
         found
+    }
+
+    fn way_out(&self, e: u32) -> WayOut {
+        let (mut root, mut explicit) = (e, None);
+        loop {
+            let style = self.entrances.styles.get(&root);
+            explicit = explicit.or_else(|| style.and_then(|style| sides(style).1));
+            let parent = self.layout.tree.n(root).parent;
+            if parent == NIL || self.present(parent, self.identity(parent).0) {
+                break;
+            }
+            if !self.layout.tree.n(parent).kind.transparent() {
+                return WayOut::Inner;
+            }
+            root = parent;
+        }
+        if let Some(text) = explicit {
+            let side = Side::read(text, crate::number::parse_double);
+            return if side.immediate || side.sinks { WayOut::None } else { WayOut::Own };
+        }
+        let fades = self.entrances.styles.get(&root).is_some_and(|s| matches!(s.as_ref(), "fade" | "opacity"));
+        let curve = self.effects.get(&root).and_then(|fx| fx.motions.as_ref()).and_then(|m| m.curve);
+        if fades && curve.is_some() { WayOut::Own } else { WayOut::Timed }
     }
 
     fn placed_frame(&self, element: u32) -> Frame {
@@ -510,6 +598,7 @@ impl ExitGroups {
         self.dressed.clear();
         self.dresses.clear();
         self.sources.clear();
+        self.slides = Default::default();
         self.places = Vec::new();
         self.places_sorted = true;
         self.active.clear();
@@ -525,6 +614,10 @@ impl ExitGroups {
 
     pub fn is_open(&self, element: u32) -> bool {
         (!self.sources.is_empty() || !self.samples.is_empty()) && self.dressed.binary_search(&element).is_ok()
+    }
+
+    pub(crate) fn is_leaving(&self) -> bool {
+        !self.active.is_empty()
     }
 
     pub(crate) fn leaves_from(&self, element: u32) -> bool {
@@ -588,6 +681,12 @@ impl ExitGroups {
         for (_, _, arrival) in &mut self.taken_parts {
             *arrival = None;
         }
+        let mut orders = partings::Orders::default();
+        for trail in self.active.iter_mut().map(|entry| &mut entry.trail).filter(|_| changed) {
+            if let Some(parent) = trail.parent {
+                trail.views = orders.relinked(page, &trail.views, parent);
+            }
+        }
         let known = self.active.len();
         for source in self.memory.former.iter_mut().filter(|_| changed) {
             if self.active.len() >= LIMIT
@@ -621,6 +720,15 @@ impl ExitGroups {
                 waves: std::mem::take(&mut source.waves),
             };
             if let Some(exit) = HostedExit::start(source.departure.as_ref().clone().during(page), data, now) {
+                let parent = source.parent.filter(|_| !source.departure.sinks && !source.departure.lifts);
+                let trail = match parent.and_then(|host| orders.after(page, source.id, host)) {
+                    Some(views) => {
+                        let around = std::iter::successors(parent.map(|(host, _)| host), |&e| Some(page.layout.tree.n(e).parent).filter(|&e| e != NIL)).collect::<Vec<_>>();
+                        let above = places.iter().filter(|place| place.start >= source.end && around.contains(&place.element)).take(TRAIL);
+                        Trail { views, over: above.map(|place| (place.element, place.id, place.run.len())).collect(), parent }
+                    }
+                    None => Trail { views: later(&places, source).map(|place| (place.element, place.id)).collect(), over: Arc::default(), parent: None },
+                };
                 let (start, rank) = match source.parent {
                     _ if source.departure.lifts => (usize::MAX, usize::MAX),
                     Some((owner, _)) => {
@@ -630,7 +738,7 @@ impl ExitGroups {
                     None => (source.start, 0),
                 };
                 let order = Order { painted: self.active.len(), parent: source.parent, rank };
-                self.active.push(OrderedExit { exit, followers: followers(&places, source), place: (start, true), order });
+                self.active.push(OrderedExit { exit, trail, place: (start, true), order });
                 self.taken.extend(page.matching.taker(source.element).map(|new| (source.id, new)));
                 for &(_, matched) in &source.matched {
                     if let Some(new) = page.matching.taker(matched)
@@ -703,6 +811,7 @@ impl ExitGroups {
         }
         places.clear();
         self.places = places;
+        self.starts.clear();
         if tracks {
             self.memory.ensure(page.layout.tree.nodes.len());
         }
@@ -749,10 +858,13 @@ impl ExitGroups {
                 {
                     pending.push((start + 1, at, host, Some((command.element, 0)), keeper));
                 }
-                if self.places.last().is_none_or(|last| last.scope != first || last.element != command.element) {
+                self.starts.push(start);
+                if let Some(place) = self.places.last_mut().filter(|place| place.scope == first && place.element == command.element) {
+                    place.run.end += 1;
+                } else {
                     let (element, id) = (command.element, page.identity(command.element).0);
                     let parent = page.layout.tree.host(element).unwrap_or(NIL);
-                    self.places.push(Place { scope: first, parent, host: host.map(|(e, _)| e), start, element, id });
+                    self.places.push(Place { scope: first, parent, host: host.map(|(e, _)| e), start, run: self.starts.len() - 1..self.starts.len(), element, id });
                 }
                 if !tracks {
                     continue;
@@ -835,30 +947,13 @@ impl ExitGroups {
         }
         self.dressed.sort_unstable();
         self.dressed.dedup();
+        if tracks {
+            self.follow(page, commands, changed);
+        }
         if !self.samples.is_empty() {
             self.places.sort_by_key(|place| place.start);
             self.places_sorted = true;
-            let mut active = self.active.iter_mut();
-            for sample in &mut self.samples {
-                let Some(entry) = active.find(|entry| entry.exit.id() == sample.id) else { break };
-                self.orders.push(entry.order);
-                sample.host = entry
-                    .order
-                    .parent
-                    .and_then(|(parent, _)| dressed_around(page, &self.dressed, parent, sample.host))
-                    .or(sample.host);
-                if sample.sinks {
-                    continue;
-                }
-                let place = entry.followers.iter().find_map(|&(element, id)| {
-                    self.places.iter().find(|place| place.host == sample.host && place.element == element && place.id == id)
-                }).map(|next| match entry.order.parent {
-                    Some((owner, _)) if owner != next.parent => sibling_start(page, &self.places, owner, next),
-                    _ => next,
-                });
-                (sample.before, sample.scope) = place.map(|place| (place.start, place.scope)).unzip();
-                entry.place = (sample.before.unwrap_or(usize::MAX), false);
-            }
+            self.place_samples(page);
             if self.samples.len() > 1 {
                 arrange(&mut self.samples, &self.orders);
             }
@@ -888,6 +983,104 @@ impl ExitGroups {
             if skip {
                 self.skipped.push((id, matched));
             }
+        }
+    }
+
+    fn follow(&mut self, page: &PageLayout, commands: &[Command], changed: bool) {
+        let movers = &page.movers;
+        let was = std::mem::replace(&mut self.known, [movers.runs, commands.len()]);
+        let turned = was != self.known || changed || movers.is_turned || !movers.glides;
+        if (!movers.glides || !turned) && self.slides.is_empty() {
+            return;
+        }
+        let keeps = !turned && self.sources.len() == self.memory.former.len()
+            && self.sources.iter_mut().zip(&self.memory.former).all(|(source, old)| {
+                source.slides = old.slides.clone();
+                old.id == source.id && old.start == source.start && old.end == source.end && old.is_carried() == source.is_carried()
+            });
+        debug_assert!(!keeps || self.slides.fits(commands));
+        if keeps {
+            return;
+        }
+        let mut slides = Arc::try_unwrap(std::mem::take(&mut self.slides)).unwrap_or_default();
+        slides.clear();
+        self.memory.stir(page);
+        for source in &mut self.sources {
+            source.slides = if movers.glides && self.memory.is_stirred(source.element) {
+                slides.capture(page, commands, source.start..source.end, source.element, source.is_carried())
+            } else {
+                0..0
+            };
+        }
+        self.slides = Arc::new(slides);
+    }
+
+    fn place_samples(&mut self, page: &PageLayout) {
+        let tree = &page.layout.tree;
+        if self.round == u32::MAX {
+            self.round = 0;
+            self.found.clear();
+        }
+        self.round += 1;
+        let round = self.round;
+        self.found.resize(tree.nodes.len().max(self.found.len()), Found::default());
+        for (index, place) in self.places.iter().enumerate() {
+            let fresh = Found { round, host: place.host, own: None, last: None, inside: None, any: index as u32 };
+            let mut at = place.element;
+            while at != NIL && Some(at) != place.host && self.found[at as usize].round != round {
+                self.found[at as usize] = fresh;
+                at = tree.n(at).parent;
+            }
+            let own = &mut self.found[place.element as usize];
+            if own.round != round {
+                continue;
+            }
+            if own.host == place.host {
+                own.own.get_or_insert(index as u32);
+                own.last = Some(index as u32);
+            } else if Some(place.element) == place.host {
+                own.inside = Some(index as u32);
+            }
+        }
+        self.beyond.clear();
+        let mut active = self.active.iter_mut();
+        for sample in &mut self.samples {
+            let Some(entry) = active.find(|entry| entry.exit.id() == sample.id) else { break };
+            self.orders.push(entry.order);
+            sample.host = entry
+                .order
+                .parent
+                .and_then(|(parent, _)| dressed_around(page, &self.dressed, parent, sample.host))
+                .or(sample.host);
+            if sample.sinks {
+                continue;
+            }
+            let trail = &entry.trail;
+            let place = |&(element, id): &(u32, u64)| {
+                self.found.get(element as usize).filter(|found| found.round == round && page.present(element, id))
+            };
+            let own = |view: &(u32, u64), over: bool| {
+                let found = place(view)?;
+                let own = if over { found.last } else { found.own };
+                if Some(view.0) == sample.host { found.inside } else { own.filter(|_| found.host == sample.host) }
+            };
+            let at = |index: u32| self.places.get(index as usize).map(|place| (place.start, place.scope));
+            let before = match trail.parent {
+                Some((host, _)) => {
+                    let any = |e: u32| self.found.get(e as usize).filter(|found| found.round == round && found.host == sample.host).map(|found| found.any);
+                    trail.views.iter().find_map(|view| place(view).and_then(|_| any(view.0))).and_then(at).or_else(|| {
+                        let next = self.beyond.first(page, host, sample.host, any);
+                        let over = trail.over.iter().find_map(|&(element, id, count)| {
+                            let place = self.places.get(own(&(element, id), true)? as usize)?;
+                            Some((self.starts[place.run.end - count.min(place.run.len())], place.scope))
+                        });
+                        next.and_then(at).into_iter().chain(over).min()
+                    })
+                }
+                None => trail.views.iter().find_map(|view| own(view, false)).and_then(at),
+            };
+            (sample.before, sample.scope) = before.unzip();
+            entry.place = (sample.before.unwrap_or(usize::MAX), false);
         }
     }
 
@@ -935,7 +1128,9 @@ impl ExitGroups {
             fades: Vec::new(),
             colors: Vec::new(),
             matched: Vec::new(),
+            slides: 0..0,
             waves: Vec::new(),
+            entered: page.entrances.pose(element).filter(|pose| pose.opacity > 0. && pose.scale > 0.),
             id: departure.element.0,
             start: range.start,
             end: range.end,
@@ -1031,31 +1226,7 @@ fn arrange(samples: &mut [Sample], orders: &[Order]) {
     }
 }
 
-fn sibling_start<'a>(page: &PageLayout, places: &'a [Place], parent: u32, next: &'a Place) -> &'a Place {
-    let mut sibling = next.element;
-    while let Some(outer) = page.layout.tree.host(sibling) {
-        if outer == parent || page.is_inside(parent, outer) {
-            break;
-        }
-        sibling = outer;
-    }
-    if sibling == next.element {
-        return next;
-    }
-    let at = places.partition_point(|place| place.start < next.start);
-    let mut first = next;
-    for place in places[..at].iter().rev() {
-        if place.scope != next.scope || place.host != next.host
-            || (place.element != sibling && !page.is_inside(place.element, sibling))
-        {
-            break;
-        }
-        first = place;
-    }
-    first
-}
-
-fn followers(places: &[Place], source: &Source) -> Followers {
-    let after = places.iter().filter(|place| place.host == source.host.map(|(e, _)| e) && place.start >= source.end);
-    after.take(TRAIL).map(|place| (place.element, place.id)).collect()
+fn later<'a>(places: &'a [Place], source: &Source) -> impl Iterator<Item = &'a Place> + use<'a> {
+    let (host, end) = (source.host.map(|(e, _)| e), source.end);
+    places.iter().filter(move |place| place.host == host && place.start >= end).take(TRAIL)
 }

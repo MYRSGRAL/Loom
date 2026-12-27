@@ -4,6 +4,7 @@ pub mod actions;
 pub mod appearance;
 pub mod batch;
 pub mod caret;
+pub mod capture_hint;
 pub mod caret_places;
 pub mod chain;
 pub mod characters;
@@ -11,6 +12,7 @@ pub(crate) mod charts;
 pub mod choice;
 pub mod clipboard;
 pub mod code_entry;
+pub mod drops;
 pub mod editing;
 pub mod editor_menu;
 pub mod field;
@@ -25,6 +27,7 @@ pub mod focus;
 pub mod gesture;
 pub mod history;
 pub mod hit;
+pub mod held_keys;
 pub mod hover;
 pub mod input_keys;
 pub mod key_entry;
@@ -38,6 +41,7 @@ pub mod opening;
 pub mod page;
 pub mod paging;
 pub mod pickers;
+pub mod pointer_lock;
 pub mod pointer;
 pub mod popover;
 pub mod reorder;
@@ -58,6 +62,7 @@ pub mod submenu;
 pub mod swipe;
 pub mod swipe_drawing;
 pub mod swipe_wheel;
+pub mod text_actions;
 pub mod text_drop;
 pub mod tab_elements;
 pub mod tab_feedback;
@@ -92,6 +97,8 @@ fn frame_midpoint(origin: f64, length: f64) -> f64 {
     }
 }
 
+#[cfg(test)]
+mod drops_tests;
 #[cfg(test)]
 mod track_tests;
 #[cfg(test)]

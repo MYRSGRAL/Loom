@@ -418,3 +418,744 @@ mod keyboard_tests {
         }
     }
 }
+
+use loom_motion::{Point as MenuPoint, Rect as MenuRect, Size as MenuSize};
+
+impl ControlRect {
+    pub fn menu_rect(self) -> MenuRect {
+        MenuRect::new(self.x, self.y, self.width, self.height)
+    }
+    pub fn menu_size(self) -> MenuSize {
+        MenuSize {
+            width: self.width,
+            height: self.height,
+        }
+    }
+    pub fn menu_point(self) -> MenuPoint {
+        MenuPoint {
+            x: self.x,
+            y: self.y,
+        }
+    }
+    pub fn optional(self) -> Option<MenuRect> {
+        (!self.width.is_nan()).then(|| self.menu_rect())
+    }
+}
+
+impl From<MenuRect> for ControlRect {
+    fn from(r: MenuRect) -> Self {
+        Self {
+            x: r.origin.x,
+            y: r.origin.y,
+            width: r.size.width,
+            height: r.size.height,
+        }
+    }
+}
+
+impl From<MenuPoint> for ControlRect {
+    fn from(p: MenuPoint) -> Self {
+        Self {
+            x: p.x,
+            y: p.y,
+            ..Default::default()
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Identity {
+    id: u64,
+    title: u64,
+    source: u64,
+    flags: u8,
+}
+impl Identity {
+    fn row(&self) -> Entry {
+        Entry {
+            id: (self.id != 0).then_some(self.id),
+            source: (self.source != 0).then_some(self.source),
+            title: self.title,
+            ..entry(self.flags)
+        }
+    }
+}
+
+#[repr(C)]
+pub struct Changes {
+    dismiss: isize,
+    child: isize,
+    selected: isize,
+    gained_selected: isize,
+    gained_hovered: isize,
+    clear_selection: bool,
+    clear_hover: bool,
+}
+impl From<submenu::Update> for Changes {
+    fn from(result: submenu::Update) -> Self {
+        Self {
+            dismiss: output(result.dismiss_from),
+            child: output(result.child),
+            selected: output(result.selected),
+            gained_selected: output(result.gained_selected),
+            gained_hovered: output(result.gained_hovered),
+            clear_selection: result.clear_selection,
+            clear_hover: result.clear_hover,
+        }
+    }
+}
+impl Default for Changes {
+    fn default() -> Self {
+        submenu::Update::default().into()
+    }
+}
+pub fn changes(
+    entries: &[Identity],
+    previous: &[Identity],
+    level: usize,
+    child: isize,
+    selected: isize,
+    hovered: isize,
+) -> Changes {
+    let rows = |items: &[Identity]| items.iter().map(Identity::row).collect::<Vec<_>>();
+    submenu::update(
+        &rows(entries),
+        &rows(previous),
+        level,
+        index(child),
+        index(selected),
+        index(hovered),
+    )
+    .into()
+}
+
+pub fn loading(
+    row: isize,
+    flags: u8,
+    nonempty: bool,
+    same_source: bool,
+    has_source: bool,
+    same_title: bool,
+) -> bool {
+    let load = submenu::Load {
+        request: 1,
+        row: 0,
+        title: 1,
+        source: has_source.then_some(1),
+        keyboard_revision: 0,
+    };
+    let current = Entry {
+        title: u64::from(same_title),
+        source: if same_source { load.source } else { Some(2) },
+        ..entry(flags)
+    };
+    row >= 0 && load.accept(&mut Some(1), &[current], nonempty)
+}
+pub fn focus(row: isize, revision: isize, now: isize, hovered: isize, selected: isize) -> u8 {
+    let Some(row) = index(row) else {
+        return 0;
+    };
+    let load = submenu::Load {
+        request: 1,
+        row,
+        title: 0,
+        source: None,
+        keyboard_revision: revision as u64,
+    };
+    let mut ask_hover = false;
+    let mut ask_selected = false;
+    let next = load.focus(
+        now as u64,
+        || {
+            ask_hover = hovered == -2;
+            index(hovered)
+        },
+        || {
+            ask_selected = selected == -2;
+            index(selected)
+        },
+    );
+    if ask_hover {
+        3
+    } else if ask_selected {
+        4
+    } else {
+        match next {
+            None => 0,
+            Some(Focus::Pointer) => 1,
+            Some(Focus::Keyboard) => 2,
+        }
+    }
+}
+pub fn dismiss(level: isize, count: isize, selected: isize, row: isize) -> isize {
+    let mut parent = false;
+    let mut selection = false;
+    let answer = submenu::dismiss(
+        index(level).unwrap_or(0),
+        index(count).unwrap_or(0),
+        || {
+            selection = selected == -2;
+            index(selected)
+        },
+        || {
+            parent = row == -2;
+            index(row)
+        },
+    );
+    if parent {
+        2
+    } else if selection {
+        3
+    } else {
+        answer.map_or(-1, isize::from)
+    }
+}
+pub fn path(parents: &mut [i64], row: isize) -> usize {
+    let Some(row) = index(row) else {
+        return 0;
+    };
+    let Some((_, values)) = parents.split_last() else {
+        return 0;
+    };
+    let levels = values
+        .iter()
+        .map(|&v| usize::try_from(v).ok())
+        .collect::<Vec<_>>();
+    let mut path = Vec::new();
+    submenu::menu_path(&levels, row, &mut path);
+    for (target, index) in parents.iter_mut().zip(&path) {
+        *target = *index as i64;
+    }
+    path.len()
+}
+
+use loom_motion::{Preset, SpringCurve, TimingCurve};
+
+fn bubble_spring() -> SpringCurve {
+    SpringCurve::new(24.5, 0.84)
+}
+
+pub fn bubble_duration() -> f64 {
+    static DURATION: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *DURATION.get_or_init(|| {
+        let spring = bubble_spring();
+        let mut time = 0.7;
+        while time > 0. && spring.remaining(time).abs() <= 0.002 {
+            time -= 1. / 120.;
+        }
+        (time + 1. / 120.).clamp(0.2, 0.7)
+    })
+}
+
+pub fn frame_count(seconds: f64, count: usize) -> usize {
+    if count > 0 {
+        return count;
+    }
+    (seconds * 120.).ceil().clamp(1., 432_000.) as usize + 1
+}
+
+pub fn open(index: usize, count: usize) -> f64 {
+    if index >= count.saturating_sub(1) {
+        1.
+    } else {
+        1. - bubble_spring().remaining(index as f64 / (count - 1) as f64 * bubble_duration())
+    }
+}
+
+pub fn opacity(openness: f64) -> f64 {
+    let t = (openness / 0.35).clamp(0., 1.);
+    t * t * (3. - 2. * t)
+}
+
+pub fn pill(radius: f64, width: f64, height: f64) -> f64 {
+    radius.max((width.min(height) / 2.).floor())
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct Bubble {
+    fraction: f64,
+    scale: f64,
+    opacity: f64,
+    radius: f64,
+}
+
+pub fn bubble(open: f64, fraction: f64, scale: f64, pill: f64, radius: f64) -> Bubble {
+    Bubble {
+        fraction,
+        scale: scale + (1. - scale) * open,
+        opacity: opacity(open),
+        radius: pill + (radius - pill) * open,
+    }
+}
+
+pub fn frame(time: f64, scale: f64, radius: f64, width: f64, height: f64) -> Bubble {
+    let duration = bubble_duration();
+    if !(time < duration) {
+        return Bubble {
+            fraction: -1.,
+            ..Bubble::default()
+        };
+    }
+    let count = frame_count(duration, 0);
+    let fraction = (time / duration).max(0.);
+    let place = fraction * (count - 1) as f64;
+    let i = (place as usize).min(count - 2);
+    let a = open(i, count);
+    bubble(
+        a + (open(i + 1, count) - a) * (place - i as f64),
+        fraction,
+        scale,
+        pill(radius, width, height),
+        radius,
+    )
+}
+
+pub fn fade(time: f64) -> f64 {
+    if time < 0.2 {
+        1. - TimingCurve::new(Preset::Default.control_points()).value(time / 0.2)
+    } else {
+        -1.
+    }
+}
+
+pub fn unfold(fraction: f64, share: f64) -> f64 {
+    if !(fraction < share) {
+        return 1.;
+    }
+    let t = fraction / share - 1.;
+    (1. - t * t).sqrt()
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct Reveal {
+    fraction: f64,
+    rect: ControlRect,
+    opacity: f64,
+}
+
+pub fn reveal(
+    index: usize,
+    count: usize,
+    shape: ControlRect,
+    leading: bool,
+    upper: bool,
+    custom: bool,
+    sample: ControlRect,
+) -> Reveal {
+    let fraction = index as f64 / (count.max(2) - 1) as f64;
+    let (x, y, opacity) = if custom {
+        (sample.x, sample.y, sample.width)
+    } else {
+        (
+            0.5 + 0.5 * unfold(fraction, 0.6),
+            0.3 + 0.7 * unfold(fraction, 0.9),
+            unfold(fraction, 0.3),
+        )
+    };
+    let width = shape.width * x;
+    let height = shape.height * y;
+    let rect = ControlRect {
+        x: if leading {
+            shape.x
+        } else {
+            shape.x + shape.width - width
+        },
+        y: if upper {
+            shape.y
+        } else {
+            shape.y + shape.height - height
+        },
+        width,
+        height,
+    };
+    Reveal {
+        fraction,
+        rect,
+        opacity,
+    }
+}
+
+pub fn fade_band(position: f64, upper: bool, band: f64) -> ControlRect {
+    let start = if upper { position } else { 1. - position };
+    ControlRect {
+        x: 0.5,
+        y: start,
+        width: 0.5,
+        height: if upper { start + band } else { start - band },
+    }
+}
+
+#[cfg(test)]
+mod motion_tests {
+    use super::*;
+    #[test]
+    fn layer_keyframes_match_sampled_bubbles() {
+        let time = bubble_duration();
+        assert!((time - 1. / 3.).abs() < 1e-10);
+        let count = frame_count(time, 0);
+        for i in 0..count - 1 {
+            let f = i as f64 / (count - 1) as f64;
+            let key = bubble(open(i, count), f, 0.42, 30., 12.);
+            let drawn = frame(f * time, 0.42, 12., 200., 61.);
+            assert!((key.scale - drawn.scale).abs() < 1e-10);
+            assert!((key.radius - drawn.radius).abs() < 1e-10);
+        }
+        assert!(frame(time, 0.42, 12., 200., 61.).fraction < 0.);
+        assert_eq!(open(count - 1, count), 1.);
+    }
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct HitRow {
+    hovered: isize,
+    highlighted: isize,
+    stop: bool,
+}
+
+pub fn hit_row(
+    row: isize,
+    rect: ControlRect,
+    x: f64,
+    y: f64,
+    highlight: bool,
+    hovered: isize,
+    highlighted: isize,
+) -> HitRow {
+    let hit = submenu::rows(&[entry(0)], Point { x, y }, highlight, |_| {
+        Some(rect.into())
+    });
+    let hovered = if hovered < 0 && hit.hovered.is_some() {
+        row
+    } else {
+        hovered
+    };
+    let highlighted = if highlighted < 0 && hit.highlighted.is_some() {
+        row
+    } else {
+        highlighted
+    };
+    HitRow {
+        hovered,
+        highlighted,
+        stop: hovered >= 0 && (!highlight || highlighted >= 0),
+    }
+}
+
+pub fn match_index(rows: &[u8], kind: u8, selected: isize, repeat: bool, plain: bool) -> isize {
+    let hits = rows.iter().enumerate().filter_map(|(i, &bits)| {
+        let r = entry(bits);
+        (r.selectable && bits & 64 != 0 && (r.enabled || kind == 0) && (kind < 3 || !r.submenu))
+            .then_some(i)
+    });
+    if kind == 2 {
+        return output(hits.last());
+    }
+    if let Some(i) = hits.into_iter().next() {
+        return if repeat { -1 } else { i as isize };
+    }
+    if kind == 4
+        && plain
+        && let Some(&bits) = rows.get(selected as usize)
+        && entry(bits).selectable
+        && entry(bits).enabled
+    {
+        return selected;
+    }
+    -1
+}
+
+use loom_runtime::{
+    binary::DecodeProfile,
+    document::decode,
+    model::{Frame, Trust},
+    session::Session,
+};
+use popover::{Edge, Placement};
+type Floating = std::sync::Mutex<Session<'static>>;
+
+pub fn open_floating(data: &[u8]) -> crate::LoomBridgeAnswer {
+    crate::keep(
+        |_| 0,
+        || {
+            let document = decode(data, DecodeProfile::Bundled).ok()?.into_owned();
+            Session::open(document, Trust::App).ok().map(Floating::new)
+        },
+    )
+}
+
+#[derive(Default)]
+#[repr(C)]
+pub struct Popover {
+    body: ControlRect,
+    arrow: ControlRect,
+    side: u8,
+}
+
+pub fn place_popover(
+    id: u64,
+    width: f64,
+    height: f64,
+    anchor: ControlRect,
+    w: f64,
+    h: f64,
+    edge: u8,
+    arrow: bool,
+    radius: f64,
+) -> Option<Popover> {
+    let handle = crate::find::<Floating>(id)?;
+    let mut session = handle.try_lock().ok()?;
+    let edge = match edge {
+        1 => Edge::Above,
+        2 => Edge::Below,
+        3 => Edge::Left,
+        4 => Edge::Right,
+        _ => return None,
+    };
+    let plan = Placement::in_session(
+        &mut session,
+        Point {
+            x: width,
+            y: height,
+        },
+        anchor.into(),
+        Point { x: w, y: h },
+        edge,
+        arrow,
+        radius,
+    )
+    .ok()??;
+    let rect = |Frame {
+                    x,
+                    y,
+                    width,
+                    height,
+                }| ControlRect {
+        x,
+        y,
+        width,
+        height,
+    };
+    Some(Popover {
+        body: rect(plan.body),
+        arrow: rect(plan.arrow),
+        side: match plan.side {
+            Edge::Above => 1,
+            Edge::Below => 2,
+            Edge::Left => 3,
+            Edge::Right => 4,
+        },
+    })
+}
+
+pub fn arrow_origin(body: ControlRect, arrow: ControlRect) -> ControlRect {
+    let origin = Placement {
+        body: body.into(),
+        arrow: arrow.into(),
+        side: Edge::Above,
+    }
+    .arrow_origin();
+    ControlRect {
+        x: origin.x,
+        y: origin.y,
+        ..ControlRect::default()
+    }
+}
+
+pub fn source(window: bool, same: bool) -> bool {
+    popover::valid_source(window.then_some(1), same.then_some(1))
+}
+
+pub fn pose(
+    opened: f64,
+    closed: f64,
+    time: f64,
+    still: bool,
+    radius: f64,
+    width: f64,
+    height: f64,
+) -> Bubble {
+    let dismissed = !closed.is_nan();
+    let absent = Bubble {
+        fraction: -1.,
+        ..Bubble::default()
+    };
+    if opened.is_nan() || dismissed && still {
+        return absent;
+    }
+    let alpha = if dismissed { fade(time - closed) } else { 1. };
+    if alpha < 0. {
+        return absent;
+    }
+    let bubble = if still {
+        Bubble {
+            fraction: -1.,
+            ..Default::default()
+        }
+    } else {
+        frame(time - opened, 0.42, radius, width, height)
+    };
+    let active = bubble.fraction >= 0.;
+    Bubble {
+        fraction: if active || dismissed { 1. } else { 0. },
+        scale: if active { bubble.scale } else { 1. },
+        opacity: if active {
+            bubble.opacity * alpha
+        } else {
+            alpha
+        },
+        radius: if active { bubble.radius } else { radius },
+    }
+}
+#[repr(C)]
+#[derive(Default)]
+pub struct Panel {
+    rim: f64,
+    hairline: f64,
+    ground: f64,
+    glass: bool,
+    hosts: bool,
+    raster: bool,
+    veiled: bool,
+}
+pub fn panel(
+    wants_glass: bool,
+    veil: bool,
+    glass: bool,
+    dark: bool,
+    hosts: bool,
+    raster: bool,
+) -> Panel {
+    let glass = wants_glass && glass;
+    Panel {
+        rim: if dark { 0.1 } else { 0.5 },
+        hairline: if dark { 0.85 } else { 0.2 },
+        ground: if dark { 0.16 } else { 1. },
+        glass,
+        hosts: glass && hosts,
+        raster: veil && raster,
+        veiled: veil,
+    }
+}
+
+use menu_events::{KeepOpen, RestoreMain, WindowCandidate};
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Window {
+    pub same: bool,
+    pub visible: bool,
+    pub main: bool,
+}
+impl Window {
+    pub fn candidate(self) -> WindowCandidate {
+        WindowCandidate {
+            is_self: self.same,
+            visible: self.visible,
+            can_become_main: self.main,
+        }
+    }
+}
+pub fn restore(
+    took: bool,
+    active: bool,
+    same: bool,
+    visible: bool,
+    previous: Window,
+    key: Window,
+) -> u8 {
+    match menu_events::restore_main(
+        took,
+        active,
+        same,
+        visible,
+        Some(previous.candidate()),
+        Some(key.candidate()),
+    ) {
+        RestoreMain::None => 0,
+        RestoreMain::Previous => 1,
+        RestoreMain::Key => 2,
+    }
+}
+pub fn last_level(levels: &[u8], enabled: bool) -> isize {
+    if !enabled {
+        return -1;
+    }
+    output(KeepOpen::last_match(levels, |&hit| hit != 0))
+}
+pub fn purify(bits: &[u8], result: &mut [u8]) -> bool {
+    if bits.len() != result.len() {
+        return false;
+    }
+    let mut previous = true;
+    let mut last = None;
+    for (i, &flags) in bits.iter().enumerate() {
+        let separator = flags & 1 != 0;
+        let keep = !separator || !previous;
+        result[i] = u8::from(keep);
+        if keep {
+            last = Some(i);
+        }
+        previous = separator;
+    }
+    if previous && let Some(i) = last {
+        result[i] = 0;
+    }
+    true
+}
+pub fn command(first: u32, length: usize, code: u16, command: bool) -> u8 {
+    if !command {
+        return 0;
+    }
+    if (33..=126).contains(&first) {
+        if length != 1 {
+            return 0;
+        }
+        return match (first as u8).to_ascii_lowercase() {
+            b's' => 1,
+            b'c' => 2,
+            b'e' => 3,
+            b'r' => 4,
+            _ => 0,
+        };
+    }
+    match code {
+        1 => 1,
+        8 => 2,
+        14 => 3,
+        15 => 4,
+        _ => 5,
+    }
+}
+
+#[cfg(test)]
+mod levels_tests {
+    use super::*;
+    #[test]
+    fn keyboard_and_window_ownership() {
+        assert_eq!(last_level(&[1, 1, 0], true), 1);
+        assert_eq!(last_level(&[1], false), -1);
+        assert_eq!(command(0, 0, 14, true), 3);
+        assert_eq!(command(88, 1, 14, true), 0);
+        assert_eq!(command(83, 1, 14, true), 1);
+        let eligible = Window {
+            same: false,
+            visible: true,
+            main: true,
+        };
+        assert_eq!(restore(true, true, true, true, eligible, eligible), 1);
+        assert_eq!(
+            restore(true, true, false, false, Window::default(), eligible),
+            2
+        );
+    }
+    #[test]
+    fn separators_are_only_between_groups() {
+        let mut kept = [0; 7];
+        assert!(purify(&[1, 0, 1, 1, 0, 1, 1], &mut kept));
+        assert_eq!(kept, [0, 1, 1, 0, 1, 0, 0]);
+    }
+}

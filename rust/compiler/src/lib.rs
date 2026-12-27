@@ -45,11 +45,13 @@ pub mod shader;
 pub mod syntax;
 mod text;
 
-pub use codegen::{Compiled, ComponentCall, DebugSymbols, DocumentFunction, ModuleSource, Prelude, Resolver, SourceSite};
+pub use codegen::{
+    Compiled, ComponentCall, DebugSymbols, DocumentFunction, ExpressionSymbol, ModuleSource, Prelude, Resolver, SourceSite, builtin_module,
+};
 pub use error::{CompileError, Edit, Fix, TypeCompletion, excerpt};
 pub use lexer::{Lexer, Token, TokenKind};
 pub use parser::{Parser, parse, syntax_errors};
-pub use text::utf16_column;
+pub use text::{error_range, is_mark, utf16_column};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Trust {
@@ -99,6 +101,17 @@ pub fn compile_with_source_map(
     Ok((compiled, map))
 }
 
+pub fn compile_with_symbols(
+    source: &str,
+    options: &Options,
+    resources: Resources<'_>,
+    binary_assets: BinaryAssets<'_>,
+) -> Result<Compiled, CompileError> {
+    let mut map = SourceMap::new();
+    let capture = codegen::Capture::SourceMap(&mut map);
+    codegen::compile(source, options, false, None, Some(resources), Some(binary_assets), capture)
+}
+
 pub fn compile_with_performance_checks(source: &str, options: &Options) -> Result<Compiled, CompileError> {
     codegen::compile(source, options, true, None, None, None, codegen::Capture::Document)
 }
@@ -121,6 +134,10 @@ pub fn compile_with_theme(
 pub type Resources<'a> = &'a dyn Fn(&str) -> Option<String>;
 
 pub type BinaryAssets<'a> = &'a dyn Fn(&str, Option<&str>) -> Result<Vec<u8>, String>;
+
+pub fn check(source: &str, options: &Options, on_parsed: &mut dyn FnMut()) -> Result<Compiled, CompileError> {
+    codegen::compile(source, options, true, None, None, None, codegen::Capture::Check(on_parsed))
+}
 
 pub fn check_with_assets(
     source: &str,
