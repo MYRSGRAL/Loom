@@ -105,13 +105,15 @@ def build_swift(
         raise ValueError(f"{tree} does not contain Loom's Package.swift")
     physics_include = tree / "rust" / "physics-ffi" / "c" / "include"
     bridge_include = tree / "rust" / "bridge" / "include"
-    terrain_bridge = (tree / "Sources" / "LoomBridge" / "TerrainParticles.swift").is_file()
-    legacy = not terrain_bridge and not (physics_include / "module.modulemap").is_file()
+    terrain_bridge = (bridge_include / "loom_terrain_particles.h").is_file()
+    shared_physics = (bridge_include / "loom_physics.h").is_file()
+    separate_physics = (physics_include / "module.modulemap").is_file()
+    legacy = not shared_physics and not separate_physics
     targets = SWIFT_MODULES
     if legacy:
         targets += ("LoomWorkers", "Loom2DAtomics")
         module_map = module_map or swift_module_map(products)
-    if terrain_bridge:
+    if terrain_bridge or shared_physics:
         targets += ("LoomBridge",)
     objects: list[Path] = []
     for module in targets:
@@ -119,7 +121,8 @@ def build_swift(
         if not module_objects:
             raise ValueError(f"No Swift objects for {module} in {products}")
         objects.extend(module_objects)
-    objects.extend(swift_objects(products, "CLoomPhysics"))
+    if separate_physics:
+        objects.extend(swift_objects(products, "CLoomPhysics"))
     if sys.platform == "darwin":
         for module in ("LoomAtomic", "LoomCoreAnimationCA", "LoomGlassHosting"):
             objects.extend(swift_objects(products, module))
@@ -140,27 +143,40 @@ def build_swift(
         if not module_map.is_file():
             raise ValueError(f"Swift module map not found: {module_map}")
         compiler_args.extend(["-Xcc", f"-fmodule-map-file={module_map}"])
-    if not legacy:
-        compiler_args.extend(["-I", physics_include, "-I", bridge_include])
+    if separate_physics:
+        compiler_args.extend(["-I", physics_include])
+    if terrain_bridge or shared_physics:
+        compiler_args.extend(["-I", bridge_include])
     if terrain_bridge:
         compiler_args.append("-DLOOM_TERRAIN_BRIDGE")
     link_args: list[str | Path] = [*objects]
-    if not legacy:
+    if separate_physics:
         link_args.extend(swift_library(tree, "LOOM_PHYSICS_LIBRARY", "loom_physics_ffi"))
-    if terrain_bridge:
+    if shared_physics:
+        if sys.platform == "linux" and os.environ.get("LOOM_HOST_LIBRARY"):
+            link_args.extend(swift_library(tree, "LOOM_HOST_LIBRARY", "loom_gpui"))
+        else:
+            link_args.extend(swift_library(tree, "LOOM_RUST_LIBRARY", "loom_bridge"))
+    elif terrain_bridge:
         link_args.extend(swift_library(tree, "LOOM_BRIDGE_LIBRARY", "loom_bridge"))
     if not legacy and sys.platform == "win32":
         link_args.extend(["-lws2_32", "-luserenv", "-lntdll", "-lbcrypt"])
-        if terrain_bridge:
+        if terrain_bridge or shared_physics:
             link_args.append("-ldbghelp")
     output = build / f"swift-compare{EXECUTABLE_SUFFIX}"
     sources = ("main", "Terrain", "Primitives", "Particles", "Rules", "Rig")
+    probes = (
+        [tree / "Tests" / "Loom3DPortableTests" / "ParticleFlightProbe.swift"]
+        if terrain_bridge
+        else []
+    )
     run_swiftc(
         tree,
         build,
         [
             *compiler_args,
             *(HERE / "reference" / f"{name}.swift" for name in sources),
+            *probes,
             *link_args,
             "-o",
             output,

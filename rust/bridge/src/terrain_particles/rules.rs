@@ -1,6 +1,14 @@
 use loom_terrain_particles::rules::{self, CellRates, ColorKeyframe, MOST_KEYFRAMES};
 
-pub(crate) use rules::{radians, seed};
+pub(crate) use rules::{even_times, radians, seed};
+
+pub(crate) fn duration(value: f64) -> f64 {
+    rules::duration(value).unwrap_or(0.0)
+}
+
+pub(crate) fn burst_duration(value: f64, maximum: f64) -> f64 {
+    rules::burst_duration(value, maximum).unwrap_or(0.0)
+}
 
 #[repr(C)]
 #[derive(Default)]
@@ -39,137 +47,147 @@ pub(crate) fn circle(x: f64, y: f64, width: f64, angle: f64, fraction: f64) -> L
     LoomParticlePoint { x, y }
 }
 
-pub(crate) fn rate_scale(live: f64, limit: f64, single: bool) -> f64 {
-    if single {
-        f64::from(rules::rate_scale_f32(live as f32, limit as f32))
-    } else {
-        rules::rate_scale(live, limit)
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub(crate) struct LoomParticleCellRates {
+    birth_rate: f64,
+    lifetime: f64,
+    lifetime_range: f64,
+}
+
+impl From<LoomParticleCellRates> for CellRates {
+    fn from(cell: LoomParticleCellRates) -> Self {
+        let LoomParticleCellRates {
+            birth_rate,
+            lifetime,
+            lifetime_range,
+        } = cell;
+        Self {
+            birth_rate,
+            lifetime,
+            lifetime_range,
+        }
     }
 }
 
-pub(crate) fn fraction(start: f64, end: f64, progress: f64, single: bool) -> f64 {
-    if single {
-        f64::from(rules::sample_fraction_f32(
-            start as f32,
-            end as f32,
-            progress as f32,
-        ))
-    } else {
-        rules::sample_fraction(start, end, progress)
+impl From<CellRates> for LoomParticleCellRates {
+    fn from(cell: CellRates) -> Self {
+        let CellRates {
+            birth_rate,
+            lifetime,
+            lifetime_range,
+        } = cell;
+        Self {
+            birth_rate,
+            lifetime,
+            lifetime_range,
+        }
     }
 }
 
-pub(crate) fn fill(op: u32, input: &[f64], output: &mut [f64]) -> bool {
-    match (op, input, output) {
-        (0, &[value], [result]) => *result = rules::duration(value).unwrap_or(0.0),
-        (1, &[value, limit], [result]) => {
-            *result = rules::burst_duration(value, limit).unwrap_or(0.0);
-        }
-        (2, &[duration, has_life, max_life, ref cells @ ..], output)
-            if [0.0, 1.0].contains(&has_life)
-                && cells.len() == output.len()
-                && cells.len().is_multiple_of(3) =>
-        {
-            let max_life = (has_life == 1.0).then_some(max_life);
-            for (&[birth_rate, lifetime, lifetime_range], out) in cells
-                .as_chunks::<3>()
-                .0
-                .iter()
-                .zip(output.as_chunks_mut::<3>().0)
-            {
-                let mut cell = CellRates {
-                    birth_rate,
-                    lifetime,
-                    lifetime_range,
-                };
-                cell.clamp(duration, max_life);
-                *out = [cell.birth_rate, cell.lifetime, cell.lifetime_range];
-            }
-        }
-        (3..=5, &[limit, ref values @ ..], output) if values.len().is_multiple_of(2) => {
-            return fill_rates(op, limit, values.as_chunks::<2>().0, output);
-        }
-        (6, [], output) => rules::even_times(output),
-        (7, input, output) if input.len() == output.len() => {
-            output
-                .iter_mut()
-                .zip(rules::normalize_times(input.iter().copied()))
-                .for_each(|(out, time)| *out = time);
-        }
-        (8, &[has_times, ref values @ ..], output)
-            if [0.0, 1.0].contains(&has_times)
-                && values.len().is_multiple_of(5)
-                && values.len() == output.len() =>
-        {
-            let frames = values.as_chunks::<5>().0;
-            if frames.is_empty() || frames.len() > MOST_KEYFRAMES {
-                return false;
-            }
-            return fill_keyframes(has_times == 1.0, frames, output.as_chunks_mut::<5>().0);
-        }
-        (9, &[lifetime, ref values @ ..], output)
-            if !values.is_empty() && values.len().is_multiple_of(5) && output.len() == 10 =>
-        {
-            let frames = values.as_chunks::<5>().0.iter().map(decode_frame);
-            let Some((start, speed)) = rules::fade_frames(frames, lifetime) else {
-                return false;
-            };
-            output[..5].copy_from_slice(&encode_frame(start));
-            output[5..].copy_from_slice(&speed.map_or([0.0; 5], encode_frame));
-        }
-        (10, &[lifetime, lifetime_range, max_life], [life, range]) => {
-            let mut cell = CellRates {
-                birth_rate: 0.0,
-                lifetime,
-                lifetime_range,
-            };
-            cell.bound_life(max_life);
-            *life = cell.lifetime;
-            *range = cell.lifetime_range;
-        }
-        _ => return false,
+pub(crate) fn clamp_cells(
+    cells: &[LoomParticleCellRates],
+    max_duration: f64,
+    max_life: Option<f64>,
+    output: &mut [LoomParticleCellRates],
+) -> bool {
+    if cells.len() != output.len() {
+        return false;
+    }
+    for (&cell, out) in cells.iter().zip(output) {
+        let mut cell = CellRates::from(cell);
+        cell.clamp(max_duration, max_life);
+        *out = cell.into();
     }
     true
 }
 
-fn fill_rates(op: u32, limit: f64, cells: &[[f64; 2]], output: &mut [f64]) -> bool {
-    let rates = cells.iter().map(|&[rate, span]| (rate, span));
-    match (op, output) {
-        (3, [scale]) => *scale = rules::cell_rate_scale_from_spans(rates, limit),
-        (4, [scale]) => {
-            *scale = f64::from(rules::cell_rate_scale_from_spans_f32(
-                rates.map(|(rate, span)| (rate as f32, span as f32)),
-                limit as f32,
-            ));
-        }
-        (5, output) if output.len() == cells.len() => {
-            let scale = rules::cell_rate_scale_from_spans(rates, limit);
-            for (out, &[rate, _]) in output.iter_mut().zip(cells) {
-                *out = if scale < 1.0 { rate * scale } else { rate };
-            }
-        }
-        _ => return false,
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct LoomParticleRate {
+    birth_rate: f64,
+    span: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct LoomParticleRateF32 {
+    birth_rate: f32,
+    span: f32,
+}
+
+pub(crate) fn cell_rate_scale(cells: &[LoomParticleRate], limit: f64) -> f64 {
+    rules::cell_rate_scale_from_spans(cells.iter().map(|cell| (cell.birth_rate, cell.span)), limit)
+}
+
+pub(crate) fn cell_rate_scale_f32(cells: &[LoomParticleRateF32], limit: f32) -> f32 {
+    rules::cell_rate_scale_from_spans_f32(
+        cells.iter().map(|cell| (cell.birth_rate, cell.span)),
+        limit,
+    )
+}
+
+pub(crate) fn normalized_times(input: &[f64], output: &mut [f64]) -> bool {
+    if input.len() != output.len() {
+        return false;
     }
+    output
+        .iter_mut()
+        .zip(rules::normalize_times(input.iter().copied()))
+        .for_each(|(out, time)| *out = time);
     true
 }
 
-fn decode_frame(&[time, r, g, b, a]: &[f64; 5]) -> ColorKeyframe {
-    ColorKeyframe {
-        time,
-        rgba: [r, g, b, a],
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub(crate) struct LoomParticleKeyframe {
+    time: f64,
+    red: f64,
+    green: f64,
+    blue: f64,
+    alpha: f64,
+}
+
+impl From<LoomParticleKeyframe> for ColorKeyframe {
+    fn from(frame: LoomParticleKeyframe) -> Self {
+        let LoomParticleKeyframe {
+            time,
+            red,
+            green,
+            blue,
+            alpha,
+        } = frame;
+        Self {
+            time,
+            rgba: [red, green, blue, alpha],
+        }
     }
 }
 
-fn encode_frame(
-    ColorKeyframe {
-        time,
-        rgba: [r, g, b, a],
-    }: ColorKeyframe,
-) -> [f64; 5] {
-    [time, r, g, b, a]
+impl From<ColorKeyframe> for LoomParticleKeyframe {
+    fn from(frame: ColorKeyframe) -> Self {
+        let ColorKeyframe {
+            time,
+            rgba: [red, green, blue, alpha],
+        } = frame;
+        Self {
+            time,
+            red,
+            green,
+            blue,
+            alpha,
+        }
+    }
 }
 
-fn fill_keyframes(has_times: bool, input: &[[f64; 5]], output: &mut [[f64; 5]]) -> bool {
+pub(crate) fn keyframes(
+    has_times: bool,
+    input: &[LoomParticleKeyframe],
+    output: &mut [LoomParticleKeyframe],
+) -> bool {
+    if input.is_empty() || input.len() > MOST_KEYFRAMES || input.len() != output.len() {
+        return false;
+    }
     let mut frames = [ColorKeyframe {
         time: 0.0,
         rgba: [0.0; 4],
@@ -177,17 +195,40 @@ fn fill_keyframes(has_times: bool, input: &[[f64; 5]], output: &mut [[f64; 5]]) 
     let mut times = [0.0; MOST_KEYFRAMES];
     let frames = &mut frames[..input.len()];
     let times = &mut times[..input.len()];
-    for ((frame, time), row) in frames.iter_mut().zip(&mut *times).zip(input) {
-        *frame = decode_frame(row);
+    for ((frame, time), &value) in frames.iter_mut().zip(&mut *times).zip(input) {
+        *frame = value.into();
         *time = frame.time;
     }
     if rules::prepare_keyframes(frames, has_times.then_some(times)).is_err() {
         return false;
     }
     for (out, &frame) in output.iter_mut().zip(frames.iter()) {
-        *out = encode_frame(frame);
+        *out = frame.into();
     }
     true
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct LoomParticleFade {
+    found: bool,
+    has_speed: bool,
+    start: LoomParticleKeyframe,
+    speed: LoomParticleKeyframe,
+}
+
+pub(crate) fn fade(frames: &[LoomParticleKeyframe], lifetime: f64) -> LoomParticleFade {
+    let Some((start, speed)) =
+        rules::fade_frames(frames.iter().copied().map(ColorKeyframe::from), lifetime)
+    else {
+        return LoomParticleFade::default();
+    };
+    LoomParticleFade {
+        found: true,
+        has_speed: speed.is_some(),
+        start: start.into(),
+        speed: speed.map(Into::into).unwrap_or_default(),
+    }
 }
 
 #[cfg(test)]
@@ -196,36 +237,73 @@ mod tests {
 
     #[test]
     fn rules_clamp_cells_before_applying_the_shared_budget() {
-        let mut cells = [0.0; 6];
-        assert!(fill(
-            2,
-            &[5.0, 1.0, 2.0, 100.0, 1.0, 4.0, -5.0, 1.0, -1.0],
-            &mut cells
+        let first = LoomParticleCellRates {
+            birth_rate: 100.0,
+            lifetime: 1.0,
+            lifetime_range: 4.0,
+        };
+        let second = LoomParticleCellRates {
+            birth_rate: -5.0,
+            lifetime: 1.0,
+            lifetime_range: -1.0,
+        };
+        let mut cells = [LoomParticleCellRates::default(); 2];
+        assert!(clamp_cells(&[first, second], 5.0, Some(2.0), &mut cells));
+        assert_eq!(
+            cells,
+            [
+                LoomParticleCellRates {
+                    lifetime_range: 1.0,
+                    ..first
+                },
+                LoomParticleCellRates {
+                    birth_rate: 0.0,
+                    lifetime_range: 0.0,
+                    ..second
+                },
+            ]
+        );
+        let rates = [
+            LoomParticleRate {
+                birth_rate: cells[0].birth_rate,
+                span: cells[0].lifetime + cells[0].lifetime_range,
+            },
+            LoomParticleRate {
+                birth_rate: cells[1].birth_rate,
+                span: 0.0,
+            },
+        ];
+        assert_eq!(cell_rate_scale(&rates, 100.0), 0.5);
+        assert!(!clamp_cells(
+            &[first, second],
+            5.0,
+            Some(2.0),
+            &mut cells[..1]
         ));
-        assert_eq!(cells, [100.0, 1.0, 1.0, 0.0, 1.0, 0.0]);
-        let mut rates = [0.0; 2];
-        assert!(fill(
-            5,
-            &[100.0, cells[0], cells[1] + cells[2], cells[3], 0.0],
-            &mut rates
-        ));
-        assert_eq!(rates, [50.0, 0.0]);
-        let unsupported = [1.0, 0.5];
-        assert!(!fill(5, &unsupported, &mut rates));
-        assert_eq!(rates, [50.0, 0.0]);
+        assert_eq!(cells[0].lifetime_range, 1.0);
     }
 
     #[test]
     fn rules_frames_preserve_ties_and_encode_missing_fade_speed() {
-        let mut frames = [0.0; 15];
-        let input = [
-            1.0, 0.5, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 1.0, 1.0,
-        ];
-        assert!(fill(8, &input, &mut frames));
-        assert_eq!(&frames[5..10], &[0.5, 1.0, 0.0, 0.0, 0.0]);
-        let mut fade = [1.0; 10];
-        assert!(fill(9, &[&[2.0], frames.as_slice()].concat(), &mut fade));
-        assert_eq!(&fade[..5], &frames[..5]);
-        assert_eq!(&fade[5..], &[0.0; 5]);
+        let red = LoomParticleKeyframe {
+            time: 0.5,
+            red: 1.0,
+            alpha: 1.0,
+            ..LoomParticleKeyframe::default()
+        };
+        let blue = LoomParticleKeyframe {
+            time: 0.5,
+            blue: 1.0,
+            alpha: 1.0,
+            ..LoomParticleKeyframe::default()
+        };
+        let input = [red, LoomParticleKeyframe::default(), blue];
+        let mut frames = [LoomParticleKeyframe::default(); 3];
+        assert!(keyframes(true, &input, &mut frames));
+        assert_eq!(frames[1], LoomParticleKeyframe { alpha: 0.0, ..red });
+        let fade = fade(&frames, 2.0);
+        assert!(fade.found);
+        assert_eq!(fade.start, red);
+        assert!(!fade.has_speed);
     }
 }

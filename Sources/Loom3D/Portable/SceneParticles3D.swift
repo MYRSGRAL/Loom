@@ -3,7 +3,7 @@ import LoomSIMD
 final class SceneParticles3D {
     private let heights = ParticleHeights3D()
     private var ranks = ParticleRanks3D()
-    private let step = ParticleStep3D()
+    private let step = ParticleFlight3D()
 
     var bytes: Int { heights.heights.capacity * MemoryLayout<Float>.stride + step.bytes }
 

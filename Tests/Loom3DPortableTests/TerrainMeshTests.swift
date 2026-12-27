@@ -29,6 +29,8 @@ final class TerrainMeshTests: XCTestCase {
         let noise = TerrainNoise(seed: 7, amplitude: 6, scale: 24, octaves: 4)
         XCTAssertTrue(noise.heights(width: Int.max, depth: 1, cell: 1).isEmpty)
         XCTAssertTrue(noise.heights(width: 1, depth: -1, cell: 1).isEmpty)
+        XCTAssertEqual(noise.height(.infinity, 0), 0)
+        XCTAssertEqual(noise.height(0, .greatestFiniteMagnitude), 0)
         let heights = noise.heights(width: 256, depth: 256, cell: .nan)
         XCTAssertEqual(heights.count, 257 * 257)
         XCTAssertTrue(heights.allSatisfy { $0 == 0 })
@@ -126,7 +128,8 @@ final class TerrainMeshTests: XCTestCase {
         XCTAssertEqual(terrain.surface(0.3, 0)?.height, 1)
     }
 
-    func testEditedRowsReconstructFullPagesAcrossAChunkSeam() {
+    func testEditedRowsReconstructFullPagesAcrossAChunkSeam() throws {
+        final class Upload: TerrainUpload3D { let vertexBytes = 0 }
         var grid = TerrainGrid(LoomRecord(["size": .list([.int(64), .int(32)]), "cell": .double(0.5),
             "height": .record(LoomRecord(["case": .string("noise"), "seed": .int(93)])),
             "colors": .list([.list([.int(0), .string("#111111")]), .list([.int(1), .string("#eeeeee")])])]), trust: .app)
@@ -139,13 +142,22 @@ final class TerrainMeshTests: XCTestCase {
         for center: Float in [0, 0.5, -1.5] {
             _ = grid.sculpt(x: center, z: 7, radius: 2, amount: 0.1, transform: M3D.identity)
         }
+        let base = TerrainBaseVertices(upload: Upload(), offset: 9)
+        let sources = [base.offset, base.offset + UInt32(TerrainTile.smoothWordCount)]
+        let tiles = TerrainTile.smoothPage(grid, [0, 1], heights: grid.samples!.heights,
+                                          base: base, offsets: sources, original: original)
+        XCTAssertEqual(tiles.map(\.index), [0, 1])
+        let page = try XCTUnwrap(tiles.first?.entry.terrainPage)
+        XCTAssertTrue(page.terrainBase?.upload === base.upload)
+        let patch = try XCTUnwrap(page.terrainWords)
         for index in 0..<2 {
             let tile = TerrainTile(grid, chunk: index)
             var expected: [UInt32] = []
             _ = tile.appendSmooth(to: &expected)
-            var patch: [UInt32] = [1, 2, 3]
-            tile.appendEdit(original: original, source: 9, packed: [0] + expected, offset: 1, to: &patch)
-            XCTAssertEqual(patch[3], 9)
+            let entry = try XCTUnwrap(tiles.first { $0.index == index }?.entry)
+            XCTAssertTrue(entry.terrainPage === page)
+            let offset = Int(entry.vertexOffset)
+            XCTAssertEqual(patch[offset], sources[index])
             func vertex(_ words: [UInt32], start: Int, index: Int) -> [UInt32] {
                 let pair = start + index / 2 * 5
                 let first = words[pair + 1], second = words[pair + 2], middle = words[pair + 3], last = words[pair + 4]
@@ -156,8 +168,8 @@ final class TerrainMeshTests: XCTestCase {
             }
             var changed = 0
             for z in 0..<33 {
-                let header = patch[4 + z]
-                let first = Int(header & 63), end = Int(header >> 6 & 63), row = 3 + Int(header >> 12)
+                let header = patch[offset + 1 + z]
+                let first = Int(header & 63), end = Int(header >> 6 & 63), row = offset + Int(header >> 12)
                 for x in 0..<33 {
                     let i = z * 33 + x
                     let value: [UInt32]
@@ -210,6 +222,8 @@ final class TerrainMeshTests: XCTestCase {
             grid.useHeights(malformed)
             let heights = try XCTUnwrap(grid.samples?.heights)
             XCTAssertEqual(heights[0], 1025)
+            XCTAssertNil(grid.surface(grid.originX, grid.originZ))
+            XCTAssertNotNil(grid.surface(0, 0))
             func page(_ indices: [Int], heights: [Float]) -> [(index: Int, entry: MeshEntry)] {
                 if blocks { return TerrainTile.entries(grid, indices, heights: heights) }
                 return TerrainTile.smoothPage(grid, indices, heights: heights)

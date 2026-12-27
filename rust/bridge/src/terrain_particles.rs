@@ -2,7 +2,7 @@
 
 use loom_terrain_particles::Mesh;
 
-mod particles;
+pub(crate) mod particles;
 pub(crate) mod primitives;
 pub(crate) mod rig;
 pub(crate) mod rules;
@@ -21,36 +21,6 @@ fn together<T: Send>(first: impl FnOnce() -> T, mut second: impl FnMut() -> T + 
     (a, b)
 }
 
-pub(crate) fn fill(op: u32, input: &[u32], samples: &[f32], output: &mut [u32]) -> bool {
-    match op {
-        0..100 => terrain::fill(op, input, samples, output),
-        200..300 => particles::fill(op, input, samples, output),
-        300..400 => rig::fill(op, input, samples, output),
-        _ => false,
-    }
-}
-
-pub(crate) fn words(
-    op: u32,
-    input: Option<&[u32]>,
-    samples: Option<&[f32]>,
-    original: Option<&[f32]>,
-) -> crate::LoomBridgeAnswer {
-    crate::bytes(|| {
-        let (input, samples, original) = (input?, samples?, original?);
-        let words = match op {
-            0..100 => terrain::words(op, input, samples, original),
-            100..200 if original.is_empty() => primitives::words(op, input, samples),
-            _ => None,
-        }?;
-        to_bytes(words)
-    })
-}
-
-pub(crate) fn voxels(input: Option<&[u32]>, bytes: Option<&[u8]>) -> crate::LoomBridgeAnswer {
-    crate::bytes(|| to_bytes(primitives::voxel_model(input?, bytes?)?))
-}
-
 fn to_bytes(words: Vec<u32>) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(words.len().checked_mul(4)?).ok()?;
@@ -58,17 +28,6 @@ fn to_bytes(words: Vec<u32>) -> Option<Vec<u8>> {
         bytes.extend_from_slice(&word.to_le_bytes());
     }
     Some(bytes)
-}
-
-pub(crate) fn make(op: u32, input: Option<&[u32]>) -> crate::LoomBridgeAnswer {
-    match input {
-        Some(words) => rig::make(op, words),
-        None => crate::LoomBridgeAnswer {
-            id: 0,
-            length: 0,
-            state: crate::REFUSED,
-        },
-    }
 }
 
 fn mesh_words(mesh: &Mesh) -> Option<Vec<u32>> {

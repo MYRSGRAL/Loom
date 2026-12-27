@@ -1,3 +1,4 @@
+import CLoomBridge
 import Foundation
 import LoomBridge
 import LoomSIMD
@@ -162,107 +163,56 @@ extension F3 {
     func clamped(lowerBound: F3, upperBound: F3) -> F3 { simd_min(simd_max(self, lowerBound), upperBound) }
 }
 
-private enum RigWire {
-    enum Operation: UInt32 {
-        case make = 300, rebind, locomotion, release, updateSprings, prepare, finish, bindings, apply
-        case normalized = 320, fromTo, point, translation, limited
-    }
+private extension LoomRigVector {
+    init(_ vector: F3) { self.init(x: vector.x, y: vector.y, z: vector.z) }
+    var vector: F3 { F3(x, y, z) }
+}
 
-    static let missing = UInt32.max
-    static let maxLinks = RigSpec.maxChainJoints - 1
-    static let bindingWords = 3 + maxLinks * 5
-    static let legWords = 10
-    static let poseHeader = 6
+private extension LoomRigQuaternion {
+    init(_ vector: F4) { self.init(x: vector.x, y: vector.y, z: vector.z, w: vector.w) }
+    var vector: F4 { F4(x, y, z, w) }
+}
 
-    static func index(_ i: Int) -> UInt32 { UInt32(exactly: i) ?? missing }
-    static func flag(_ value: Bool) -> UInt32 { value ? 1 : 0 }
-    static func optional(_ value: Float?) -> UInt32 { value?.bitPattern ?? missing }
-    static func float(_ words: [UInt32], _ offset: Int) -> Float { Float(bitPattern: words[offset]) }
-    static func vector(_ words: [UInt32], _ offset: Int) -> F3 {
-        F3(float(words, offset), float(words, offset + 1), float(words, offset + 2))
-    }
-    static func quaternion(_ words: [UInt32], _ offset: Int) -> F4 {
-        F4(float(words, offset), float(words, offset + 1), float(words, offset + 2), float(words, offset + 3))
+private extension LoomRigMatrix {
+    init(_ matrix: M4) {
+        self.init(columns: (.init(matrix[0]), .init(matrix[1]), .init(matrix[2]), .init(matrix[3])))
     }
 }
 
-private extension Array where Element == UInt32 {
-    mutating func append(_ value: Float) { append(value.bitPattern) }
-    mutating func append(vector: F3) {
-        append(vector.x)
-        append(vector.y)
-        append(vector.z)
+private extension LoomRigSpring {
+    init(_ spring: RigSpring) {
+        self.init(stiffness: spring.stiffness, damping: spring.damping, gravity: .init(spring.gravity),
+                  wind: .init(spring.wind), scene_wind: spring.sceneWind ? 1 : 0)
     }
-    mutating func append(vector: F4) {
-        append(vector.x)
-        append(vector.y)
-        append(vector.z)
-        append(vector.w)
-    }
-    mutating func append(matrix: M4) {
-        for column in 0 ..< 4 { append(vector: matrix[column]) }
-    }
-    mutating func append(spring: RigSpring) {
-        append(spring.stiffness)
-        append(spring.damping)
-        append(vector: spring.gravity)
-        append(RigWire.flag(spring.sceneWind))
-        append(vector: spring.wind)
-    }
-    mutating func append(translation: F3, rotation: F4, scale: F3) {
-        append(vector: translation)
-        append(vector: rotation)
-        append(vector: scale)
-    }
+}
+
+private extension LoomRigOptionalFloat {
+    init(_ value: Float?) { self.init(value: value ?? 0, present: value == nil ? 0 : 1) }
 }
 
 enum RigMath {
     static let identity = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
 
-    static func translation(_ matrix: M4) -> F3 {
-        var input: [UInt32] = []
-        input.append(matrix: matrix)
-        return vector(.translation, input, fallback: .zero)
-    }
+    static func translation(_ matrix: M4) -> F3 { F3(matrix.columns.3.x, matrix.columns.3.y, matrix.columns.3.z) }
 
     static func point(_ matrix: M4, _ point: F3) -> F3 {
-        var input: [UInt32] = []
-        input.append(matrix: matrix)
-        input.append(vector: point)
-        return vector(.point, input, fallback: .zero)
+        let transformed = matrix * F4(point, 1)
+        return F3(transformed.x, transformed.y, transformed.z)
     }
 
     static func normalized(_ value: F3, _ fallback: F3) -> F3 {
-        var input: [UInt32] = []
-        input.append(vector: value)
-        input.append(vector: fallback)
-        return vector(.normalized, input, fallback: fallback)
+        let length = simd_length(value)
+        return length > 1e-8 && length.isFinite ? value / length : fallback
     }
 
     static func fromTo(_ from: F3, _ to: F3) -> simd_quatf {
-        var input: [UInt32] = []
-        input.append(vector: from)
-        input.append(vector: to)
-        return quaternion(.fromTo, input, fallback: identity)
+        simd_quatf(vector: loom_rig_from_to(.init(from), .init(to)).vector)
     }
 
     static func limited(_ value: simd_quatf, maxAngle: Float) -> simd_quatf {
-        var input: [UInt32] = []
-        input.append(vector: value.vector)
-        input.append(maxAngle)
-        return quaternion(.limited, input, fallback: value)
-    }
-
-    private static func vector(_ operation: RigWire.Operation, _ input: [UInt32], fallback: F3) -> F3 {
-        var output = [UInt32](repeating: 0, count: 3)
-        guard Loom3DBridge.fill(operation.rawValue, input, into: &output) else { return fallback }
-        return RigWire.vector(output, 0)
-    }
-
-    private static func quaternion(_ operation: RigWire.Operation, _ input: [UInt32], fallback: simd_quatf) -> simd_quatf {
-        var output = [UInt32](repeating: 0, count: 4)
-        guard Loom3DBridge.fill(operation.rawValue, input, into: &output) else { return fallback }
-        return simd_quatf(vector: RigWire.quaternion(output, 0))
+        let angle = value.angle
+        guard angle > maxAngle, angle > 1e-6 else { return value }
+        return simd_slerp(identity, value, maxAngle / angle)
     }
 }
 
@@ -326,11 +276,9 @@ final class CharacterRig3D {
     private var runClip = -1
     private var idleClip = -1
 
-    private var poseInput: [UInt32] = []
-    private var poseOutput: [UInt32] = []
-    private var queryOutput = [UInt32](repeating: 0, count: 1 + RigSpec.maxFeet * 4)
-    private var hitInput: [UInt32] = []
-    private var locomotionOutput = [UInt32](repeating: 0, count: 12)
+    private var poseInput: [LoomRigPose] = []
+    private var poseOutput: [LoomRigPose] = []
+    private var hitInput: [LoomRigHit] = []
 
     var instance = M4(diagonal: F4(1, 1, 1, 1))
     var inverse: M4 { instance.inverse }
@@ -354,10 +302,8 @@ final class CharacterRig3D {
         if rebind {
             boundAsset = nil
         } else if springsChanged, boundAsset != nil, let object {
-            var input: [UInt32] = []
-            for source in springSources { input.append(spring: next.springs[source]) }
-            var output: [UInt32] = []
-            if Loom3DBridge.fill(object, RigWire.Operation.updateSprings.rawValue, input, into: &output) {
+            let springs = springSources.map { LoomRigSpring(next.springs[$0]) }
+            if withExtendedLifetime(object, { loom_rig_update_springs(object.id, springs, springs.count) == LOOM_BRIDGE_DONE }) {
                 for i in chains.indices { chains[i].spec = next.springs[chains[i].source] }
             }
         }
@@ -414,59 +360,49 @@ final class CharacterRig3D {
                 springSources.append(source)
             }
         }
-        let counts = [joints.count, pelvis, root, lean, legs.count, look.count, eyes.count, paths.count]
-        var input = counts.map(RigWire.index)
-        input.reserveCapacity(input.count + joints.count * 11)
-        for joint in joints {
-            input.append(RigWire.index(joint.parentIndex))
-            input.append(translation: joint.bindTranslation, rotation: joint.bindRotation, scale: joint.bindScale)
+        let binding = LoomRigBinding(pelvis: Int32(pelvis), root: Int32(root), lean_joint: Int32(lean),
+                                     foot_count: UInt32(legs.count), look_count: UInt32(look.count), eye_count: UInt32(eyes.count))
+        let encodedJoints = joints.map { joint in
+            LoomRigJoint(parent: Int32(joint.parentIndex),
+                         pose: .init(translation: .init(joint.bindTranslation), rotation: .init(joint.bindRotation), scale: .init(joint.bindScale)))
         }
-        input.append(contentsOf: legs.map { RigWire.index($0.foot) })
-        input.append(contentsOf: look.map(RigWire.index))
-        input.append(contentsOf: eyes.map(RigWire.index))
-        for (path, source) in zip(paths, springSources) {
-            input.append(RigWire.index(path.count))
-            input.append(contentsOf: path.map(RigWire.index))
-            input.append(spring: spec.springs[source])
+        let indices = legs.map { UInt32($0.foot) } + look.map(UInt32.init) + eyes.map(UInt32.init) + paths.flatMap { $0.map(UInt32.init) }
+        let springs = zip(paths, springSources).map { path, source in
+            LoomRigSpringInput(joint_count: UInt32(path.count), spring: .init(spec.springs[source]))
         }
-        var output: [UInt32] = []
+        let didBind: Bool
         if let object {
-            if !Loom3DBridge.fill(object, RigWire.Operation.rebind.rawValue, input, into: &output) {
-                self.object = nil
-            }
+            didBind = withExtendedLifetime(object) {
+                loom_rig_rebind(object.id, binding, encodedJoints, encodedJoints.count, indices, indices.count, springs, springs.count)
+            } == LOOM_BRIDGE_DONE
         } else {
-            object = Loom3DBridge.make(RigWire.Operation.make.rawValue, input)
+            let answer = loom_rig_make(binding, encodedJoints, encodedJoints.count, indices, indices.count, springs, springs.count)
+            object = try? LoomBridgeObject(answer)
+            didBind = object != nil
         }
-        guard let object, readBindings(object) else {
-            self.object = nil
+        guard didBind, let object, readBindings(object) else {
             legs = []
+            pendingDt = 0
             active = false
             return
         }
         pelvisOffset = 0
         springClock = 0
-        let poseWords = RigWire.poseHeader + RigSpec.maxFeet * RigWire.legWords + joints.count * 7
-        poseOutput = [UInt32](repeating: 0, count: poseWords + chains.reduce(0) { $0 + 4 + $1.axes.count * 6 })
-        poseInput.reserveCapacity(38 + joints.count * 10)
+        poseOutput = [LoomRigPose](repeating: .init(), count: joints.count)
+        poseInput.reserveCapacity(joints.count)
         boundAsset = id
     }
 
     private func readBindings(_ object: LoomBridgeObject) -> Bool {
-        var output = [UInt32](repeating: 0, count: 1 + RigSpec.maxChains * RigWire.bindingWords)
-        guard Loom3DBridge.fill(object, RigWire.Operation.bindings.rawValue, [], into: &output) else { return false }
-        for index in 0 ..< Int(output[0]) {
-            let start = 1 + index * RigWire.bindingWords
-            let source = springSources[Int(output[start])]
-            let count = Int(output[start + 1])
-            var chain = Chain(joints: [], axes: [], lengths: [], spec: spec.springs[source], source: source)
-            for link in 0 ..< count {
-                let offset = start + 3 + link * 5
-                chain.joints.append(Int(output[offset]))
-                chain.axes.append(RigWire.vector(output, offset + 1))
-                chain.lengths.append(RigWire.float(output, offset + 4))
-            }
-            chain.joints.append(Int(output[start + 2]))
-            chains.append(chain)
+        var bindings = [LoomRigSpringBinding](repeating: .init(), count: RigSpec.maxChains)
+        let state = withExtendedLifetime(object) { loom_rig_spring_bindings(object.id, &bindings, bindings.count) }
+        guard state == LOOM_BRIDGE_DONE else { return false }
+        for binding in bindings where binding.link_count > 0 {
+            let source = springSources[Int(binding.source)]
+            let l = binding.links
+            let links = Array([l.0, l.1, l.2, l.3, l.4, l.5, l.6, l.7, l.8, l.9, l.10].prefix(Int(binding.link_count)))
+            chains.append(Chain(joints: links.map { Int($0.joint) } + [Int(binding.end)], axes: links.map { $0.axis.vector },
+                                lengths: links.map(\.length), spec: spec.springs[source], source: source))
         }
         return true
     }
@@ -474,7 +410,7 @@ final class CharacterRig3D {
     func step(node: RigNode3D, player: AnimationPlayer3D, dt: Float, docClip: String?) {
         bind(player.asset)
         instance = node.instance
-        if let object {
+        if let object, boundAsset == ObjectIdentifier(player.asset) {
             pendingDt += dt
             stepLocomotion(object, node: node, player: player, dt: dt, docClip: docClip)
         }
@@ -484,58 +420,46 @@ final class CharacterRig3D {
 
     func releaseLocomotion(speed: Float?, player: AnimationPlayer3D) {
         guard let object else { return }
-        var output = [UInt32](repeating: 0, count: 3)
-        if Loom3DBridge.fill(object, RigWire.Operation.release.rawValue, [RigWire.optional(speed)], into: &output) {
-            updatePlayback(output, player: player)
-        }
+        let playback = withExtendedLifetime(object) { loom_rig_release_locomotion(object.id, .init(speed)) }
+        updatePlayback(playback, player: player)
     }
 
     private func stepLocomotion(_ object: LoomBridgeObject, node: RigNode3D, player: AnimationPlayer3D, dt: Float, docClip: String?) {
         let loco = spec.locomotion
         let managed = docClip == nil || docClip == loco?.walk || docClip == loco?.run || docClip == loco?.idle
-        var input = [RigWire.flag(loco != nil)]
-        input.append(loco?.speeds.x ?? 0)
-        input.append(loco?.speeds.y ?? 0)
-        input.append(loco?.lean ?? 0)
-        input.append(RigWire.flag(loco?.face ?? false))
-        input.append(loco?.turn ?? 0)
-        input.append(vector: node.position)
-        input.append(matrix: instance)
-        input.append(dt)
-        input.append(RigWire.flag(managed))
-        input.append(RigWire.optional(node.speed))
-        input.append(RigWire.optional(walkClip >= 0 ? player.asset.clips[walkClip].duration : nil))
-        input.append(RigWire.optional(runClip >= 0 ? player.asset.clips[runClip].duration : nil))
-        input.append(RigWire.flag(idleClip >= 0))
-        guard Loom3DBridge.fill(object, RigWire.Operation.locomotion.rawValue, input, into: &locomotionOutput) else { return }
-        velocity = RigWire.vector(locomotionOutput, 3)
-        speed = RigWire.float(locomotionOutput, 6)
-        moving = locomotionOutput[7] != 0
-        heading = RigWire.float(locomotionOutput, 8)
-        yawOffset = RigWire.float(locomotionOutput, 9)
-        leanRoll = RigWire.float(locomotionOutput, 10)
-        leanPitch = RigWire.float(locomotionOutput, 11)
-        updatePlayback(locomotionOutput, player: player)
+        let input = LoomRigLocomotion(position: .init(node.position), instance: .init(instance), dt: dt,
+                                      walk_speed: loco?.speeds.x ?? 0, run_speed: loco?.speeds.y ?? 0,
+                                      lean: loco?.lean ?? 0, turn: loco?.turn ?? 0, playback_speed: .init(node.speed),
+                                      walk_duration: .init(walkClip >= 0 ? player.asset.clips[walkClip].duration : nil),
+                                      run_duration: .init(runClip >= 0 ? player.asset.clips[runClip].duration : nil),
+                                      enabled: loco == nil ? 0 : 1, face: loco?.face == true ? 1 : 0,
+                                      managed: managed ? 1 : 0, idle_available: idleClip >= 0 ? 1 : 0)
+        let output = withExtendedLifetime(object) { loom_rig_step_locomotion(object.id, input) }
+        guard output.state == LOOM_BRIDGE_DONE else { return }
+        velocity = output.velocity.vector
+        speed = output.speed
+        moving = output.moving != 0
+        heading = output.heading
+        yawOffset = output.yaw_offset
+        leanRoll = output.lean_roll
+        leanPitch = output.lean_pitch
+        updatePlayback(output.playback, player: player)
     }
 
-    private func updatePlayback(_ output: [UInt32], player: AnimationPlayer3D) {
-        switch output[0] {
-        case 1:
-            player.setLocomotionBlend(clip: -1, weight: 0)
-        case 2:
-            player.setLocomotionBlend(clip: -1, weight: 0)
-            if output[2] != 0, player.clipIndex != idleClip, let idle = spec.locomotion?.idle {
-                player.play(clip: idle, loop: true, blend: spec.locomotion?.blend ?? 0)
-            }
-        case 3:
+    private func updatePlayback(_ playback: LoomRigPlayback, player: AnimationPlayer3D) {
+        guard playback.changed != 0 else { return }
+        if playback.walk != 0 {
             if player.clipIndex != walkClip || !player.playing, let loco = spec.locomotion {
                 player.play(clip: loco.walk, loop: true, blend: loco.blend)
             }
-            player.setLocomotionBlend(clip: runClip, weight: RigWire.float(output, 2))
-        default:
-            return
+            player.setLocomotionBlend(clip: runClip, weight: playback.run_weight)
+        } else {
+            player.setLocomotionBlend(clip: -1, weight: 0)
+            if playback.idle != 0, player.clipIndex != idleClip, let idle = spec.locomotion?.idle {
+                player.play(clip: idle, loop: true, blend: spec.locomotion?.blend ?? 0)
+            }
         }
-        player.setSpeed(RigWire.float(output, 1))
+        player.setSpeed(playback.speed)
     }
 
     func apply(to player: AnimationPlayer3D) {
@@ -543,89 +467,76 @@ final class CharacterRig3D {
         let dt = pendingDt
         pendingDt = 0
         guard let object else { return }
-        preparePose(player, dt: dt)
-        let finished: Bool
+        let frame = preparePose(player, dt: dt)
+        let result: LoomRigResult
         if let probe, !legs.isEmpty, (spec.footIK?.weight ?? 0) > 0 {
-            guard Loom3DBridge.fill(object, RigWire.Operation.prepare.rawValue, poseInput, into: &queryOutput) else { return }
+            let output = withExtendedLifetime(object) { loom_rig_prepare(object.id, frame, poseInput, poseInput.count) }
+            guard output.state == LOOM_BRIDGE_DONE else { return }
+            let q = output.queries
             hitInput.removeAll(keepingCapacity: true)
-            for query in 0 ..< Int(queryOutput[0]) {
-                let offset = 1 + query * 4
-                let hit = probe(RigWire.float(queryOutput, offset), RigWire.float(queryOutput, offset + 1),
-                                RigWire.float(queryOutput, offset + 2), RigWire.float(queryOutput, offset + 3))
-                hitInput.append(RigWire.flag(hit != nil))
-                hitInput.append(hit?.height ?? 0)
-                hitInput.append(vector: hit?.normal ?? .zero)
+            for query in [q.0, q.1, q.2, q.3].prefix(Int(output.count)) {
+                let hit = probe(query.x, query.z, query.top, query.bottom)
+                hitInput.append(LoomRigHit(height: hit?.height ?? 0, normal: .init(hit?.normal ?? .zero), present: hit == nil ? 0 : 1))
             }
-            finished = Loom3DBridge.fill(object, RigWire.Operation.finish.rawValue, hitInput, into: &poseOutput)
+            result = withExtendedLifetime(object) { loom_rig_finish(object.id, hitInput, hitInput.count, &poseOutput, poseOutput.count) }
         } else {
-            finished = Loom3DBridge.fill(object, RigWire.Operation.apply.rawValue, poseInput, into: &poseOutput)
+            result = withExtendedLifetime(object) { loom_rig_apply(object.id, frame, poseInput, poseInput.count, &poseOutput, poseOutput.count) }
         }
-        if finished { readPose(player, dt: dt) }
+        if result.state == LOOM_BRIDGE_DONE { readPose(result, player, dt: dt) }
     }
 
-    private func preparePose(_ player: AnimationPlayer3D, dt: Float) {
+    private func preparePose(_ player: AnimationPlayer3D, dt: Float) -> LoomRigFrame {
         let ik = spec.footIK
         let look = spec.lookAt
         poseInput.removeAll(keepingCapacity: true)
-        poseInput.append(matrix: instance)
-        poseInput.append(dt)
-        poseInput.append(time)
-        poseInput.append(vector: sceneWind)
-        poseInput.append(RigWire.flag(lookTarget != nil))
-        poseInput.append(vector: lookTarget ?? .zero)
-        poseInput.append(RigWire.flag(ik != nil))
-        poseInput.append(ik?.weight ?? 0)
-        poseInput.append(ik?.maxStep ?? 0)
-        poseInput.append(RigWire.flag(ik?.align ?? false))
-        poseInput.append(RigWire.flag(ik?.events == true || ik?.dust != nil))
-        poseInput.append(ik?.tilt ?? 0)
-        poseInput.append(RigWire.flag(look != nil))
-        poseInput.append(look?.weight ?? 0)
-        poseInput.append(look?.smoothing ?? 0)
-        poseInput.append(look?.limits.x ?? 0)
-        poseInput.append(look?.limits.y ?? 0)
         for joint in player.localT.indices {
-            poseInput.append(translation: player.localT[joint], rotation: player.localR[joint], scale: player.localS[joint])
+            poseInput.append(LoomRigPose(translation: .init(player.localT[joint]), rotation: .init(player.localR[joint]),
+                                         scale: .init(player.localS[joint])))
         }
+        return LoomRigFrame(instance: .init(instance), dt: dt, time: time, scene_wind: .init(sceneWind),
+                            look_target: .init(lookTarget ?? .zero),
+                            foot_ik: .init(weight: ik?.weight ?? 0, max_step: ik?.maxStep ?? 0, tilt: ik?.tilt ?? 0,
+                                           enabled: ik == nil ? 0 : 1, align: ik?.align == true ? 1 : 0,
+                                           track_contact: ik?.events == true || ik?.dust != nil ? 1 : 0),
+                            look: .init(weight: look?.weight ?? 0, smoothing: look?.smoothing ?? 0,
+                                        yaw_limit: look?.limits.x ?? 0, pitch_limit: look?.limits.y ?? 0, enabled: look == nil ? 0 : 1),
+                            has_look_target: lookTarget == nil ? 0 : 1)
     }
 
-    private func readPose(_ player: AnimationPlayer3D, dt: Float) {
-        active = poseOutput[0] != 0
-        pelvisOffset = RigWire.float(poseOutput, 1)
-        lookYaw = RigWire.float(poseOutput, 2)
-        lookPitch = RigWire.float(poseOutput, 3)
-        lookWeight = RigWire.float(poseOutput, 4)
-        springClock = RigWire.float(poseOutput, 5)
-        for i in legs.indices {
-            let offset = RigWire.poseHeader + i * RigWire.legWords
-            legs[i].offset = RigWire.float(poseOutput, offset)
-            legs[i].normal = RigWire.vector(poseOutput, offset + 1)
-            legs[i].ankle = RigWire.float(poseOutput, offset + 4)
-            legs[i].contact = poseOutput[offset + 5] != 0
-            legs[i].settled = poseOutput[offset + 6] != 0
-            if moving, dt > 0, poseOutput[offset + 7] != RigWire.missing, let ik = spec.footIK {
+    private func readPose(_ result: LoomRigResult, _ player: AnimationPlayer3D, dt: Float) {
+        active = result.active != 0
+        pelvisOffset = result.pelvis_offset
+        lookYaw = result.look_yaw
+        lookPitch = result.look_pitch
+        lookWeight = result.look_weight
+        springClock = result.spring_clock
+        let l = result.legs
+        for (i, leg) in zip(legs.indices, [l.0, l.1, l.2, l.3]) {
+            legs[i].offset = leg.offset
+            legs[i].normal = leg.normal.vector
+            legs[i].ankle = leg.ankle
+            legs[i].contact = leg.contact != 0
+            legs[i].settled = leg.settled != 0
+            if moving, dt > 0, leg.has_landed != 0, let ik = spec.footIK {
                 if ik.events, player.pendingEvents.count < 16 { player.pendingEvents.append(("footstep", legs[i].name)) }
-                if ik.dust != nil, footsteps.count < 8 { footsteps.append(RigWire.vector(poseOutput, offset + 7)) }
+                if ik.dust != nil, footsteps.count < 8 { footsteps.append(leg.landed.vector) }
             }
         }
-        var offset = RigWire.poseHeader + RigSpec.maxFeet * RigWire.legWords
-        for i in player.localT.indices {
-            player.localT[i] = RigWire.vector(poseOutput, offset)
-            player.localR[i] = RigWire.quaternion(poseOutput, offset + 3)
-            offset += 7
+        for (i, pose) in poseOutput.enumerated() {
+            player.localT[i] = pose.translation.vector
+            player.localR[i] = pose.rotation.vector
         }
         player.composeGlobals()
-        for i in chains.indices {
-            chains[i].rootWorld = RigWire.vector(poseOutput, offset)
-            let count = Int(poseOutput[offset + 3])
+        let c = result.chains
+        for (i, chain) in zip(chains.indices, [c.0, c.1, c.2, c.3, c.4, c.5, c.6, c.7]) {
+            chains[i].rootWorld = chain.root.vector
             chains[i].tails.removeAll(keepingCapacity: true)
             chains[i].previous.removeAll(keepingCapacity: true)
-            for link in 0 ..< count {
-                let start = offset + 4 + link * 6
-                chains[i].tails.append(RigWire.vector(poseOutput, start))
-                chains[i].previous.append(RigWire.vector(poseOutput, start + 3))
+            let l = chain.links
+            for link in [l.0, l.1, l.2, l.3, l.4, l.5, l.6, l.7, l.8, l.9, l.10].prefix(Int(chain.link_count)) {
+                chains[i].tails.append(link.tail.vector)
+                chains[i].previous.append(link.previous.vector)
             }
-            offset += 4 + chains[i].axes.count * 6
         }
     }
 }

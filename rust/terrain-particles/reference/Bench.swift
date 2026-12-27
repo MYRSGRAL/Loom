@@ -217,7 +217,7 @@ private func prepareParticles(collide: Bool, obstacles: Bool, count: Int) -> (Pa
 
 private final class ParticleWork {
     #if LOOM_TERRAIN_BRIDGE
-    private let step = ParticleStep3D()
+    private let step = ParticleFlight3D()
     #endif
 
     @inline(never)

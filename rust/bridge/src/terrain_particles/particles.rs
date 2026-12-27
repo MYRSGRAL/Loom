@@ -1,385 +1,171 @@
 use loom_terrain_particles::Error;
 use loom_terrain_particles::particles::{
-    self, Batch, Bounds, Card, Frame, Grid, HEIGHT_COUNT, HEIGHT_SIDE, MAX_PARTICLES, MAX_SYSTEMS,
-    Particle, Spec, System,
+    Batch, Bounds, Card, Frame, Grid, HEIGHT_COUNT, MAX_PARTICLES, MAX_SYSTEMS, System,
 };
+use std::ops::Range;
 
-const FRAME_WORDS: usize = 11;
-const SYSTEM_WORDS: usize = 60;
-const CARD_WORDS: usize = 13;
+const SYSTEM_VALUES: usize = 48;
+const SYSTEM_CODES: usize = 12;
+const CARD_BYTES: usize = 12 * size_of::<f32>() + 2;
 const PARALLEL_PARTICLES: usize = 8192;
 
-pub(crate) fn fill(op: u32, input: &[u32], samples: &[f32], output: &mut [u32]) -> bool {
-    match op {
-        200 => step(input, samples, output),
-        201..=202 | 208 => inspect(op, input, samples, output),
-        203 if samples.is_empty() => update_grid(input, output),
-        204 if samples.is_empty() => grid_layout(input, output),
-        205 => rebuild_grid(input, samples, output),
-        206 => grid_height(input, samples, output),
-        207 if samples.is_empty() => rng(input, output),
-        209 if samples.is_empty() => bounds(input, output),
-        210 if samples.is_empty() => pack(input, output),
-        _ => None,
-    }
-    .is_some()
-}
-
-fn double(low: u32, high: u32) -> f64 {
-    f64::from_bits(u64::from(low) | (u64::from(high) << 32))
-}
-
-fn frame(words: &[u32; FRAME_WORDS]) -> Frame {
-    let &[lo, hi, ex, ey, ez, rx, ry, rz, ux, uy, uz] = words;
-    Frame {
-        time: double(lo, hi),
-        eye: [ex, ey, ez].map(f32::from_bits),
-        right: [rx, ry, rz].map(f32::from_bits),
-        up: [ux, uy, uz].map(f32::from_bits),
+pub(crate) fn card_bytes(
+    time: f64,
+    view: &[f32],
+    input: &[f32],
+    codes: &[u32],
+    samples: &[f32],
+) -> Option<Vec<u8>> {
+    let &[ex, ey, ez, rx, ry, rz, ux, uy, uz] = view else {
+        return None;
+    };
+    let frame = Frame {
+        time,
+        eye: [ex, ey, ez],
+        right: [rx, ry, rz],
+        up: [ux, uy, uz],
         budget: MAX_PARTICLES,
-    }
-}
-
-fn system(words: &[u32; SYSTEM_WORDS], budget: usize) -> Result<System, Error> {
-    let (vectors, integer_words) = words.split_at(48);
-    let (vectors, _) = vectors.as_chunks::<4>();
-    let (integer_vectors, _) = integer_words.as_chunks::<4>();
-    let values = std::array::from_fn(|index| vectors[index].map(f32::from_bits));
-    let mut counts = integer_vectors[2];
-    if counts[1] as usize > MAX_PARTICLES {
-        return Err(Error::InvalidDimensions);
-    }
-    counts[1] = counts[1].min(budget as u32);
-    System::from_gpu(values, integer_vectors[0], integer_vectors[1], counts)
-}
-
-fn heights(samples: &[f32]) -> Option<&[f32]> {
-    (!samples.is_empty()).then_some(samples)
-}
-
-fn step(input: &[u32], samples: &[f32], output: &mut [u32]) -> Option<()> {
-    let (head, words) = input.split_first_chunk::<FRAME_WORDS>()?;
-    let (rows, rem) = words.as_chunks::<SYSTEM_WORDS>();
-    if !rem.is_empty() || rows.len() > MAX_SYSTEMS {
+    };
+    let (rows, rem) = input.as_chunks::<SYSTEM_VALUES>();
+    let (codes, rem_codes) = codes.as_chunks::<SYSTEM_CODES>();
+    if !rem.is_empty()
+        || !rem_codes.is_empty()
+        || rows.len() != codes.len()
+        || rows.len() > MAX_SYSTEMS
+    {
         return None;
     }
     let mut systems = Vec::with_capacity(rows.len());
     let mut remaining = MAX_PARTICLES;
-    for row in rows {
-        let count = row[SYSTEM_WORDS - 3] as usize;
+    let mut collisions = 0;
+    for (row, codes) in rows.iter().zip(codes) {
         if remaining == 0 {
             break;
         }
+        let count = codes[9] as usize;
         if count == 0 {
             continue;
         }
-        match system(row, remaining) {
-            Ok(system) => systems.push(system),
+        match system(row, codes, remaining) {
+            Ok(system) => {
+                systems.push(system);
+                if row[43] > 0.5 {
+                    collisions += count.min(remaining);
+                }
+            }
             Err(Error::InvalidData) => {}
             Err(_) => return None,
         }
         remaining = remaining.saturating_sub(count);
     }
-    let batch = Batch::new(&systems, &frame(head), heights(samples)).ok()?;
-    let parallel = !samples.is_empty() && batch.len() >= PARALLEL_PARTICLES;
-    write_cards(&batch, 0..batch.len(), output, parallel)
-}
-
-fn write_cards(
-    batch: &Batch<'_>,
-    range: std::ops::Range<usize>,
-    output: &mut [u32],
-    parallel: bool,
-) -> Option<()> {
-    let (count, output) = output.split_first_mut()?;
-    let (rows, _) = output.as_chunks_mut::<CARD_WORDS>();
-    if rows.len() < batch.card_capacity(range.clone()).ok()? {
-        return None;
-    }
-    let written = if parallel {
-        let middle = range.start + range.len() / 2;
-        let split = batch.card_capacity(range.start..middle).ok()?;
-        let (left, right) = rows.split_at_mut_checked(split)?;
-        let (first, last) = super::together(
-            || write_range(batch, range.start..middle, left),
-            || write_range(batch, middle..range.end, right),
+    let samples = (!samples.is_empty()).then_some(samples);
+    let batch = Batch::new(&systems, &frame, samples).ok()?;
+    if samples.is_some() && collisions >= PARALLEL_PARTICLES {
+        let middle = batch.len() / 2;
+        let (left, right) = super::together(
+            || write_range(&batch, 0..middle, batch.len()),
+            || write_range(&batch, middle..batch.len(), batch.len() - middle),
         );
-        let (first, last) = (first?, last?);
-        rows.copy_within(split..split + last, first);
-        first + last
+        let mut bytes = left?;
+        let mut tail = right?;
+        bytes.try_reserve_exact(tail.len()).ok()?;
+        bytes.append(&mut tail);
+        Some(bytes)
     } else {
-        write_range(batch, range, rows)?
-    };
-    *count = u32::try_from(written).ok()?;
-    Some(())
+        write_range(&batch, 0..batch.len(), batch.len())
+    }
 }
 
-fn write_range(
-    batch: &Batch<'_>,
-    range: std::ops::Range<usize>,
-    rows: &mut [[u32; CARD_WORDS]],
-) -> Option<usize> {
-    let mut rows = rows.iter_mut();
-    let mut count_cards = 0;
+fn system(
+    input: &[f32; SYSTEM_VALUES],
+    codes: &[u32; SYSTEM_CODES],
+    budget: usize,
+) -> Result<System, Error> {
+    let (vectors, _) = input.as_chunks::<4>();
+    let [glyphs, splash_glyphs, mut counts] = *codes
+        .as_chunks::<4>()
+        .0
+        .first_chunk::<3>()
+        .ok_or(Error::InvalidDimensions)?;
+    if counts[1] as usize > MAX_PARTICLES {
+        return Err(Error::InvalidDimensions);
+    }
+    counts[1] = counts[1].min(budget as u32);
+    let values = *vectors
+        .first_chunk::<12>()
+        .ok_or(Error::InvalidDimensions)?;
+    System::from_gpu(values, glyphs, splash_glyphs, counts)
+}
+
+fn write_range(batch: &Batch<'_>, range: Range<usize>, capacity: usize) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(capacity.checked_mul(CARD_BYTES)?)
+        .ok()?;
+    let mut full = false;
     batch
         .for_each_card(range, |card| {
-            if let Some(output) = rows.next() {
-                write_card(card, output);
-                count_cards += 1;
+            if !full && bytes.try_reserve(CARD_BYTES).is_ok() {
+                write_card(card, &mut bytes);
+            } else {
+                full = true;
             }
         })
         .ok()?;
-    Some(count_cards)
+    (!full).then_some(bytes)
 }
 
-fn write_card(card: Card, output: &mut [u32; CARD_WORDS]) {
-    let [cx, cy, cz] = card.centre.map(f32::to_bits);
-    let [ax, ay, az] = card.across.map(f32::to_bits);
-    let [lx, ly, lz] = card.along.map(f32::to_bits);
-    let [r, g, b] = card.color.map(f32::to_bits);
-    let flags =
-        u32::from(card.code) | (u32::from(card.is_narrow) << 8) | (u32::from(card.is_lit) << 9);
-    *output = [cx, cy, cz, ax, ay, az, lx, ly, lz, r, g, b, flags];
-}
-
-fn inspect(op: u32, input: &[u32], samples: &[f32], output: &mut [u32]) -> Option<()> {
-    let (head, words) = input.split_first_chunk::<FRAME_WORDS>()?;
-    let (&index, words) = words.split_first()?;
-    let (words, tail) = words.split_first_chunk::<SYSTEM_WORDS>()?;
-    let systems = [system(words, MAX_PARTICLES).ok()?];
-    let batch = Batch::new(&systems, &frame(head), heights(samples)).ok()?;
-    let index = index as usize;
-    match (op, tail) {
-        (201, []) => write_cards(&batch, index..index.checked_add(1)?, output, false),
-        (202, []) => {
-            let state = batch.particle(index).ok()?;
-            let [x, y, z] = state.start.map(f32::to_bits);
-            let [vx, vy, vz] = state.velocity.map(f32::to_bits);
-            output.get_mut(..10)?.copy_from_slice(&[
-                state.hash,
-                state.life.to_bits(),
-                state.age.to_bits(),
-                x,
-                y,
-                z,
-                vx,
-                vy,
-                vz,
-                state.phase.to_bits(),
-            ]);
-            Some(())
-        }
-        (208, &[hash, life, age, x, y, z, vx, vy, vz, phase, probe_age]) => {
-            let particle = Particle {
-                hash,
-                life: f32::from_bits(life),
-                age: f32::from_bits(age),
-                start: [x, y, z].map(f32::from_bits),
-                velocity: [vx, vy, vz].map(f32::from_bits),
-                phase: f32::from_bits(phase),
-            };
-            let (landing, position, velocity) = batch
-                .probe(index, &particle, f32::from_bits(probe_age))
-                .ok()?;
-            let [x, y, z] = position.map(f32::to_bits);
-            let [vx, vy, vz] = velocity.map(f32::to_bits);
-            output.get_mut(..7)?.copy_from_slice(&[
-                landing.unwrap_or(-1.0).to_bits(),
-                x,
-                y,
-                z,
-                vx,
-                vy,
-                vz,
-            ]);
-            Some(())
-        }
-        _ => None,
+fn write_card(card: Card, output: &mut Vec<u8>) {
+    let mut bytes = [0; CARD_BYTES];
+    let (values, flags) = bytes.split_at_mut(48);
+    let coordinates = [card.centre, card.across, card.along, card.color];
+    for (field, value) in values
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(coordinates.into_iter().flatten())
+    {
+        field.copy_from_slice(&value.to_le_bytes());
     }
+    flags[0] = card.code;
+    flags[1] = u8::from(card.is_narrow) | (u8::from(card.is_lit) << 1);
+    output.extend_from_slice(&bytes);
 }
 
-fn update_grid(input: &[u32], output: &mut [u32]) -> Option<()> {
-    let &[x, z, extent, cell, low, high, ref past @ ..] = input else {
-        return None;
-    };
-    let previous = match past {
-        [] => None,
-        &[x, z, low, high] => Some(([x, z].map(f32::from_bits), double(low, high))),
-        _ => return None,
-    };
-    let grid = Grid {
-        origin: [0.0; 2],
-        cell: f32::from_bits(cell),
-    };
-    let update = grid
-        .update_cell(
-            [x, z].map(f32::from_bits),
-            f32::from_bits(extent),
-            double(low, high),
-            previous,
-        )
-        .ok()?;
-    *output.first_mut()? = update.unwrap_or(0.0).to_bits();
-    Some(())
-}
-
-fn grid_layout(input: &[u32], output: &mut [u32]) -> Option<()> {
-    let &[x, z, cell] = input else { return None };
-    let grid = Grid::centered([x, z].map(f32::from_bits), f32::from_bits(cell)).ok()?;
-    let [x, z] = grid.origin.map(f32::to_bits);
-    output.get_mut(..3)?.copy_from_slice(&[x, z, cell]);
-    for (axis, values) in grid.sample_axes().into_iter().enumerate() {
-        let start = 3 + axis * HEIGHT_SIDE;
-        output
-            .get_mut(start..start + HEIGHT_SIDE)?
-            .copy_from_slice(&values.map(f32::to_bits));
+pub(crate) fn rebuild_grid(
+    grid: Grid,
+    obstacles: &[f32],
+    samples: &[f32],
+    output: &mut [f32],
+) -> bool {
+    let (items, rem) = obstacles.as_chunks::<6>();
+    if !rem.is_empty() || output.len() != HEIGHT_COUNT {
+        return false;
     }
-    Some(())
-}
-
-fn grid(words: &[u32; 3]) -> Grid {
-    let [x, z, cell] = words.map(f32::from_bits);
-    Grid {
-        origin: [x, z],
-        cell,
-    }
-}
-
-fn rebuild_grid(input: &[u32], samples: &[f32], output: &mut [u32]) -> Option<()> {
-    let (head, words) = input.split_first_chunk::<3>()?;
-    let (items, rem) = words.as_chunks::<6>();
-    if !rem.is_empty() {
-        return None;
-    }
-    let heights = grid(head)
-        .rebuild_samples(
-            samples,
-            items.iter().map(|words| {
-                let [lx, ly, lz, hx, hy, hz] = words.map(f32::from_bits);
-                Bounds {
-                    lo: [lx, ly, lz],
-                    hi: [hx, hy, hz],
-                }
-            }),
-        )
-        .ok()?;
-    output
-        .get_mut(..HEIGHT_COUNT)?
-        .copy_from_slice(&heights.map(f32::to_bits));
-    Some(())
-}
-
-fn grid_height(input: &[u32], samples: &[f32], output: &mut [u32]) -> Option<()> {
-    let (head, &[x, z]) = input.split_first_chunk::<3>()? else {
-        return None;
+    let bounds = items.iter().map(|&[lx, ly, lz, hx, hy, hz]| Bounds {
+        lo: [lx, ly, lz],
+        hi: [hx, hy, hz],
+    });
+    let Ok(heights) = grid.rebuild_samples(samples, bounds) else {
+        return false;
     };
-    let height = grid(head)
-        .height_at(
-            samples.try_into().ok()?,
-            f32::from_bits(x),
-            f32::from_bits(z),
-        )
-        .ok()?;
-    *output.first_mut()? = height.to_bits();
-    Some(())
-}
-
-fn rng(input: &[u32], output: &mut [u32]) -> Option<()> {
-    *output.first_mut()? = match *input {
-        [0, index, seed] => particles::hash(index as usize, seed),
-        [1, hash, salt] => particles::random(hash, salt).to_bits(),
-        _ => return None,
-    };
-    Some(())
-}
-
-fn bounds(input: &[u32], output: &mut [u32]) -> Option<()> {
-    let (&follow, words) = input.split_first()?;
-    let &[
-        cx,
-        cy,
-        cz,
-        wx,
-        wy,
-        wz,
-        ax,
-        ay,
-        az,
-        lx,
-        ly,
-        lz,
-        hx,
-        hy,
-        hz,
-        gx,
-        gy,
-        gz,
-        wind,
-        wander,
-        life_lo,
-        life_hi,
-        size_lo,
-        size_hi,
-    ] = words
-    else {
-        return None;
-    };
-    let spec = Spec {
-        follow_camera: follow != 0,
-        area: [ax, ay, az].map(f32::from_bits),
-        velocity_low: [lx, ly, lz].map(f32::from_bits),
-        velocity_high: [hx, hy, hz].map(f32::from_bits),
-        gravity: [gx, gy, gz].map(f32::from_bits),
-        wind: f32::from_bits(wind),
-        wander: f32::from_bits(wander),
-        life: [life_lo, life_hi].map(f32::from_bits),
-        size: [size_lo, size_hi].map(f32::from_bits),
-        ..Spec::default()
-    };
-    let bounds = spec
-        .bounds(
-            [cx, cy, cz].map(f32::from_bits),
-            [wx, wy, wz].map(f32::from_bits),
-        )
-        .ok()?;
-    output
-        .get_mut(..3)?
-        .copy_from_slice(&bounds.lo.map(f32::to_bits));
-    output
-        .get_mut(3..6)?
-        .copy_from_slice(&bounds.hi.map(f32::to_bits));
-    Some(())
-}
-
-fn pack(input: &[u32], output: &mut [u32]) -> Option<()> {
-    let mut glyphs = [0; 16];
-    let codes = glyphs.get_mut(..input.len())?;
-    for (glyph, &word) in codes.iter_mut().zip(input) {
-        *glyph = u8::try_from(word).ok()?;
-    }
-    output
-        .get_mut(..4)?
-        .copy_from_slice(&particles::pack_glyphs(codes));
-    Some(())
+    output.copy_from_slice(&heights);
+    true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use loom_terrain_particles::particles::{self, Spec};
 
-    fn packet(frame: Frame) -> Vec<u32> {
-        let time = frame.time.to_bits();
-        let mut words = vec![time as u32, (time >> 32) as u32];
-        words.extend(
-            [frame.eye, frame.right, frame.up]
-                .concat()
-                .into_iter()
-                .map(f32::to_bits),
-        );
-        words
+    fn view(frame: Frame) -> [f32; 9] {
+        let [ex, ey, ez] = frame.eye;
+        let [rx, ry, rz] = frame.right;
+        let [ux, uy, uz] = frame.up;
+        [ex, ey, ez, rx, ry, rz, ux, uy, uz]
     }
 
-    fn gpu(spec: &Spec<'_>, grid: Option<Grid>) -> [u32; SYSTEM_WORDS] {
+    fn gpu(spec: &Spec<'_>, grid: Option<Grid>) -> ([f32; SYSTEM_VALUES], [u32; SYSTEM_CODES]) {
         fn rgba([x, y, z]: [f32; 3], w: f32) -> [f32; 4] {
             [x, y, z, w]
         }
@@ -413,19 +199,20 @@ mod tests {
             height,
             [0.0; 4],
         ];
-        let mut words = [0; SYSTEM_WORDS];
-        for (word, value) in words.iter_mut().zip(vectors.into_iter().flatten()) {
-            *word = value.to_bits();
+        let mut values = [0.0; SYSTEM_VALUES];
+        for (value, input) in values.iter_mut().zip(vectors.into_iter().flatten()) {
+            *value = input;
         }
-        words[48..52].copy_from_slice(&particles::pack_glyphs(spec.glyphs));
-        words[52..56].copy_from_slice(&particles::pack_glyphs(spec.splash_glyphs));
-        words[56..].copy_from_slice(&[
+        let mut codes = [0; SYSTEM_CODES];
+        codes[..4].copy_from_slice(&particles::pack_glyphs(spec.glyphs));
+        codes[4..8].copy_from_slice(&particles::pack_glyphs(spec.splash_glyphs));
+        codes[8..].copy_from_slice(&[
             spec.glyphs.len().min(16) as u32,
             spec.count as u32,
             (spec.splash_glyphs.len().min(16) as u32) << 8 | spec.splash_count as u32,
             spec.seed,
         ]);
-        words
+        (values, codes)
     }
 
     #[test]
@@ -482,15 +269,15 @@ mod tests {
         });
         let mut expected = Vec::new();
         particles::step(&systems, &frame, Some(&heights), &mut expected).unwrap();
-        let mut input = packet(frame);
+        let mut input = Vec::new();
+        let mut codes = Vec::new();
         for (spec, grid) in specs.iter().zip(grids) {
-            input.extend(gpu(spec, grid));
+            let (row, row_codes) = gpu(spec, grid);
+            input.extend(row);
+            codes.extend(row_codes);
         }
-        let batch = Batch::new(&systems, &frame, Some(&heights)).unwrap();
-        let limit = batch.card_capacity(0..batch.len()).unwrap();
-        let mut output = vec![u32::MAX; 1 + limit * CARD_WORDS];
-        assert!(fill(200, &input, &heights, &mut output));
-        assert_eq!(output[0] as usize, expected.len());
+        let output = card_bytes(frame.time, &view(frame), &input, &codes, &heights).unwrap();
+        assert_eq!(output.len(), expected.len() * CARD_BYTES);
         assert!(
             expected
                 .iter()
@@ -498,35 +285,30 @@ mod tests {
         );
         assert!(expected.iter().any(|card| !card.is_lit && card.is_narrow));
         assert!(expected.iter().any(|card| card.is_lit && card.code == b'+'));
-        for (index, card) in expected.iter().enumerate() {
-            let start = 1 + index * CARD_WORDS;
+        for (card, bytes) in expected.iter().zip(output.as_chunks::<CARD_BYTES>().0) {
             for (offset, value) in [card.centre, card.across, card.along, card.color]
                 .into_iter()
                 .flatten()
                 .enumerate()
             {
-                assert_eq!(output[start + offset], value.to_bits());
+                assert_eq!(bytes[offset * 4..offset * 4 + 4], value.to_le_bytes());
             }
-            assert_eq!(output[start + 12] & 255, u32::from(card.code));
-            assert_eq!(output[start + 12] & 256 != 0, card.is_narrow);
-            assert_eq!(output[start + 12] & 512 != 0, card.is_lit);
+            assert_eq!(bytes[48], card.code);
+            assert_eq!(bytes[49] & 1 != 0, card.is_narrow);
+            assert_eq!(bytes[49] & 2 != 0, card.is_lit);
         }
-        assert!(
-            output[1 + expected.len() * CARD_WORDS..]
-                .iter()
-                .all(|word| *word == u32::MAX)
-        );
     }
 
     #[test]
-    fn parallel_step_compacts_unequal_outputs_in_system_order() {
+    fn parallel_step_joins_unequal_outputs_in_system_order() {
         let frame = Frame {
             time: 4096.25,
             ..Frame::default()
         };
         let grid = Grid::centered([0.0; 2], 0.75).unwrap();
         let heights = [0.0; HEIGHT_COUNT];
-        let mut input = packet(frame);
+        let mut input = Vec::new();
+        let mut codes = Vec::new();
         let mut systems = Vec::new();
         for (index, count) in [2000, 9001, 2000].into_iter().enumerate() {
             let spec = Spec {
@@ -539,64 +321,170 @@ mod tests {
                 lit: index != 1,
                 ..Spec::default()
             };
-            let row = gpu(&spec, spec.collide.then_some(grid));
-            systems.push(system(&row, MAX_PARTICLES).unwrap());
+            let (row, row_codes) = gpu(&spec, spec.collide.then_some(grid));
+            systems.push(system(&row, &row_codes, MAX_PARTICLES).unwrap());
             input.extend(row);
+            codes.extend(row_codes);
         }
         let batch = Batch::new(&systems, &frame, Some(&heights)).unwrap();
         let range = 0..batch.len();
         let mut expected = Vec::new();
         batch.step_range(range.clone(), &mut expected).unwrap();
-        let mut output = vec![0; 1 + CARD_WORDS * batch.card_capacity(range).unwrap()];
-        assert!(fill(200, &input, &heights, &mut output));
-        assert_eq!(output[0] as usize, expected.len());
-        for (card, words) in expected
-            .into_iter()
-            .zip(output[1..].as_chunks::<CARD_WORDS>().0)
-        {
-            let mut reference = [0; CARD_WORDS];
+        let output = card_bytes(frame.time, &view(frame), &input, &codes, &heights).unwrap();
+        assert_eq!(output.len(), expected.len() * CARD_BYTES);
+        let mut reference = Vec::new();
+        for card in expected {
             write_card(card, &mut reference);
-            assert_eq!(*words, reference);
         }
+        assert_eq!(output, reference);
+    }
+
+    #[test]
+    fn dense_splashes_can_grow_both_halves_of_the_frame() {
+        let grid = Grid::centered([0.; 2], 0.75).unwrap();
+        let spec = Spec {
+            count: MAX_PARTICLES,
+            area: [0.1; 3],
+            life: [0.03125; 2],
+            cycle: [0.03125; 2],
+            collide: true,
+            bounce: 1.0,
+            splash_count: 3,
+            splash_life: 2.0,
+            splash_glyphs: b".",
+            ..Spec::default()
+        };
+        let (mut input, codes) = gpu(&spec, Some(grid));
+        input[1] = -1.;
+        let heights = [0.; HEIGHT_COUNT];
+        let frame = Frame::default();
+        let output = card_bytes(0., &view(frame), &input, &codes, &heights).unwrap();
+        let systems = [system(&input, &codes, MAX_PARTICLES).unwrap()];
+        let batch = Batch::new(&systems, &frame, Some(&heights)).unwrap();
+        let mut expected = Vec::new();
+        batch
+            .for_each_card(0..batch.len(), |card| write_card(card, &mut expected))
+            .unwrap();
+        assert!(expected.len() > MAX_PARTICLES * 3 * CARD_BYTES);
+        assert_eq!(output.len(), expected.len());
+        assert!(output == expected);
     }
 
     #[test]
     fn particles_frame_rejects_bad_buffer_lengths_and_bad_count() {
-        let mut input = packet(Frame::default());
+        let frame = Frame::default();
         let spec = Spec {
             count: 2,
             ..Spec::default()
         };
-        input.extend(gpu(&spec, None));
-        let mut short = [99; 1 + CARD_WORDS];
-        assert!(!fill(200, &input, &[], &mut short));
-        assert_eq!(short, [99; 1 + CARD_WORDS]);
-        let mut output = [0; 1 + 2 * CARD_WORDS];
-        assert!(!fill(200, &input[..input.len() - 1], &[], &mut output));
-        assert!(!fill(200, &input, &[0.0], &mut output));
-        input[FRAME_WORDS + 57] = MAX_PARTICLES as u32 + 1;
-        assert!(!fill(200, &input, &[], &mut output));
-        input[FRAME_WORDS + 57] = 2;
-        input[1] = 0x7ff8_0000;
-        assert!(!fill(200, &input, &[], &mut output));
+        let (input, mut codes) = gpu(&spec, None);
+        assert!(card_bytes(frame.time, &view(frame)[..8], &input, &codes, &[]).is_none());
+        assert!(
+            card_bytes(
+                frame.time,
+                &view(frame),
+                &input[..input.len() - 1],
+                &codes,
+                &[]
+            )
+            .is_none()
+        );
+        assert!(
+            card_bytes(
+                frame.time,
+                &view(frame),
+                &input,
+                &codes[..codes.len() - 1],
+                &[]
+            )
+            .is_none()
+        );
+        assert!(card_bytes(frame.time, &view(frame), &input, &codes, &[0.0]).is_none());
+        codes[9] = MAX_PARTICLES as u32 + 1;
+        assert!(card_bytes(frame.time, &view(frame), &input, &codes, &[]).is_none());
+        codes[9] = 2;
+        assert!(card_bytes(f64::NAN, &view(frame), &input, &codes, &[]).is_none());
     }
 
     #[test]
-    fn particles_frame_skips_an_invalid_emitter_and_accepts_a_smaller_reused_buffer() {
-        let mut input = packet(Frame::default());
+    fn particles_frame_skips_an_invalid_emitter_and_accepts_an_empty_frame() {
+        let frame = Frame::default();
         let spec = Spec {
             count: 2,
             ..Spec::default()
         };
-        let valid = gpu(&spec, None);
+        let (valid, codes) = gpu(&spec, None);
         let mut invalid = valid;
-        invalid[0] = f32::INFINITY.to_bits();
-        input.extend(invalid);
-        input.extend(valid);
-        let mut output = [0; 1 + 4 * CARD_WORDS];
-        assert!(fill(200, &input, &[], &mut output));
-        assert_eq!(output[0], 2);
-        assert!(fill(200, &input[..FRAME_WORDS], &[], &mut output[..1]));
-        assert_eq!(output[0], 0);
+        invalid[0] = f32::INFINITY;
+        let input = [invalid, valid].concat();
+        let codes = [codes, codes].concat();
+        let output = card_bytes(frame.time, &view(frame), &input, &codes, &[]).unwrap();
+        assert_eq!(output.len(), 2 * CARD_BYTES);
+        assert!(
+            card_bytes(frame.time, &view(frame), &[], &[], &[])
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_rebased_seed_keeps_the_native_hash_and_every_card_word() {
+        let grid = Grid::centered([0.0; 2], 0.75).unwrap();
+        let samples = [1.5; HEIGHT_COUNT];
+        let frame = Frame {
+            time: 4096.25,
+            ..Frame::default()
+        };
+        let spec = Spec {
+            count: 256,
+            seed: 0xffff_fffe,
+            collide: true,
+            bounce: 0.2,
+            splash_count: 3,
+            splash_glyphs: b".,'",
+            velocity_low: [0.0, -8.0, 0.0],
+            velocity_high: [0.0, -4.0, 0.0],
+            ..Spec::default()
+        };
+        let (values, codes) = gpu(&spec, Some(grid));
+        let systems = [system(&values, &codes, MAX_PARTICLES).unwrap()];
+        let batch = Batch::new(&systems, &frame, Some(&samples)).unwrap();
+        for index in 0..spec.count {
+            let seed = spec.seed.wrapping_add(
+                (index as u32)
+                    .wrapping_mul(0x8da6_b343)
+                    .wrapping_mul(0xc5c1_d7c1),
+            );
+            assert_eq!(particles::hash(0, seed), particles::hash(index, spec.seed));
+            let mut single = codes;
+            single[9] = 1;
+            single[11] = seed;
+            let actual = card_bytes(frame.time, &view(frame), &values, &single, &samples).unwrap();
+            let mut expected = Vec::new();
+            batch
+                .for_each_card(index..index + 1, |card| write_card(card, &mut expected))
+                .unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn rebuilding_a_grid_accepts_float_obstacles_and_keeps_valid_heights() {
+        let grid = Grid::centered([0.0; 2], 1.0).unwrap();
+        let mut samples = [1.5; HEIGHT_COUNT];
+        samples[0] = 1e16;
+        let obstacle = [0.0, 0.0, 0.0, 0.5, 2.5, 0.5];
+        let mut heights = [0.0; HEIGHT_COUNT];
+        assert!(rebuild_grid(grid, &obstacle, &samples, &mut heights));
+        assert_eq!(grid.height_at(&heights, -23.5, -23.5), Ok(0.0));
+        assert_eq!(grid.height_at(&heights, 0.0, 0.0), Ok(2.5));
+        assert_eq!(grid.height_at(&heights, 2.0, 2.0), Ok(1.5));
+        assert!(!rebuild_grid(grid, &obstacle[..5], &samples, &mut heights));
+        assert!(!rebuild_grid(
+            grid,
+            &obstacle,
+            &samples,
+            &mut heights[..HEIGHT_COUNT - 1]
+        ));
     }
 }

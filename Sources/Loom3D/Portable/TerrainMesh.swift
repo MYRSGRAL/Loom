@@ -1,3 +1,4 @@
+import CLoomBridge
 import LoomBridge
 import LoomSIMD
 
@@ -6,8 +7,6 @@ struct TerrainTile {
     let x: Range<Int>
     let z: Range<Int>
     private let chunk: UInt32
-    private static let entryWords = 8
-    private static let meshEntryWords = entryWords + 2
 
     init(_ grid: TerrainGrid, chunk: Int) {
         self.grid = grid
@@ -18,19 +17,31 @@ struct TerrainTile {
         z = back..<min(back + side, grid.depth)
     }
 
-    private var input: [UInt32] { grid.bridgeInput + [chunk] }
-
     func height(_ i: Int, _ j: Int) -> Float {
         grid.sample(min(max(i, 0), grid.width), min(max(j, 0), grid.depth))
     }
 
     func mesh() -> MeshData {
-        MeshData.bridgeMesh(Loom3DBridge.words(TerrainOperation.mesh, input, grid.samples!.heights))
+        Self.entries(grid, [Int(chunk)], heights: grid.samples!.heights, packed: false).first?.entry.data ?? MeshData()
     }
 
-    static let fullIndices = Loom3DBridge.words(TerrainOperation.indices, [0]) ?? []
-    static let stripIndices = (Loom3DBridge.words(TerrainOperation.indices, [1]) ?? []).map(UInt16.init)
-    static let quadIndices = (Loom3DBridge.words(TerrainOperation.indices, [2]) ?? []).map(UInt16.init)
+    static let fullIndices: [UInt32] = {
+        let side = TerrainGrid.chunkSide
+        var indices = [UInt32](repeating: 0, count: side * side * 6)
+        return loom_terrain_triangle_indices(&indices, indices.count) == LOOM_BRIDGE_DONE ? indices : []
+    }()
+
+    static let stripIndices: [UInt16] = {
+        let side = TerrainGrid.chunkSide
+        var indices = [UInt16](repeating: 0, count: (side / 8) * side * 19)
+        return loom_terrain_strip_indices(&indices, indices.count) == LOOM_BRIDGE_DONE ? indices : []
+    }()
+
+    static let quadIndices: [UInt16] = {
+        let side = TerrainGrid.chunkSide
+        var indices = [UInt16](repeating: 0, count: side * side * 5 * 6)
+        return loom_terrain_quad_indices(&indices, indices.count) == LOOM_BRIDGE_DONE ? indices : []
+    }()
 
     var fullSmooth: Bool {
         !grid.blocks && x.count == TerrainGrid.chunkSide && z.count == TerrainGrid.chunkSide
@@ -42,11 +53,9 @@ struct TerrainTile {
 
     static let smoothWordCount = packedWordCount(TerrainGrid.chunkSide + 1, TerrainGrid.chunkSide + 1)
 
-    private static func packedEntry(_ words: [UInt32], at offset: Int) -> MeshEntry {
-        func vector(_ i: Int) -> F3 {
-            F3(Float(bitPattern: words[i]), Float(bitPattern: words[i + 1]), Float(bitPattern: words[i + 2]))
-        }
-        return MeshEntry(lo: vector(offset), hi: vector(offset + 3), triangles: Int(words[offset + 6]))
+    private static func packedEntry(_ metadata: LoomTerrainEntry) -> MeshEntry {
+        MeshEntry(lo: F3(metadata.lo.0, metadata.lo.1, metadata.lo.2),
+                  hi: F3(metadata.hi.0, metadata.hi.1, metadata.hi.2), triangles: Int(metadata.triangles))
     }
 
     func blockEntry() -> MeshEntry {
@@ -54,101 +63,84 @@ struct TerrainTile {
     }
 
     func appendSmooth(to words: inout [UInt32]) -> MeshEntry {
+        let heights = grid.samples!.heights
         let count = Self.packedWordCount(x.count + 1, z.count + 1)
-        var result = [UInt32](repeating: 0, count: count + Self.entryWords)
-        guard Loom3DBridge.fill(TerrainOperation.smoothTile, input, grid.samples!.heights,
-                               into: &result) else { return MeshEntry(MeshData()) }
-        words.append(contentsOf: result[..<count])
-        return Self.packedEntry(result, at: count)
-    }
-
-    func changedSmoothRows(original: [Float], _ visit: (Range<Int>) -> Void) {
-        guard let ranges = Loom3DBridge.words(TerrainOperation.editedRows, input, grid.samples!.heights,
-                                               original: original), ranges.count.isMultiple(of: 2) else { return }
-        for i in stride(from: 0, to: ranges.count, by: 2) {
-            let first = Int(ranges[i]), end = Int(ranges[i + 1])
-            if first < end { visit(first..<end) }
+        var result = [UInt32](repeating: 0, count: count), entry = LoomTerrainEntry()
+        guard loom_terrain_smooth_page(grid.bridgeGrid, grid.bridgeStops, grid.bridgeStops.count, [chunk], 1,
+                                       heights, heights.count, &result, count, &entry) == LOOM_BRIDGE_DONE else {
+            return MeshEntry(MeshData())
         }
-    }
-
-    func appendEdit(original: [Float], source: UInt32, packed: [UInt32], offset: Int, to edits: inout [UInt32]) {
-        guard offset >= 0, offset <= packed.count - Self.smoothWordCount,
-              let patch = Loom3DBridge.words(TerrainOperation.edit,
-                input + [source] + packed[offset..<(offset + Self.smoothWordCount)], grid.samples!.heights,
-                original: original) else { return }
-        edits.append(contentsOf: patch)
+        words.append(contentsOf: result)
+        return Self.packedEntry(entry)
     }
 
     static func smoothPage(_ grid: TerrainGrid, _ indices: [Int], heights: [Float],
                            base: TerrainBaseVertices? = nil, offsets: [UInt32] = [], original: [Float] = [])
         -> [(index: Int, entry: MeshEntry)] {
         guard !indices.isEmpty else { return [] }
-        let count = indices.count * entryWords
-        var words: [UInt32], edited = false
-        if base != nil && offsets.count == indices.count,
-           var result = Loom3DBridge.words(TerrainOperation.smoothPage,
-              grid.bridgeInput + zip(indices, offsets).flatMap { [UInt32($0.0), $0.1] }, heights, original: original),
-           let mode = result.last, mode <= 1, result.count > count + 1 {
-            edited = result.removeLast() == 1
-            words = result
-        } else {
-            words = [UInt32](repeating: 0, count: indices.count * smoothWordCount + count)
-            guard Loom3DBridge.fill(TerrainOperation.smoothPage, grid.bridgeInput + indices.map(UInt32.init), heights,
-                                   into: &words) else {
+        var entries = [LoomTerrainEntry](repeating: .init(), count: indices.count)
+        var words: [UInt32]?
+        var edited = false
+        if base != nil && offsets.count == indices.count {
+            let sources = zip(indices, offsets).map { LoomTerrainSource(chunk: UInt32($0.0), offset: $0.1) }
+            let result = loom_terrain_edited_page(grid.bridgeGrid, grid.bridgeStops, grid.bridgeStops.count, sources,
+                sources.count, heights, heights.count, original, original.count, &entries)
+            words = try? result.data.numbers()
+            edited = result.edited
+        }
+        if words == nil {
+            let count = indices.count * smoothWordCount
+            var packed = [UInt32](repeating: 0, count: count)
+            guard loom_terrain_smooth_page(grid.bridgeGrid, grid.bridgeStops, grid.bridgeStops.count,
+                    indices.map(UInt32.init), indices.count, heights, heights.count, &packed, count, &entries) == LOOM_BRIDGE_DONE else {
                 guard indices.count > 1 else { return [] }
                 return indices.enumerated().flatMap { slot, index in
                     smoothPage(grid, [index], heights: heights, base: base,
                                offsets: offsets.count == indices.count ? [offsets[slot]] : [], original: original)
                 }
             }
+            words = packed
+            edited = false
         }
-        let start = words.count - count
-        let tileSize = edited ? TerrainGrid.chunkSide + 2 : smoothWordCount
-        guard edited || start == indices.count * tileSize else { return [] }
+        guard let words else { return [] }
+        let size = edited ? TerrainGrid.chunkSide + 2 : smoothWordCount
+        guard edited || words.count == indices.count * size else { return [] }
         let page = MeshEntry(lo: .zero, hi: .zero, triangles: TerrainGrid.chunkSide * TerrainGrid.chunkSide * 2)
         page.geometry = .smoothPage
-        if edited { page.terrainBase = base }
-        var tiles: [(index: Int, entry: MeshEntry)] = []
-        tiles.reserveCapacity(indices.count)
-        for (slot, index) in indices.enumerated() {
-            let offset = start + slot * entryWords
-            let vertexOffset = words[offset + 7]
-            guard Int(vertexOffset) <= start - tileSize else { return [] }
-            let entry = packedEntry(words, at: offset)
-            entry.vertexOffset = vertexOffset
-            entry.terrainPage = page
-            tiles.append((index, entry))
-        }
-        words.removeLast(count)
         page.terrainWords = words
-        return tiles
+        if edited { page.terrainBase = base }
+        return zip(indices, entries).compactMap { index, metadata in
+            guard Int(metadata.offset) <= words.count - size,
+                  Int(metadata.length) >= size, Int(metadata.length) <= words.count - Int(metadata.offset) else { return nil }
+            let entry = packedEntry(metadata)
+            entry.vertexOffset = metadata.offset
+            entry.terrainPage = page
+            return (index, entry)
+        }
     }
 
-    static func entries(_ grid: TerrainGrid, _ indices: [Int], heights: [Float]) -> [(index: Int, entry: MeshEntry)] {
-        let headerSize = indices.count * meshEntryWords
+    static func entries(_ grid: TerrainGrid, _ indices: [Int], heights: [Float], packed: Bool = true)
+        -> [(index: Int, entry: MeshEntry)] {
         guard !indices.isEmpty else { return [] }
-        guard let words = Loom3DBridge.words(TerrainOperation.meshEntries, grid.bridgeInput + indices.map(UInt32.init),
-                                             heights), words.count >= headerSize else {
+        var metadata = [LoomTerrainEntry](repeating: .init(), count: indices.count)
+        let result = loom_terrain_mesh_entries(grid.bridgeGrid, grid.bridgeStops, grid.bridgeStops.count,
+            indices.map(UInt32.init), indices.count, heights, heights.count, packed, &metadata)
+        guard let words = try? result.numbers() else {
             guard indices.count > 1 else { return [] }
-            return indices.flatMap { entries(grid, [$0], heights: heights) }
+            return indices.flatMap { entries(grid, [$0], heights: heights, packed: packed) }
         }
-        return indices.enumerated().compactMap { slot, index in
-            let offset = slot * meshEntryWords
-            let start = Int(words[offset + meshEntryWords - 1])
-            let size = Int(words[offset + 1])
-            guard start >= headerSize, start <= words.count, size <= words.count - start else { return nil }
+        return zip(indices, metadata).compactMap { index, item in
+            let start = Int(item.offset), size = Int(item.length)
+            guard start <= words.count, size <= words.count - start else { return nil }
             let payload = words[start..<(start + size)]
             let entry: MeshEntry
-            switch words[offset] {
-            case 1:
-                entry = packedEntry(words, at: offset + 2)
+            if item.packed != 0 {
+                entry = packedEntry(item)
                 entry.geometry = .blockQuads
                 entry.terrainWords = Array(payload)
-            case 0:
+            } else {
                 entry = MeshEntry(MeshData.bridgeMesh(payload))
                 entry.geometry = .terrain
-            default:
-                return nil
             }
             return (index, entry)
         }

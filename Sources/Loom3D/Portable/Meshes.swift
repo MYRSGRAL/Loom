@@ -1,5 +1,8 @@
+import CLoomBridge
+import Foundation
 import LoomBridge
 import LoomSIMD
+import LoomWireBytes
 
 public struct Vertex3D: Equatable {
     public var x: Float, y: Float, z: Float
@@ -76,24 +79,24 @@ public struct MeshData {
 public enum Primitives {
     static let white: UInt32 = 0xFFFF_FFFF
 
-    public static func box() -> MeshData { MeshData.bridgeMesh(Loom3DBridge.words(100, [])) }
+    public static func box() -> MeshData { MeshData.bridgeMesh(try? loom_3d_box().numbers()) }
 
-    public static func card() -> MeshData { MeshData.bridgeMesh(Loom3DBridge.words(101, [])) }
+    public static func card() -> MeshData { MeshData.bridgeMesh(try? loom_3d_card().numbers()) }
 
     public static func cardGrid(_ cells: Int) -> MeshData {
-        MeshData.bridgeMesh(Loom3DBridge.words(102, [UInt32(clamping: cells)]))
+        MeshData.bridgeMesh(try? loom_3d_card_grid(cells).numbers())
     }
 
-    public static func plane() -> MeshData { MeshData.bridgeMesh(Loom3DBridge.words(103, [])) }
+    public static func plane() -> MeshData { MeshData.bridgeMesh(try? loom_3d_plane().numbers()) }
 
     public static func sphere(segments: Int = 24, rings: Int = 16) -> MeshData {
         guard (3...256).contains(segments), (2...256).contains(rings) else { return MeshData() }
-        return MeshData.bridgeMesh(Loom3DBridge.words(104, [UInt32(segments), UInt32(rings)]))
+        return MeshData.bridgeMesh(try? loom_3d_sphere(segments, rings).numbers())
     }
 
     public static func cylinder(segments: Int = 24) -> MeshData {
         guard (3...256).contains(segments) else { return MeshData() }
-        return MeshData.bridgeMesh(Loom3DBridge.words(105, [UInt32(segments)]))
+        return MeshData.bridgeMesh(try? loom_3d_cylinder(segments).numbers())
     }
 }
 
@@ -116,15 +119,14 @@ public struct VoxelModel {
         sx = v.size[0]; sy = v.size[1]; sz = v.size[2]
         let total = sx * sy * sz
         guard !v.palette.isEmpty, v.palette.count <= 64, v.grid.utf8.count <= total * 8 else { return nil }
-        let paletteEnd = 1 + v.palette.count
-        let input = [UInt32(sx), UInt32(sy), UInt32(sz), v.scale.bitPattern] + v.palette.map { UInt32(truncatingIfNeeded: $0) }
-        guard let decoded = Loom3DBridge.voxelModel(input, bytes: Array(v.grid.utf8)),
-              decoded.count == paletteEnd + (total + 3) / 4 else { return nil }
-        scale = Float(bitPattern: decoded[0])
-        palette = Array(decoded[1..<paletteEnd])
-        cells = (0..<total).map { index in
-            UInt8(truncatingIfNeeded: decoded[paletteEnd + index / 4] >> (index % 4 * 8))
-        }
+        let colors = v.palette.map { UInt32(truncatingIfNeeded: $0) }
+        let grid = Array(v.grid.utf8)
+        let answer = loom_3d_voxels(UInt32(sx), UInt32(sy), UInt32(sz), v.scale, colors, colors.count, grid, grid.count)
+        let paletteEnd = colors.count * MemoryLayout<UInt32>.size
+        guard let decoded = try? answer.data.bytes(), decoded.count == paletteEnd + total else { return nil }
+        scale = answer.scale
+        palette = LoomWireBytes.words32(Data(decoded[..<paletteEnd]), in: 0..<paletteEnd)
+        cells = Array(decoded[paletteEnd...])
     }
 
     public init(sx: Int, sy: Int, sz: Int, cells: [UInt8], palette: [UInt32], scale: Float) {

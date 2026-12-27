@@ -250,6 +250,35 @@ final class RigPoseTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(rig.chains.first).spec.damping, 0.4)
     }
 
+    func testRejectedRigRebindKeepsMotionHistoryWithoutManagingTheNewPlayer() throws {
+        let player = AnimationPlayer3D(asset: try fixtureAsset())
+        let nextPlayer = AnimationPlayer3D(asset: try fixtureAsset())
+        var spec = RigSpec(springs: [.init(joints: ["head", "scarf"])], locomotion: .init(walk: "walk"))
+        let rig = CharacterRig3D(spec: spec)
+        func step(_ x: Float, player: AnimationPlayer3D) {
+            rig.step(node: .init(instance: M3D.identity, position: F3(x, 0, 0)), player: player, dt: 1 / 60, docClip: nil)
+        }
+        let positions: [Float] = [0, 0.05, 0.1, 0.15]
+        for x in positions { step(x, player: player) }
+        let previousSpeed = rig.speed
+        XCTAssertGreaterThan(previousSpeed, 0)
+
+        spec.springs = [.init(joints: ["thigh", "shin"], damping: 2)]
+        rig.update(spec: spec)
+        nextPlayer.setSpeed(2.5)
+        step(9, player: nextPlayer)
+        XCTAssertEqual(nextPlayer.speed, 2.5)
+        XCTAssertEqual(rig.speed, previousSpeed)
+        XCTAssertTrue(rig.chains.isEmpty)
+
+        spec.springs[0].damping = 0.4
+        rig.update(spec: spec)
+        step(0.2, player: nextPlayer)
+        XCTAssertGreaterThan(rig.speed, previousSpeed)
+        XCTAssertEqual(nextPlayer.clipName, "walk")
+        XCTAssertEqual(try XCTUnwrap(rig.chains.first).spec.damping, 0.4)
+    }
+
     func testSingularRigWithNonzeroGroundKeepsLookAndSprings() throws {
         let asset = try fixtureAsset()
         let player = AnimationPlayer3D(asset: asset)

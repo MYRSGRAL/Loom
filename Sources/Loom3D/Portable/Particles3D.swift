@@ -1,16 +1,6 @@
-import LoomBridge
+import CLoomBridge
 import LoomCore
 import LoomSIMD
-
-private struct ParticleGlyphs3D: Equatable {
-    var values: [UInt8] { didSet { words = ParticlesGPU.pack(values) } }
-    private(set) var words: SIMD4<UInt32>
-
-    init(_ values: [UInt8], _ words: SIMD4<UInt32>) {
-        self.values = values
-        self.words = words
-    }
-}
 
 struct ParticlesSpec3D: Equatable {
     var count = 0
@@ -29,21 +19,11 @@ struct ParticlesSpec3D: Equatable {
     var stretch: Float = 0
     var colorStart: UInt32 = 0xFFFF_FFFF
     var colorEnd: UInt32 = 0xFFFF_FFFF
-    private var glyphSet = ParticleGlyphs3D([42], SIMD4(42, 0, 0, 0))
-    var glyphs: [UInt8] {
-        get { glyphSet.values }
-        set { glyphSet.values = newValue }
-    }
+    var glyphs: [UInt8] = Array("*".utf8)
     var spin = SIMD2<Float>(0, 0)
     var collide = false
     var bounce: Float = 0
-    private var splashGlyphSet = ParticleGlyphs3D([], .zero)
-    var splashGlyphs: [UInt8] {
-        get { splashGlyphSet.values }
-        set { splashGlyphSet.values = newValue }
-    }
-    fileprivate var packedGlyphs: SIMD4<UInt32> { glyphSet.words }
-    fileprivate var packedSplashGlyphs: SIMD4<UInt32> { splashGlyphSet.words }
+    var splashGlyphs: [UInt8] = []
     var splashCount = 0
     var splashSize: Float = 0.12
     var splashLife: Float = 0.16
@@ -136,13 +116,11 @@ struct ParticlesSpec3D: Equatable {
     var hasSplashes: Bool { collide && splashCount > 0 }
 
     func bounds(centre: F3, windVelocity: F3) -> (lo: F3, hi: F3) {
-        var input: [UInt32] = [followCamera ? 1 : 0]
-        input.reserveCapacity(25)
-        for vector in [centre, windVelocity, area, velocityLow, velocityHigh, gravity] { input.appendParticleVector(vector) }
-        input.append(contentsOf: [wind.bitPattern, wander.bitPattern, life.x.bitPattern, life.y.bitPattern, size.x.bitPattern, size.y.bitPattern])
-        var output = [UInt32](repeating: 0, count: 6)
-        guard Loom3DBridge.fill(209, input, into: &output) else { return (centre, centre) }
-        return (output.particleVector(0), output.particleVector(3))
+        if followCamera { return (centre - F3(repeating: 1000), centre + F3(repeating: 1000)) }
+        let speed = max(simd_length(velocityLow), simd_length(velocityHigh)) + simd_length(windVelocity) * wind
+        let reach = min(1000, speed * life.y + 0.5 * simd_length(gravity) * life.y * life.y + wander * life.y + max(size.x, size.y))
+        let half = area * 0.5 + F3(repeating: reach)
+        return (centre - half, centre + half)
     }
 }
 
@@ -164,9 +142,9 @@ struct ParticlesGPU {
     var counts = SIMD4<UInt32>(repeating: 0)
 
     static func pack(_ glyphs: [UInt8]) -> SIMD4<UInt32> {
-        var words = [UInt32](repeating: 0, count: 4)
-        _ = Loom3DBridge.fill(210, glyphs.prefix(16).map(UInt32.init), into: &words)
-        return SIMD4(words[0], words[1], words[2], words[3])
+        var codes = SIMD4<UInt32>(repeating: 0)
+        for (k, g) in glyphs.prefix(16).enumerated() { codes[k >> 2] |= UInt32(g) << UInt32((k & 3) * 8) }
+        return codes
     }
 
     init() {}
@@ -185,29 +163,27 @@ struct ParticlesGPU {
         spin = F4(p.spin.x, p.spin.y, p.splashSize, p.splashLife)
         grid = F4(heights?.origin.x ?? 0, heights?.origin.y ?? 0, heights?.cell ?? 1, p.collide && heights != nil ? 1 : 0)
         wind = F4(windVelocity * p.wind, 0)
-        codes = p.packedGlyphs
-        splashCodes = p.packedSplashGlyphs
+        codes = Self.pack(p.glyphs)
+        splashCodes = Self.pack(p.splashGlyphs)
         counts = SIMD4(UInt32(min(16, p.glyphs.count)), UInt32(count), UInt32(p.hasSplashes ? p.splashCount : 0) | UInt32(min(16, p.splashGlyphs.count)) << 8, p.seed)
     }
 }
 
 final class ParticleHeights3D {
     static let side = 48
+    private static let coordinateLimit: Float = 1e15
     private(set) var origin = SIMD2<Float>.zero
     private(set) var cell: Float = 1
     private var lastUpdate: (center: SIMD2<Float>, time: Double)?
     private(set) var heights = [Float](repeating: 0, count: side * side)
 
     func update(scene: Scene3DModel, center: SIMD2<Float>, extent: Float) -> Bool {
-        var input = [center.x.bitPattern, center.y.bitPattern, extent.bitPattern, cell.bitPattern]
-        input.appendParticleTime(scene.time)
-        if let lastUpdate {
-            input.append(contentsOf: [lastUpdate.center.x.bitPattern, lastUpdate.center.y.bitPattern])
-            input.appendParticleTime(lastUpdate.time)
-        }
-        var output = [UInt32(0)]
-        guard Loom3DBridge.fill(203, input, into: &output), output[0] != 0,
-              rebuild(scene: scene, center: center, cell: Float(bitPattern: output[0])) else { return false }
+        guard abs(center.x) <= Self.coordinateLimit, abs(center.y) <= Self.coordinateLimit,
+              (0...Self.coordinateLimit).contains(extent), scene.time.isFinite else { return false }
+        let size = max(0.05, extent * 2 / Float(Self.side))
+        if let lastUpdate, simd_length(center - lastUpdate.center) <= size * 2, abs(size - cell) <= 1e-4,
+           scene.time - lastUpdate.time <= 0.25, scene.time >= lastUpdate.time { return false }
+        guard rebuild(scene: scene, center: center, cell: size) else { return false }
         lastUpdate = (center, scene.time)
         return true
     }
@@ -215,36 +191,38 @@ final class ParticleHeights3D {
     @discardableResult
     func rebuild(scene: Scene3DModel, center: SIMD2<Float>, cell: Float) -> Bool {
         let side = Self.side
-        var layout = [UInt32](repeating: 0, count: 3 + side * 2)
-        guard Loom3DBridge.fill(204, [center.x.bitPattern, center.y.bitPattern, cell.bitPattern], into: &layout) else { return false }
+        guard abs(center.x) <= Self.coordinateLimit, abs(center.y) <= Self.coordinateLimit,
+              cell > 0, cell <= Self.coordinateLimit else { return false }
+        let origin = ((center - cell * Float(side) / 2) / cell).rounded(.down) * cell
+        guard abs(origin.x) <= Self.coordinateLimit, abs(origin.y) <= Self.coordinateLimit else { return false }
         var samples = [Float](repeating: 0, count: side * side)
         if let terrain = scene.terrainNode(nil) {
-            let xs = layout[3..<(3 + side)].map(Float.init(bitPattern:))
             for row in 0..<side {
-                let z = Float(bitPattern: layout[3 + side + row])
+                let z = origin.y + (Float(row) + 0.5) * cell
                 for column in 0..<side {
-                    samples[row * side + column] = scene.terrainSurface(terrain, x: xs[column], z: z)?.point.y ?? 0
+                    let x = origin.x + (Float(column) + 0.5) * cell
+                    samples[row * side + column] = scene.terrainSurface(terrain, x: x, z: z)?.point.y ?? 0
                 }
             }
         }
-        var obstacles = Array(layout.prefix(3))
+        var obstacles: [Float] = []
         for n in scene.nodes where n.hasBounds && n.shown && n.castShadow && (n.kind == .mesh || n.kind == .model || n.kind == .voxels) {
             if n.parent >= 0, scene.nodes[n.parent].kind == .terrain { continue }
-            obstacles.appendParticleVector(n.lo)
-            obstacles.appendParticleVector(n.hi)
+            obstacles.append(contentsOf: [n.lo.x, n.lo.y, n.lo.z, n.hi.x, n.hi.y, n.hi.z])
         }
-        var output = [UInt32](repeating: 0, count: side * side)
-        guard Loom3DBridge.fill(205, obstacles, samples, into: &output) else { return false }
-        origin = SIMD2(Float(bitPattern: layout[0]), Float(bitPattern: layout[1]))
+        let length = samples.count
+        var output = [Float](repeating: 0, count: length)
+        guard loom_particle_rebuild_grid(origin.x, origin.y, cell, obstacles, obstacles.count, samples, length, &output, length) == LOOM_BRIDGE_DONE else { return false }
+        self.origin = origin
         self.cell = cell
         lastUpdate = nil
-        for index in heights.indices { heights[index] = Float(bitPattern: output[index]) }
+        heights = output
         return true
     }
 
     func height(_ x: Float, _ z: Float) -> Float {
-        var output = [UInt32(0)]
-        let input = [origin.x.bitPattern, origin.y.bitPattern, cell.bitPattern, x.bitPattern, z.bitPattern]
-        return Loom3DBridge.fill(206, input, heights, into: &output) ? Float(bitPattern: output[0]) : 0
+        guard abs(x) <= Self.coordinateLimit, abs(z) <= Self.coordinateLimit else { return 0 }
+        func index(_ offset: Float) -> Int { Int(min(Float(Self.side - 1), max(0, (offset / cell).rounded(.down)))) }
+        return heights[index(z - origin.y) * Self.side + index(x - origin.x)]
     }
 }

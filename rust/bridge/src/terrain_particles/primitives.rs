@@ -1,102 +1,105 @@
-use super::mesh_words;
+use super::{mesh_words, to_bytes};
+use crate::{LoomBridgeAnswer, REFUSED_ANSWER};
 use loom_terrain_particles::Mesh;
-use loom_terrain_particles::primitives::{Primitive, VoxelModel};
+pub(crate) use loom_terrain_particles::primitives::Primitive;
+use loom_terrain_particles::primitives::VoxelModel;
 
-pub(crate) fn words(op: u32, input: &[u32], samples: &[f32]) -> Option<Vec<u32>> {
-    if !samples.is_empty() {
-        return None;
-    }
-    let primitive = match (op, input) {
-        (100, []) => Primitive::Box,
-        (101, []) => Primitive::Card,
-        (102, [cells]) => Primitive::CardGrid {
-            cells: isize::try_from(*cells).unwrap_or(isize::MAX),
-        },
-        (103, []) => Primitive::Plane,
-        (104, [segments, rings]) => Primitive::Sphere {
-            segments: isize::try_from(*segments).ok()?,
-            rings: isize::try_from(*rings).ok()?,
-        },
-        (105, [segments]) => Primitive::Cylinder {
-            segments: isize::try_from(*segments).ok()?,
-        },
-        _ => return None,
-    };
-    let mut mesh = Mesh::default();
-    primitive.build(&mut mesh).ok()?;
-    mesh_words(&mesh)
+pub(crate) fn mesh(primitive: Primitive) -> LoomBridgeAnswer {
+    crate::bytes(|| {
+        let mut mesh = Mesh::default();
+        primitive.build(&mut mesh).ok()?;
+        to_bytes(mesh_words(&mesh)?)
+    })
 }
 
-pub(crate) fn voxel_model(input: &[u32], bytes: &[u8]) -> Option<Vec<u32>> {
-    let [sx, sy, sz, scale, palette @ ..] = input else {
-        return None;
+#[repr(C)]
+pub(crate) struct LoomVoxelModelAnswer {
+    pub(crate) data: LoomBridgeAnswer,
+    pub(crate) scale: f32,
+}
+
+impl LoomVoxelModelAnswer {
+    pub(crate) const fn empty(data: LoomBridgeAnswer) -> Self {
+        Self { data, scale: 0.0 }
+    }
+}
+
+pub(crate) fn voxel_model(
+    size: [usize; 3],
+    scale: f32,
+    palette: &[u32],
+    grid: &[u8],
+) -> LoomVoxelModelAnswer {
+    let Some(model) = VoxelModel::decode(size, palette, grid, scale) else {
+        return LoomVoxelModelAnswer::empty(REFUSED_ANSWER);
     };
-    let model = VoxelModel::decode(
-        [*sx as usize, *sy as usize, *sz as usize],
-        palette,
-        bytes,
-        f32::from_bits(*scale),
-    )?;
-    let mut output = Vec::with_capacity(1 + palette.len() + model.cells().len().div_ceil(4));
-    output.push(model.scale().to_bits());
-    output.extend_from_slice(model.palette());
-    output.extend(model.cells().chunks(4).map(|chunk| {
-        let mut bytes = [0; 4];
-        bytes[..chunk.len()].copy_from_slice(chunk);
-        u32::from_le_bytes(bytes)
-    }));
-    Some(output)
+    let data = crate::bytes(|| {
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(size_of_val(model.palette()) + model.cells().len())
+            .ok()?;
+        for color in model.palette() {
+            bytes.extend_from_slice(&color.to_le_bytes());
+        }
+        bytes.extend_from_slice(model.cells());
+        Some(bytes)
+    });
+    LoomVoxelModelAnswer {
+        data,
+        scale: model.scale(),
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Mesh, Primitive, mesh_words, voxel_model, words};
+    use super::{Mesh, Primitive, mesh, mesh_words, to_bytes, voxel_model};
+    use crate::{DONE, REFUSED_ANSWER, find, free};
 
     #[test]
     fn primitives_match_the_mesh_wire_format() {
-        for (op, input, primitive) in [
-            (100, [].as_slice(), Primitive::Box),
-            (101, [].as_slice(), Primitive::Card),
-            (102, &[0], Primitive::CardGrid { cells: 1 }),
-            (103, &[], Primitive::Plane),
-            (
-                104,
-                &[4, 2],
-                Primitive::Sphere {
-                    segments: 4,
-                    rings: 2,
-                },
-            ),
-            (105, &[256], Primitive::Cylinder { segments: 256 }),
+        for primitive in [
+            Primitive::Box,
+            Primitive::Card,
+            Primitive::CardGrid { cells: 0 },
+            Primitive::Plane,
+            Primitive::Sphere {
+                segments: 4,
+                rings: 2,
+            },
+            Primitive::Cylinder { segments: 256 },
+            Primitive::Cylinder { segments: 2 },
         ] {
-            let mut mesh = Mesh::default();
-            primitive.build(&mut mesh).expect("primitive mesh");
-            let output = words(op, input, &[]).expect("mesh output");
-            assert_eq!(Some(output), mesh_words(&mesh));
+            let mut expected = Mesh::default();
+            primitive.build(&mut expected).expect("primitive mesh");
+            let expected =
+                to_bytes(mesh_words(&expected).expect("mesh words")).expect("mesh bytes");
+            let answer = mesh(primitive);
+            assert_eq!(answer.state, DONE);
+            assert_eq!(*find::<Vec<u8>>(answer.id).expect("mesh output"), expected);
+            assert!(free(answer.id));
         }
-        assert!(words(100, &[0], &[]).is_none());
-        assert!(words(104, &[24], &[]).is_none());
-        assert!(words(105, &[24], &[1.0]).is_none());
-        assert_eq!(words(105, &[2], &[]), mesh_words(&Mesh::default()));
     }
 
     #[test]
-    fn primitives_voxel_model_preserves_palette_scale_and_partial_cell_words() {
-        let input = [5, 1, 1, f32::NAN.to_bits(), 0, 0x8912_3456, 0x0080_0201];
+    fn primitives_voxel_model_preserves_palette_scale_and_raw_cells() {
+        let palette = [0, 0x8912_3456, 0x0080_0201];
+        let size = [5, 1, 1];
+        let answer = voxel_model(size, f32::NAN, &palette, b"A2BCB2");
+        assert_eq!(answer.data.state, DONE);
+        assert_eq!(answer.scale.to_bits(), (1.0_f32 / 16.0).to_bits());
         assert_eq!(
-            voxel_model(&input, b"A2BCB2"),
-            Some(vec![
-                (1.0_f32 / 16.0).to_bits(),
-                0xff00_0000,
-                0xff56_3412,
-                0xff01_0280,
-                0x0201_0100,
-                1,
-            ]),
+            *find::<Vec<u8>>(answer.data.id).expect("voxel output"),
+            [
+                0, 0, 0, 0xff, 0x12, 0x34, 0x56, 0xff, 0x80, 2, 1, 0xff, 0, 1, 1, 2, 1,
+            ]
         );
-        assert!(voxel_model(&input, b"5D").is_none());
-        assert!(voxel_model(&input, b"6B").is_none());
-        assert!(voxel_model(&input, b"4B").is_none());
-        assert!(voxel_model(&[1, 1, 1], b"B").is_none());
+        assert!(free(answer.data.id));
+        for grid in [b"5D", b"6B", b"4B"] {
+            assert_eq!(
+                voxel_model(size, f32::NAN, &palette, grid).data,
+                REFUSED_ANSWER
+            );
+        }
+        assert_eq!(voxel_model(size, 1.0, &[], b"5A").data, REFUSED_ANSWER);
     }
 }
