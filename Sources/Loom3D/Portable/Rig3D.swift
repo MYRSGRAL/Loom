@@ -419,7 +419,7 @@ final class CharacterRig3D {
     }
 
     func releaseLocomotion(speed: Float?, player: AnimationPlayer3D) {
-        guard let object else { return }
+        guard let object, boundAsset == ObjectIdentifier(player.asset) else { return }
         let playback = withExtendedLifetime(object) { loom_rig_release_locomotion(object.id, .init(speed)) }
         updatePlayback(playback, player: player)
     }

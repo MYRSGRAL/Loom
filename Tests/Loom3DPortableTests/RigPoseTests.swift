@@ -268,6 +268,8 @@ final class RigPoseTests: XCTestCase {
         nextPlayer.setSpeed(2.5)
         step(9, player: nextPlayer)
         XCTAssertEqual(nextPlayer.speed, 2.5)
+        rig.releaseLocomotion(speed: nil, player: nextPlayer)
+        XCTAssertEqual(nextPlayer.speed, 2.5)
         XCTAssertEqual(rig.speed, previousSpeed)
         XCTAssertTrue(rig.chains.isEmpty)
 
@@ -277,6 +279,8 @@ final class RigPoseTests: XCTestCase {
         XCTAssertGreaterThan(rig.speed, previousSpeed)
         XCTAssertEqual(nextPlayer.clipName, "walk")
         XCTAssertEqual(try XCTUnwrap(rig.chains.first).spec.damping, 0.4)
+        rig.releaseLocomotion(speed: 0.75, player: nextPlayer)
+        XCTAssertEqual(nextPlayer.speed, 0.75)
     }
 
     func testSingularRigWithNonzeroGroundKeepsLookAndSprings() throws {
