@@ -130,7 +130,12 @@ impl Input<'_> {
                     };
                     keys.push(key);
                 }
-                arena.record(constants, &keys, &values)?
+                arena.record_named(
+                    constants,
+                    &keys,
+                    &values,
+                    fields.iter().map(|&(name, _)| name),
+                )?
             }
         })
     }

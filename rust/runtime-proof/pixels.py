@@ -165,9 +165,15 @@ def main():
     parser = argparse.ArgumentParser()
     for name in ("manifest", "swift", "rust", "output"):
         parser.add_argument(name, type=Path)
+    parser.add_argument("--picture-catalog", type=Path, default=os.environ.get("LOOM_PROOF_PICTURE_CATALOG"))
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--timeout", type=int, default=240)
     args = parser.parse_args()
+    if args.picture_catalog is not None:
+        catalog = args.picture_catalog.resolve()
+        if not all((catalog / variant).is_dir() for variant in ("day", "night")):
+            parser.error("picture catalog must contain day and night directories")
+        os.environ["LOOM_PROOF_PICTURE_CATALOG"] = str(catalog)
     if args.swift.samefile(args.rust):
         parser.error("the pixel proof requires independent Swift and Rust executables")
     if args.timeout < 1:

@@ -3247,6 +3247,7 @@ version = "0.1.0"
 name = "loom-bridge"
 version = "0.1.0"
 dependencies = [
+ "loom-motion",
  "loom-physics-ffi",
  "loom-render",
  "loom-runtime",
@@ -3367,6 +3368,7 @@ dependencies = [
  "loom-raster-3d",
  "loom-runtime",
  "loom-scene-3d",
+ "loom-vectors",
 ]
 
 [[package]]

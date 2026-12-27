@@ -123,6 +123,9 @@ pub struct TextItem<'a> {
 
 pub trait TextHost {
     fn text(&mut self, item: TextItem<'_>, max_width: f64) -> TextAnswer;
+    fn styled_text(&mut self, item: TextItem<'_>, width: f64, _: Values<'_>, _: &[EvaluatedProperty]) -> TextAnswer {
+        self.text(item, width)
+    }
     fn image(&mut self, name: &str) -> Size;
 }
 
@@ -277,7 +280,7 @@ fn describe(
     let mut legend = None;
     let (mut name, mut target) = (NIL, EMPTY_REVEAL);
     let mut wave = Value::Null;
-    let mut has_effects = false;
+    let mut has_effects = matches!(kind, Kind::Slider | Kind::Progress);
     let (mut is_vertical, mut is_line, mut has_width) = (false, false, false);
     for prop in props.iter().filter(|p| p.action.is_none()) {
         let v = input(values, prop.value)?;
@@ -1135,8 +1138,8 @@ struct PageMeasurer<'a, 'd, H> {
     failure: Option<Error>,
 }
 
-impl<H: TextHost> PageMeasurer<'_, '_, H> {
-    fn properties(&self, e: u32) -> (u32, &[EvaluatedProperty]) {
+impl<'a, H: TextHost> PageMeasurer<'a, '_, H> {
+    fn properties(&self, e: u32) -> (u32, &'a [EvaluatedProperty]) {
         let index = self.bound[e as usize].instance;
         let props = self
             .session
@@ -1152,13 +1155,13 @@ impl<H: TextHost> PageMeasurer<'_, '_, H> {
         let line_limit = last(props, &[LINE_LIMIT]).and_then(|v| values.integer(v));
         let kind = Kind::from_code(self.session.instances()[instance as usize].kind);
         let (text, _) = content(values, kind.unwrap_or(Kind::Group), props)?;
-        Ok(self.host.text(
+        Ok(self.host.styled_text(
             TextItem {
                 text: &text,
                 line_limit: line_limit.unwrap_or(0),
                 instance,
             },
-            max_width,
+            max_width, values, props,
         ))
     }
 }

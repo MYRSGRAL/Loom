@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from first_causes import write_causes
+from first_causes import cause, write_causes
 from pixels import capture, compare
 
 
@@ -56,6 +56,10 @@ class PixelComparison(unittest.TestCase):
             self.assertEqual(output.read_text().splitlines(), [
                 "cause\tpages\texamples", "named picture (peer:)\t2\tlist | pane",
             ])
+
+    def test_missing_property_uses_its_resource_name(self):
+        outcome = dict(status="unavailable", error='Error: "frame 3: missing display property 164 on element 8"')
+        self.assertEqual(cause(outcome, Path("."), 2), (3, "missing display property preventsCapture"))
 
     def test_incomplete_and_mislabeled_captures(self):
         shot = frame(0, 1, 2, 1, bytes(8))

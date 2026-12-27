@@ -4,6 +4,7 @@ mod border;
 mod mac_display;
 mod page;
 pub use page::with_page_snapshot;
+mod radial;
 mod spelling;
 mod terrain_particles;
 

@@ -96,3 +96,31 @@ fn draw(
     }
     Ok(())
 }
+
+impl Batch<'_> {
+    pub(crate) fn direct_translation(
+        &self,
+        transform: Affine,
+        children: &[super::Command],
+        opacity: f64,
+    ) -> bool {
+        if opacity != 1.
+            || transform.a != 1.
+            || transform.b != 0.
+            || transform.c != 0.
+            || transform.d != 1.
+        {
+            return false;
+        }
+        let scale = super::stage(|stage| f64::from(stage.scale));
+        (transform.tx * scale).fract() == 0.
+            && (transform.ty * scale).fract() == 0.
+            && children
+                .iter()
+                .all(|c| matches!(c, super::Command::Quad(_) | super::Command::Shadow(_)))
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+#[path = "translation_tests.rs"]
+mod translation_tests;

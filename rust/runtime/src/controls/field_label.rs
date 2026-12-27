@@ -69,19 +69,25 @@ impl FieldLabel {
                 .find(|p| p.key == key && p.action.is_none())
                 .map_or(Value::Null, |p| p.value)
         };
-        if values.truth(get(SECURE))?
-            || values.truth(get(SECRET_FIELD))?
-            || values.truth(get(SECRET_TEXT))?
-        {
+        let host_field = match get(SECRET_FIELD) {
+            Value::String(id) => !values.string(id)?.is_empty(),
+            Value::Null | Value::Bool(false) => false,
+            _ => return Ok(None),
+        };
+        if (!host_field && values.truth(get(SECURE))?) || values.truth(get(SECRET_TEXT))? {
             return Ok(None);
         }
         let text = |key| match get(key) {
             Value::String(id) => values.string(id),
             _ => Ok(""),
         };
-        let (bound, _) = layout.content(session, layer.instance)?;
+        let bound = if host_field {
+            String::new()
+        } else {
+            layout.content(session, layer.instance)?.0
+        };
         let limit = values.integer(get(LINE_LIMIT)).unwrap_or(1);
-        let prefix = affix(text(PREFIX)?, limit > 1);
+        let prefix = affix(if host_field { "" } else { text(PREFIX)? }, limit > 1);
         let hint = prefix.is_empty() && bound.is_empty();
         let label = if hint {
             text(PLACEHOLDER)?.to_owned()

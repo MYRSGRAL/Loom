@@ -28,6 +28,7 @@ pub use glass::{GlassStyle, GlassTints, glass_fill};
 pub use mask::{MaskBand, MaskOperand};
 mod paint;
 mod scene;
+mod slider;
 mod shader;
 mod shimmer;
 mod space;
