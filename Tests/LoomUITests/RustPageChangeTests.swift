@@ -529,6 +529,36 @@ final class RustPageChangeTests: XCTestCase {
         }
     }
 
+    func testAFieldInAScrollViewTakesEveryLetter() throws {
+        let source = try Self.fixture("rust-page-scrolled-fields")
+        for (rust, quick) in [(false, false), (false, true), (true, false), (true, true)] {
+            try withRustUI(rust) {
+                let (view, window) = try makeHostedView(source, state: [:], size: CGSize(width: 240, height: 200))
+                func type(_ text: String) throws {
+                    for letter in text {
+                        let editor = try XCTUnwrap(window.firstResponder as? NSTextView, "rust \(rust), quick \(quick)")
+                        editor.insertText(String(letter), replacementRange: editor.selectedRange())
+                        if quick { RunLoop.main.run(mode: .default, before: .distantPast) } else { settle() }
+                    }
+                    settle()
+                }
+                XCTAssertTrue(view.focusField(id: "name"))
+                let field = try XCTUnwrap(view.textField(for: element(view, id: "name")))
+                try type("abcd")
+                XCTAssertEqual(view.runtime.value(of: "name"), .string("abcd"), "rust \(rust), quick \(quick)")
+                if rust { XCTAssertEqual(view.rustPage?.returnFields(), false, "quick \(quick)") }
+                XCTAssertTrue(view.textField(for: element(view, id: "name")) === field, "rust \(rust), quick \(quick)")
+                XCTAssertTrue(view.focusField(id: "about"))
+                try type("ef")
+                XCTAssertEqual(view.runtime.value(of: "about"), .string("ef"), "rust \(rust), quick \(quick)")
+                XCTAssertTrue(view.focusField(id: "name"))
+                try XCTUnwrap(window.firstResponder as? NSTextView).deleteBackward(nil)
+                settle()
+                XCTAssertEqual(view.runtime.value(of: "name"), .string("abc"), "rust \(rust), quick \(quick)")
+            }
+        }
+    }
+
     func testQueuedSwiftPrefetchStopsWhenTheRustPageTakesTheRows() throws {
         try withRustUI {
             let (view, _) = try makeHostedView("state rows = range(200)\nScrollView { List(spacing: 0) { for row in rows key row { Rect().frame(height: 40) }.rowHeight(40) } }", state: [:], size: CGSize(width: 200, height: 160))
@@ -598,6 +628,31 @@ final class RustPageChangeTests: XCTestCase {
                 press(try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)))
             }
             XCTAssertEqual(view.value(of: "picked"), .int(1))
+        }
+    }
+
+    func testAColumnInsertedAtAnyMomentStaysInTheWindow() throws {
+        let steps: [(String, (LoomView) -> Void)] = [
+            ("wake", { $0.wakeSwiftLayout() }), ("render", { $0.updateNow() }), ("sync", { self.flush($0) }),
+            ("resize", { $0.setFrameSize(CGSize(width: $0.frame.width + 10, height: $0.frame.height)) }),
+            ("force", { $0.update(force: true) }), ("display", { $0.window?.displayIfNeeded() }),
+        ]
+        try withRustUI {
+            for (first, before) in steps { for (second, after) in steps { for (third, last) in steps {
+                let split = LoomSplit(frame: CGRect(x: 0, y: 0, width: 900, height: 500)), window = makeWindow(split.view)
+                window.orderFrontRegardless(); windows.append(window)
+                split.setProportion(LoomSplitProportion(min: 300, max: 2000), state: .dual)
+                let list = SplitTestPane(), chat = SplitTestPane(), folders = SplitTestPane()
+                split.add(pane: list, proportion: LoomSplitProportion(min: 300, max: 300))
+                split.add(pane: chat, proportion: LoomSplitProportion(min: 380, max: 2000))
+                split.layout(); flush(split.view); before(split.view)
+                split.insert(pane: folders, proportion: LoomSplitProportion(min: 90, max: 90), at: 0)
+                split.setSidebarAccessory(pane: folders, side: .leading, width: 90, collapsedWidth: 90)
+                after(split.view); split.layout(); last(split.view); flush(split.view)
+                for pane in [folders, list, chat] { XCTAssertTrue(pane.splitPaneView.superview === split.view, "\(first) \(second) \(third) \(pane === folders ? "folders" : pane === list ? "list" : "chat")") }
+                XCTAssertEqual(folders.splitPaneView.frame.width, 90, "\(first) \(second) \(third)")
+                window.close(); windows.removeAll()
+            } } }
         }
     }
 
@@ -1883,15 +1938,15 @@ final class RustPageChangeTests: XCTestCase {
 
     func testAClosedSheetStopsItsListAndOpensAtTheTop() throws {
         try inBothDisplays { isRust in
-            let (view, _) = try makeHostedView(Self.covered, state: ["rows": Self.rows], size: CGSize(width: 300, height: 400))
-            XCTAssertEqual(view.rustPage?.isLive == true, isRust)
-            let sheet = try XCTUnwrap(view.element(id: "sheet"))
+            let (view, _) = try makeHostedView(Self.covered, state: ["rows": Self.rows, "open": .bool(false)], size: CGSize(width: 300, height: 400))
+            XCTAssertEqual(view.rustPage?.isLive == true, isRust); view.runtime.set("open", .bool(true)); view.updateNow(); flush(view); try drag(view, by: -23); try sendWheel(view, 0, phase: 4)
+            let sheet = try XCTUnwrap(view.element(id: "sheet")); XCTAssertEqual(sheet.scrollPosition, 184, accuracy: 1, "rust \(isRust)")
             view.scroll(sheet, toOffset: 300, animated: false); flush(view)
             XCTAssertTrue(view.layerScrollMotion.startPhysicsGlide(sheet, velocity: 3000), "rust \(isRust)"); flush(view)
-            view.runtime.set("open", .bool(false)); view.updateNow(); flush(view)
+            view.runtime.set("open", .bool(false)); view.updateNow(); flush(view); XCTAssertEqual(view.rustDeferredLayout, isRust, "closed")
             view.layerScrollMotion.tick(1.0 / 120)
             XCTAssertFalse(view.layerScrollMotion.glide.owned, "rust \(isRust)")
-            view.runtime.set("open", .bool(true)); view.updateNow(); flush(view)
+            view.runtime.set("open", .bool(true)); view.updateNow(); flush(view); XCTAssertEqual(view.rustDeferredLayout, isRust, "opened")
             XCTAssertEqual(try XCTUnwrap(view.element(id: "sheet")).scrollPosition, 0, accuracy: 0.01, "rust \(isRust)")
         }
     }

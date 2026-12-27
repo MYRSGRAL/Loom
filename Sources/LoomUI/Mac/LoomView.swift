@@ -652,7 +652,7 @@ public final class LoomView: NSView, LoomRuntimeDelegate, NSTextFieldDelegate, L
     private(set) var followFast: [ObjectIdentifier: ObjectIdentifier] = [:]
     private var spareWalkedControls = Set<ObjectIdentifier>(), nativeExits: [ObjectIdentifier: LoomNativeMotion] = [:], hostSlots: [ObjectIdentifier: CGRect] = [:]
     let releasedNatives = NSHashTable<Element>.weakObjects()
-    var controlTimelines: [ObjectIdentifier: LoomControlTimeline] = [:], adoptedNatives: [String: LoomNativeControl] = [:], adoptedNativeIds = Set<ObjectIdentifier>()
+    var retiredSlots: [Element] = [], controlTimelines: [ObjectIdentifier: LoomControlTimeline] = [:], adoptedNatives: [String: LoomNativeControl] = [:], adoptedNativeIds = Set<ObjectIdentifier>()
     var controlTimelineStop: (() -> Void)?
     private var lastLiveNatives = Set<ObjectIdentifier>(), nativeAppearSuppressed = false
     var eventPassed = false
@@ -1549,6 +1549,7 @@ public final class LoomView: NSView, LoomRuntimeDelegate, NSTextFieldDelegate, L
             scrollOffsetsToPreserve.formUnion(preservedOffsets)
             return
         }
+        if !rustOwns, rustPage?.returnFields() == true { result.needsLayout = true }
         let insetsChanged = applyScrollInsets()
         let t1 = CACurrentMediaTime()
         let size = bounds.size
@@ -1963,7 +1964,7 @@ public final class LoomView: NSView, LoomRuntimeDelegate, NSTextFieldDelegate, L
     }
 
     func syncFields(animation: Double = 0, resizeOnly: Bool = false, allowFollowedMediaSkip: Bool = false) {
-        defer { accessibilityGroupContext = nil }
+        defer { (accessibilityGroupContext, retiredSlots) = (nil, []) }
         var walked = Set<ObjectIdentifier>()
         swap(&walked, &spareWalkedControls)
         swap(&walked, &renderer.walkedControls)
