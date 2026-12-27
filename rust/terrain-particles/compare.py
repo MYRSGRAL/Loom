@@ -167,13 +167,14 @@ def build_swift(
         ],
     )
     if build_bench:
+        benchmark_crate = tree / "rust" / "terrain-particles" if terrain_bridge else HERE
         run_swiftc(
             tree,
             build,
             [
                 *compiler_args,
                 "-parse-as-library",
-                HERE / "reference" / "Bench.swift",
+                benchmark_crate / "reference" / "Bench.swift",
                 *link_args,
                 "-o",
                 build / f"swift-bench{EXECUTABLE_SUFFIX}",
