@@ -1480,13 +1480,25 @@ impl Painter<'_> {
                     data,
                     outline,
                     stroke,
+                    trim,
                     join,
                     ..
                 },
             ) => {
-                let Some(found) = parsed(drawing::Outline::Text(data), [0.; 2]) else {
+                let Some(mut found) = parsed(drawing::Outline::Text(data), [0.; 2]) else {
                     return Ok(());
                 };
+                if let Some([start, end]) = *trim {
+                    if *stroke <= 0. {
+                        return Ok(());
+                    }
+                    let mut part = Outline::default();
+                    self.outlines.trace(&found.verbs, &found.points, Trim { start, end, ..Default::default() }, &mut part)?;
+                    if part.verbs.is_empty() {
+                        return Ok(());
+                    }
+                    found = std::rc::Rc::new(Trace { verbs: part.verbs, points: part.points, bounds: found.bounds });
+                }
                 if still
                     && batch.depth == 0
                     && *stroke == 0.
@@ -1508,7 +1520,8 @@ impl Painter<'_> {
                         None,
                     );
                 }
-                if batch.depth == 0
+                if trim.is_none()
+                    && batch.depth == 0
                     && canvas.alpha == 1.
                     && even(canvas.t)
                     && let [command] = self.scene.commands[body.clone()]

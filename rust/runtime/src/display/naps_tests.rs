@@ -478,6 +478,69 @@ fn animate(page: &mut PageLayout, e: u32, fields: &[(&str, Input<'_>)]) {
 }
 
 #[test]
+fn keyframes_drive_the_stroke_of_a_mask_without_drawing_a_border() {
+    use crate::display::{Cap, Join, MaskOperand};
+
+    let mut page = repeaters(1);
+    let dot = page.layout.tree.children(page.root())[0];
+    let end = Input::List(&[Input::Int(0), Input::Int(1)]);
+    let width = Input::List(&[Input::Int(2), Input::Int(6)]);
+    animate(&mut page, dot, &[
+        ("strokeEnd", end), ("lineWidth", width), ("duration", Input::Double(1.0)), ("curve", Input::Text("linear")),
+    ]);
+    let mut fx = page.effects.remove(&dot).unwrap();
+    std::sync::Arc::make_mut(&mut fx).mask = Some(MaskOperand::Path {
+        trim: None, data: "M0 0 L12 12".into(), outline: vec![], stroke: 8., cap: Cap::Round, join: Join::Round, even_odd: false,
+    });
+    page.effects.insert(dot, fx);
+    let size = Size { width: 420., height: 300. };
+    let mut scene = Scene::default();
+    for (time, width) in [(0., 2.), (0.5, 4.), (1., 8.)] {
+        page.scene_at(Stage::at(time), size, Grid::default(), &mut scene);
+        let MaskOperand::Path { stroke, trim, .. } = scene.masks[0] else { panic!() };
+        if time < 1. {
+            let [start, end] = trim.unwrap();
+            assert_eq!(start, 0.);
+            assert!((end - time).abs() < 1e-5);
+        } else {
+            assert_eq!(trim, None);
+        }
+        assert!((stroke - width).abs() < 1e-5, "stroke {stroke} at {time}");
+        assert!(!scene.commands.iter().any(|c| c.element == dot && matches!(c.step, Step::Border { .. })));
+    }
+}
+
+#[test]
+fn a_new_path_mask_starts_its_existing_stroke_keyframes() {
+    use crate::display::{Cap, Join, MaskOperand};
+
+    let mut page = repeaters(1);
+    let dot = page.layout.tree.children(page.root())[0];
+    let end = Input::List(&[Input::Int(0), Input::Int(1)]);
+    animate(&mut page, dot, &[
+        ("strokeEnd", end), ("duration", Input::Double(1.0)), ("curve", Input::Text("linear")),
+    ]);
+    let size = Size { width: 420., height: 300. };
+    let mut scene = Scene::default();
+    page.scene_at(Stage::at(2.), size, Grid::default(), &mut scene);
+    assert!(scene.masks.is_empty());
+
+    let mut fx = page.effects.remove(&dot).unwrap();
+    std::sync::Arc::make_mut(&mut fx).mask = Some(MaskOperand::Path {
+        trim: None, data: "M0 0 L12 12".into(), outline: vec![], stroke: 4., cap: Cap::Round, join: Join::Round, even_odd: false,
+    });
+    page.effects.insert(dot, fx);
+    page.repaint(dot);
+    for (time, end) in [(5., 0.), (5.5, 0.5)] {
+        scene = Scene::default();
+        page.scene_at(Stage::at(time), size, Grid::default(), &mut scene);
+        let MaskOperand::Path { trim: Some([start, actual]), .. } = scene.masks[0] else { panic!("missing animated mask at {time}") };
+        assert_eq!(start, 0.);
+        assert!((actual - end).abs() < 1e-5);
+    }
+}
+
+#[test]
 fn either_the_parent_or_the_dot_can_move_into_view() {
     for parent in [false, true] {
         let mut page = repeaters(1);

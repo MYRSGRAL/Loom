@@ -790,6 +790,7 @@ fn path_mask_keeps_child_fills_grouped_like_swift() {
     let build = |child_element: u32| {
         let mut scene = Scene::default();
         scene.masks.push(MaskOperand::Path {
+            trim: None,
             data: "M0 3C0 1.34314575 1.34314575 0 3 0L3 40C1.34314575 40 0 38.65685425 0 37Z".into(),
             outline: Vec::new(),
             stroke: 0.,
@@ -998,6 +999,7 @@ fn moving_masked_fill_uses_a_mask_group() {
     let grouped = |layout: &PageLayout, element: u32| {
         let mut scene = Scene::default();
         scene.masks.push(MaskOperand::Path {
+            trim: None,
             data: "M0 0L16 0L16 16L0 16Z".into(),
             outline: Vec::new(),
             stroke: 0.,
@@ -1154,6 +1156,7 @@ fn bare_path_mask_fill_applies_canvas_alpha() {
     let bounds = Frame { x: 0., y: 0., width: 20., height: 20. };
     let mut scene = Scene::default();
     scene.masks.push(MaskOperand::Path {
+        trim: None,
         data: "M 2 2 L 18 2 L 18 18 L 2 18 Z".into(),
         outline: Vec::new(),
         stroke: 0.,

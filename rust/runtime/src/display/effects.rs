@@ -629,6 +629,7 @@ fn mask(fields: &Fields<'_>) -> Result<Option<MaskOperand>> {
                     number("outline")?.filter(|v| *v > 0.).into_iter().collect()
                 };
                 MaskOperand::Path {
+                    trim: None,
                     data: fields.values.string(id)?.into(),
                     stroke: if outline.is_empty() {
                         number("stroke")?.unwrap_or(0.).max(0.)

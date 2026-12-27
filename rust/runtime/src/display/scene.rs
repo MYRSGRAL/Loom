@@ -1591,6 +1591,7 @@ impl Traversal<'_> {
             if window.is_inverted {
                 let operand = pen.into.masks.len() as u32;
                 pen.into.masks.push(MaskOperand::Path {
+                    trim: None,
                     data: window.outside(frame).into(),
                     outline: Vec::new(),
                     stroke: 0.,
@@ -1619,6 +1620,7 @@ impl Traversal<'_> {
         if let Some(outline) = softened.and_then(|soft| soft.outline) {
             let operand = pen.into.masks.len() as u32;
             pen.into.masks.push(MaskOperand::Path {
+                trim: None,
                 data: outline.into(),
                 outline: Vec::new(),
                 stroke: 0.,
@@ -2253,11 +2255,7 @@ impl PageLayout {
         let group = pen.into.commands.len() as u32;
         let operand = pen.into.masks.len() as u32;
         let mut mask = mask_operand.clone();
-        if let MaskOperand::Path { data, .. } = &mut mask
-            && let Some(path) = self.movers.keyed_path(e)
-        {
-            *data = path.clone();
-        }
+        self.movers.apply_mask(e, &mut mask);
         pen.into.masks.push(mask);
         let mut bounds = shell.frame;
         if kind == MaskKind::Shimmer && self.layout.tree.n(e).kind == Kind::Text {

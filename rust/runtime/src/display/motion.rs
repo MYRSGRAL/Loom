@@ -275,6 +275,8 @@ pub(super) mod path_motion;
 
 pub(crate) struct Motion {
     keyed_path: Option<Arc<str>>,
+    mask_progress: Option<f64>,
+    moves_mask: bool,
     letters: Option<Box<ShownLetters>>,
     path: Option<Box<path_motion::Outline>>,
     paint: u32,
@@ -319,6 +321,8 @@ impl Motion {
         let Frame { x, y, width, height } = shown.frame;
         Self {
             keyed_path: None,
+            mask_progress: None,
+            moves_mask: false,
             letters: None,
             path: traits.path.as_ref().map(path_motion::Outline::new),
             paint: 0,
@@ -515,6 +519,23 @@ impl Movers {
 
     pub fn keyed_path(&self, e: u32) -> Option<&Arc<str>> {
         self.motions.get(&e).filter(|m| m.paint == self.paint)?.keyed_path.as_ref()
+    }
+
+    pub fn apply_mask(&self, e: u32, mask: &mut super::MaskOperand) {
+        let super::MaskOperand::Path { data, stroke, trim, .. } = mask else { return };
+        let Some(motion) = self.motions.get(&e).filter(|m| m.paint == self.paint) else { return };
+        if let Some(path) = &motion.keyed_path {
+            *data = path.clone();
+        }
+        if let (Some(playing), Some(u)) = (&motion.playing, motion.mask_progress) {
+            *trim = Some([
+                playing.value(Channel::StrokeStart, u).unwrap_or(0.),
+                playing.value(Channel::StrokeEnd, u).unwrap_or(1.),
+            ]);
+            if let Some(width) = playing.value(Channel::LineWidth, u) {
+                *stroke = width.max(0.);
+            }
+        }
     }
 
     pub fn letters(&self, e: u32) -> Option<&ShownLetters> {
@@ -840,8 +861,11 @@ impl PageLayout {
             }
         }
         let mut wake = motion.runs().then_some(FRAME);
+        motion.keyed_path = None;
+        motion.mask_progress = None;
         if stage.reduces_motion {
             (motion.playing, motion.settling, motion.settled, motion.letters) = (None, None, false, None);
+            motion.moves_mask = false;
             if lag == 0.0 && tail == 0.0 {
                 movers.naps.visit(e);
             }
@@ -857,7 +881,10 @@ impl PageLayout {
             (None, None) => true,
             _ => false,
         };
-        if !is_same {
+        let moves_mask = matches!(effects.mask, Some(super::MaskOperand::Path { .. }))
+            && next.is_some_and(|keys| keys.moves_shape());
+        if !is_same || moves_mask && !motion.moves_mask {
+            motion.moves_mask = moves_mask;
             if let Some(old) = motion.playing.take() {
                 let mut left = shown;
                 let progress = motions.scrub.or_else(|| old.progress(played));
@@ -877,7 +904,6 @@ impl PageLayout {
             }
             motion.playing = next.map(|next| Playing::new(next, now, stage.media_offset));
         }
-        motion.keyed_path = None;
         motion.letters = None;
         let mut is_scrubbed = false;
         let mut keeps_shown = false;
@@ -905,9 +931,15 @@ impl PageLayout {
             if traits.is_path || matches!(effects.mask, Some(super::MaskOperand::Path { .. })) {
                 motion.keyed_path = progress.and_then(|u| playing.source.path.as_ref()?.sample(u));
             }
+            if matches!(effects.mask, Some(super::MaskOperand::Path { stroke, .. }) if stroke > 0.)
+                && playing.has(|c| matches!(c, Channel::StrokeStart | Channel::StrokeEnd | Channel::LineWidth))
+            {
+                motion.mask_progress = progress;
+            }
             let has_shadow = shown.shadow.is_some();
             if let Some(progress) = progress
-                && (play(playing, &traits, &mut shown, theme, blur_limit, progress) || motion.keyed_path.is_some())
+                && (play(playing, &traits, &mut shown, theme, blur_limit, progress)
+                    || motion.keyed_path.is_some() || motion.mask_progress.is_some())
             {
                 is_scrubbed = motions.scrub.is_some();
                 if playing.is_still() {
