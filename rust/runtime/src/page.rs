@@ -568,10 +568,12 @@ impl<'doc> Page<'doc> {
                 change => change,
             };
             let captured = state.controls.capture_instances(self.session.instances());
-            if !state
-                .actions
-                .dispatch(&mut self.session, scene.targets, &[change], |_, _, _| tap)?
-            {
+            if !state.actions.dispatch_accessibility(
+                &mut self.session,
+                scene.targets,
+                change,
+                tap,
+            )? {
                 return Ok(false);
             }
             if self.display.show_thumbs(state.controls.thumbs(self.surface.now)) {
