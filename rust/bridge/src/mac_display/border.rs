@@ -20,3 +20,37 @@ extern "C" fn loom_ca_present(
         .flatten()
         .unwrap_or(2)
 }
+
+#[repr(C)]
+#[derive(Default)]
+struct BitmapInfo {
+    width: usize,
+    height: usize,
+    center: [f64; 4],
+    sliced: u32,
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn loom_ca_bitmap_info(handle: u64, page: u64, element: u32) -> BitmapInfo {
+    catch_unwind(|| {
+        let bitmap = crate::find::<loom_render::picture::PictureBitmap>(handle)?;
+        let [width, height] = bitmap.size();
+        let center = (page != 0)
+            .then(|| {
+                crate::with_page_snapshot(page, |s| {
+                    s.layout.mask_operand(element)?.slice_center(width, height)
+                })
+            })
+            .flatten()
+            .flatten();
+        Some(BitmapInfo {
+            width,
+            height,
+            center: center.map_or([0., 0., 1., 1.], |r| [r.x, r.y, r.width, r.height]),
+            sliced: u32::from(center.is_some()),
+        })
+    })
+    .ok()
+    .flatten()
+    .unwrap_or_default()
+}

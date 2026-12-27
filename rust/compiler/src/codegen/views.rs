@@ -247,7 +247,11 @@ fn collect_free(names: &[&str], stmts: &[Stmt], bound: &HashSet<String>, found: 
             Stmt::Assign(_, e, _) | Stmt::Compound(_, _, e, _) | Stmt::Append(_, e, _) | Stmt::Remove(_, e, _) => {
                 collect_free_expr(names, e, &bound, found);
             }
-            Stmt::SetField(_, a, _, b, _) | Stmt::SetIndex(_, a, b, _) => {
+            Stmt::SetField(_, index, _, b, _) => {
+                if let Some(a) = index { collect_free_expr(names, a, &bound, found); }
+                collect_free_expr(names, b, &bound, found);
+            }
+            Stmt::SetIndex(_, a, b, _) => {
                 collect_free_expr(names, a, &bound, found);
                 collect_free_expr(names, b, &bound, found);
             }
@@ -335,6 +339,7 @@ impl Codegen<'_> {
                     }
                     let binding = inner.child();
                     binding.set_param(name, expression, closure_scope);
+                    binding.mark_let(name);
                     out.extend(self.views(&list[i + 1..], &binding)?);
                     return Ok(out);
                 }
@@ -353,6 +358,7 @@ impl Codegen<'_> {
                     props.push(Prop::new(PropKey::Items, PropValue::Expr(reference)));
                     inner.bind_local(name, false);
                 }
+                inner.mark_let(name);
                 inner.set_type(name, inferred);
                 i += 1;
             }
@@ -829,7 +835,7 @@ impl Codegen<'_> {
                 ArgValue::Action(_) => None,
             };
             let Some(Value::Bool(b)) = value else {
-                return Err(error("exclusive: must be a constant Bool", Some(loc)));
+                return Err(error("exclusive: must be a constant Bool", plain[idx].loc.or(Some(loc))));
             };
             button_exclusive = b;
             plain.to_mut().remove(idx);

@@ -691,3 +691,77 @@ fn source_locations_and_suggestions_follow_swift_spelling() {
         "unknown modifier .hover (did you mean .hoverColor, .hoverImage, .hoverTint?); its labels set properties of the view itself"
     );
 }
+
+#[test]
+fn logical_operators_pass_values_and_preserve_the_result_type() {
+    for (source, message) in [
+        ("func choose(a: string, b: string) -> int = a || b", "expected int, got string"),
+        ("func choose(a: bool, b: bool) -> int = a && b", "expected int, got bool"),
+    ] {
+        let failure = compiled(&format!("{source}\nText(\"\")")).err().expect("expected compile diagnostic");
+        assert_eq!((failure.line, failure.column, failure.message.as_str()), (1, 6, message));
+    }
+    for source in [
+        "func choose(a: string?, b: string) -> string = a || b\nText(choose(nil, \"Ada\"))",
+        "func ranked(options: record) -> [record] = sortBy(options, item => -item.value)\nText(\"\")",
+        "func shown(tags: [string?]) -> string = str(tags)\nstate tags: [string] = [\"a\"]\nText(shown(tags))",
+    ] {
+        compiled(source).unwrap();
+    }
+}
+
+#[test]
+fn trailing_action_arguments_and_plain_event_names() {
+    for action in ["emit(\"a\",)", "send(\"a\", 1,)", "items.append(\"c\",)", "items.remove(at: 0,)", "items.remove(at)"] {
+        compiled(&format!("state items = [\"a\"]\nstate at = 0\nText(\"a\").onTap {{ {action} }}")).unwrap();
+    }
+    let invalid = compiled(r#"Text("").onTap { emit("event-\(1)") }"#).err().expect("expected compile diagnostic");
+    assert!(invalid.message.starts_with("emit needs an event name as a string literal"));
+    let title = compiled("state x = 1\ntitle \"X \\(x)\"\nText(\"\")").err().expect("expected compile diagnostic");
+    assert_eq!((title.line, title.column, title.message.as_str()), (2, 7, r"title is plain text and cannot hold \(…)"));
+}
+
+#[test]
+fn duplicate_declarations_point_at_the_repeated_name() {
+    for (source, diagnostic) in [
+        ("enum Tab {\n    all,\n    all\n}\nText(\"\")", "3:5: duplicate case all"),
+        ("type Row {\n    id: int,\n    id: int\n}\nText(\"\")", "3:5: duplicate field id"),
+        ("import kit from \"./a.loom\"\nimport kit\nText(\"\")", "2:8: duplicate import name kit"),
+    ] {
+        assert_eq!(compiled(source).err().unwrap().to_string(), diagnostic);
+    }
+}
+
+#[test]
+fn merged_literals_supply_all_required_fields_and_async_fallbacks_keep_their_type() {
+    let merged = r#"type User { name: string, age: int }
+state u: User = [...["name": "Ada"], "name": "Grace"]
+Text("")"#;
+    assert_eq!(compiled(merged).err().unwrap().to_string(), "2:7: missing field age on User");
+    let fallback = r#"type Item { count: int }
+state item: Item? = nil
+state n: int = 0
+func make(v: int) -> Item = ["count": v]
+async func fresh() { return 1 }
+Button("Go") { n = (item ?? make(await fresh())).missing }"#;
+    assert_eq!(compiled(fallback).err().unwrap().to_string(), "6:50: unknown field missing on Item");
+}
+
+#[test]
+fn absent_and_explicit_nil_field_indexes_have_distinct_bytecode() {
+    use loom_compiler::{ActionOp, Instr, Value};
+    let doc = compiled(r#"state rec = ["": ["on": false]]
+on go() { rec.on = true; rec[nil].on = true }
+Text("x")"#).unwrap().document;
+    let indexes: Vec<_> = doc.actions.iter().flat_map(|a| &a.ops).filter_map(|op| match op {
+        ActionOp::SetField { index, .. } => Some(doc.exprs[*index as usize].code.as_slice()),
+        _ => None,
+    }).collect();
+    assert_eq!(indexes, [&[Instr::Push(Value::Null)][..], &[Instr::Push(Value::string(""))][..]]);
+}
+
+#[test]
+fn a_let_shadowing_a_state_stays_immutable_in_a_handler() {
+    let source = "state progress = 0\nRect().onSwipeDrag { let progress = 1\n progress = 2 }";
+    assert_eq!(compiled(source).err().unwrap().to_string(), "3:2: progress is a let; declare it with var to change it");
+}

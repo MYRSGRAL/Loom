@@ -61,6 +61,7 @@ name = "loom-compiler"
 version = "0.1.0"
 dependencies = [
  "loom-aseprite-import",
+ "loom-game",
  "loom-regex",
  "loom-shader-program",
  "loom-svg",
@@ -95,9 +96,16 @@ dependencies = [
 [[package]]
 name = "loom-motion"
 version = "0.1.0"
+dependencies = [
+ "loom-strings",
+]
 
 [[package]]
 name = "loom-physics"
+version = "0.1.0"
+
+[[package]]
+name = "loom-physics-2d"
 version = "0.1.0"
 
 [[package]]
@@ -132,6 +140,7 @@ dependencies = [
 name = "loom-runtime"
 version = "0.1.0"
 dependencies = [
+ "loom-animation-clock",
  "loom-charts",
  "loom-motion",
  "loom-regex",

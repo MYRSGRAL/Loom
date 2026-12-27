@@ -134,7 +134,7 @@ pub(super) fn empty(frame: Frame) -> bool {
     !(frame.width > 0.0 && frame.height > 0.0)
 }
 
-fn inset(frame: Frame, by: Insets) -> Frame {
+pub(super) fn inset(frame: Frame, by: Insets) -> Frame {
     Frame {
         x: frame.x + by.leading,
         y: frame.y + by.top,
@@ -371,7 +371,14 @@ impl PageLayout {
                 reach = joined(reach, around(pose.bounds(framed(reach))));
             }
         }
-        if self.effects.get(&e).is_some_and(|effects| effects.motions.is_some() || effects.matrix.is_some() || effects.replicas.is_some_and(|r| r.count > 1)) && !self.layout.tree.style(e).has(flag::HIDDEN) {
+        let drawn_apart = |effects: &std::sync::Arc<super::effects::Effects>| {
+            effects.motions.is_some()
+                || effects.matrix.is_some()
+                || effects.replicas.is_some_and(|r| r.count > 1)
+        };
+        if (self.movers.covers(e) || self.effects.get(&e).is_some_and(drawn_apart))
+            && !self.layout.tree.style(e).has(flag::HIDDEN)
+        {
             reach = EVERYWHERE;
         }
         self.layout.tree.m(e).bits |= bit::REACHED;

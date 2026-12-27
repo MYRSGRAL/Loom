@@ -1,3 +1,7 @@
+#[path = "desktop_rows.rs"]
+mod desktop_rows;
+#[path = "desktop_text.rs"]
+mod desktop_text;
 use super::{Error, Presenter, Revision, Scene, Surface, TableRange, resources};
 use loom_render::{
     bindings::{HostedRevisions, PageResources, PageScene, Prepared},
@@ -5,11 +9,13 @@ use loom_render::{
     page_paint::PagePaint,
     page_text::TextRequest,
     runtime::{HostedPage, Snapshot, packed},
-    text::{FirstLineIndent, LineGrid, Value},
+    text::Value,
 };
 
 #[derive(Default)]
-struct NativePage {
+pub struct NativePage {
+    reported: std::collections::HashSet<String>,
+    paragraphs: resources::Paragraphs,
     resources: PageResources,
     blocks: Vec<resources::ShapedText>,
 }
@@ -19,6 +25,8 @@ fn face<'a>(request: &TextRequest<'a>) -> Result<resources::Face<'a>, Error> {
     let mut weight = 400.;
     let mut family = ".SystemUIFont";
     let mut flags = 0;
+    let mut explicit_size = None;
+    let mut explicit_weight = None;
     for property in request.properties.iter().filter(|p| p.action.is_none()) {
         let value = property.value;
         let text = if let Value::String(id) = value {
@@ -39,20 +47,12 @@ fn face<'a>(request: &TextRequest<'a>) -> Result<resources::Face<'a>, Error> {
                     _ => (13., 400.),
                 };
             }
-            24 | 25 => size = request.values.double(value).unwrap_or(size),
+            24 => size = request.values.double(value).unwrap_or(size),
+            25 => explicit_size = request.values.double(value),
             26 if !text.is_empty() => {
-                weight = match text {
-                    "ultraLight" => 100.,
-                    "thin" => 200.,
-                    "light" => 300.,
-                    "medium" => 500.,
-                    "semibold" => 600.,
-                    "bold" => 700.,
-                    "heavy" => 800.,
-                    "black" => 900.,
-                    _ => 400.,
-                }
+                explicit_weight = Some(desktop_text::weight(text).ok_or(Error::Resource)?)
             }
+            53 if text == "digits" => flags |= 8,
             53 if value == Value::Bool(true) => family = ".AppleSystemUIFontMonospaced",
             54 if value == Value::Bool(true) => flags |= 4,
             55 if value == Value::Bool(true) => flags |= 2,
@@ -61,62 +61,103 @@ fn face<'a>(request: &TextRequest<'a>) -> Result<resources::Face<'a>, Error> {
     }
     Ok(resources::Face {
         family,
-        size: size.clamp(1., 200.) as f32,
-        weight,
+        size: explicit_size.unwrap_or(size).clamp(1., 200.) as f32,
+        weight: explicit_weight.unwrap_or(weight),
         flags,
         color: packed(request.color, 1.),
     })
 }
 
 impl NativePage {
-    fn prepare(&mut self, snapshot: &Snapshot<'_, '_>) -> Result<(), Error> {
-        if self.resources.text.revision() != Some(snapshot.into()) {
-            self.blocks.clear();
-            self.resources.text.prepare(snapshot, |request, output| {
-                let font = face(&request)?;
-                let bytes = TableRange {
-                    start: 0,
-                    count: request.text.len().try_into().map_err(|_| Error::Limit)?,
-                };
-                let span = resources::Span {
-                    bytes,
-                    face: font,
-                    gap: 0.,
-                    kern: 0.,
-                    attachment: None,
-                };
-                let metrics = font.metrics()?;
-                let height = (f64::from(metrics.ascent) + f64::from(metrics.descent)).floor();
-                let grid = LineGrid::new(height, (height * 0.12).floor(), 0.);
-                let block = resources::ShapedText::prepare(
-                    &request.text,
-                    font,
-                    &[span],
-                    &[resources::Row { bytes, cut: None }],
-                )?;
-                let mut widths = Vec::new();
-                block
-                    .layout(
-                        &mut widths,
-                        request.inner.width,
-                        grid,
-                        FirstLineIndent::new(0., request.inner.width, false),
-                        false,
-                    )?
-                    .paint(&request, output)?;
-                self.blocks.push(block);
-                Ok(())
-            })?;
+    fn report_slot(&mut self, name: &str) {
+        let message = format!("hosted slot {name}");
+        if self.reported.insert(message.clone()) {
+            eprintln!("missing {message}");
         }
+    }
+
+    fn prepare(&mut self, snapshot: &Snapshot<'_, '_>) -> Result<(), Error> {
+        self.prepare_resources(snapshot, false)
+            .map_err(|(_, error)| error)
+    }
+
+    pub fn proof_scene<'a>(&'a mut self, snapshot: &Snapshot<'a, '_>) -> Result<PageScene<'a>, String> {
+        self.prepare_resources(snapshot, true).map_err(|(kind, error)| format!("{kind}: {error:?}"))?;
+        let paint = PagePaint::new(snapshot.session);
+        for layer in snapshot.display.layers.iter().filter(|layer| layer.opacity > 0.) {
+            if let Some(slot) = paint.media_slot(layer).map_err(|e| format!("hosted slot: {e:?}"))?
+                && !slot.source.is_empty()
+            {
+                return Err(format!("hosted slot {}", slot.source));
+            }
+        }
+        Ok(self.resources.scene(snapshot, Prepared::default()))
+    }
+
+    fn prepare_resources(
+        &mut self,
+        snapshot: &Snapshot<'_, '_>,
+        strict: bool,
+    ) -> Result<(), (String, Error)> {
+        if self.resources.text.revision() != Some(snapshot.into()) {
+            for layer in snapshot
+                .display
+                .layers
+                .iter()
+                .filter(|layer| layer.opacity > 0.)
+            {
+                let instance = snapshot
+                    .session
+                    .instances()
+                    .get(layer.instance as usize)
+                    .ok_or_else(|| ("text instance".into(), Error::Index))?;
+                let props = instance
+                    .properties
+                    .slice(snapshot.session.properties())
+                    .ok_or_else(|| ("text properties".into(), Error::Index))?;
+                if props.iter().any(|p| {
+                    matches!(p.key, 164 | 241 | 244 | 286)
+                        && !matches!(p.value, Value::Null | Value::Bool(false))
+                }) {
+                    return Err(("protected capture".into(), Error::Resource));
+                }
+            }
+            self.blocks.clear();
+            self.resources
+                .text
+                .prepare(snapshot, |request, output| {
+                    match desktop_rows::shape(&mut self.paragraphs, &request, output) {
+                        Ok(block) => self.blocks.push(block),
+                        Err(Error::Resource) if !strict => {
+                            if self.reported.insert("text rows".into()) {
+                                eprintln!("missing text rows in desktop page");
+                            }
+                        }
+                        Err(error) => return Err(error),
+                    }
+                    Ok(())
+                })
+                .map_err(|e| ("text rows".into(), e))?;
+        }
+        let mut missing = None;
         self.resources
             .images
             .prepare(snapshot, Affine::IDENTITY, |request| {
                 if request.name.is_empty() {
                     Ok(None)
                 } else {
-                    Err(Error::Resource)
+                    if strict {
+                        missing = Some(format!("picture {}", request.name));
+                        return Err(Error::Resource);
+                    }
+                    if !self.reported.contains(request.name.as_ref()) {
+                        self.reported.insert(request.name.to_string());
+                        eprintln!("missing picture {}", request.name);
+                    }
+                    Ok(None)
                 }
-            })?;
+            })
+            .map_err(|e| (missing.unwrap_or_else(|| "picture placement".into()), e))?;
         Ok(())
     }
 }
@@ -125,6 +166,8 @@ impl NativePage {
 pub(crate) struct DesktopPage {
     root: NativePage,
     children: Vec<(String, u64, NativePage)>,
+    empty: Vec<String>,
+    empty_used: usize,
     used: usize,
     revisions: HostedRevisions,
     presenter: Presenter,
@@ -136,17 +179,31 @@ impl DesktopPage {
     pub(crate) fn begin(&mut self) {
         self.pending = None;
         self.used = 0;
+        self.empty_used = 0;
     }
     pub(crate) fn child(&mut self, name: &str, handle: u64) -> bool {
         if name.is_empty()
             || name.len() > 4096
-            || handle == 0
-            || self.used >= 64
+            || self.used + self.empty_used >= 64
+            || self.empty[..self.empty_used]
+                .iter()
+                .any(|slot| slot == name)
             || self.children[..self.used]
                 .iter()
                 .any(|c| c.0 == name || c.1 == handle)
         {
             return false;
+        }
+        if handle == 0 {
+            if self.empty_used == self.empty.len() {
+                self.empty.push(name.to_owned());
+                self.last = None;
+            } else if self.empty[self.empty_used] != name {
+                self.empty[self.empty_used] = name.to_owned();
+                self.last = None;
+            }
+            self.empty_used += 1;
+            return true;
         }
         if self.used == self.children.len() {
             self.last = None;
@@ -161,6 +218,10 @@ impl DesktopPage {
     }
 
     pub(crate) fn draw(&mut self, handle: u64, surface: Surface) -> Result<(), Error> {
+        if self.empty.len() != self.empty_used {
+            self.last = None;
+            self.empty.truncate(self.empty_used);
+        }
         if self.children.len() != self.used {
             self.last = None;
             self.children.truncate(self.used);
@@ -186,11 +247,16 @@ impl DesktopPage {
                 if let Some(slot) = paint.media_slot(layer)? {
                     if let Some(index) = self.children.iter().position(|c| c.0 == slot.source) {
                         slots.push((layer.instance, index));
+                    } else if layer.opacity > 0.
+                        && !slot.source.is_empty()
+                        && !self.empty.iter().any(|s| s == slot.source.as_ref())
+                    {
+                        self.root.report_slot(&slot.source);
                     }
                 }
             }
             slots.sort_unstable();
-            borrow_children(&mut self.children, 0, &[], &mut |pages| {
+            borrow_children(&mut self.children, &self.empty, 0, &[], &mut |pages| {
                 let mut hosts = Vec::with_capacity(slots.len());
                 let mut stamps = Vec::with_capacity(slots.len());
                 for &(instance, index) in &slots {
@@ -312,6 +378,7 @@ type ChildFrame<'a> = (loom_render::runtime::RuntimeFrame<'a>, Revision);
 
 fn borrow_children(
     children: &mut [(String, u64, NativePage)],
+    empty: &[String],
     index: usize,
     previous: &[ChildFrame<'_>],
     draw: &mut dyn FnMut(&[ChildFrame<'_>]) -> Result<(), Error>,
@@ -320,12 +387,26 @@ fn borrow_children(
         return draw(previous);
     };
     loom_bridge::with_page_snapshot(*handle, |snapshot| {
+        let paint = PagePaint::new(snapshot.session);
+        for layer in snapshot
+            .display
+            .layers
+            .iter()
+            .filter(|layer| layer.opacity > 0.)
+        {
+            if let Some(slot) = paint.media_slot(layer)?
+                && !slot.source.is_empty()
+                && !empty.iter().any(|s| s == slot.source.as_ref())
+            {
+                page.report_slot(&slot.source);
+            }
+        }
         page.prepare(&snapshot)?;
         let scene: PageScene<'_> = page.resources.scene(&snapshot, Prepared::default());
         let mut frames = Vec::with_capacity(index + 1);
         frames.extend_from_slice(previous);
         frames.push((scene.frame(), scene.revision()));
-        borrow_children(rest, index + 1, &frames, draw)
+        borrow_children(rest, empty, index + 1, &frames, draw)
     })
     .ok_or(Error::Resource)?
 }

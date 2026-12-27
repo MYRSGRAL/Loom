@@ -445,11 +445,20 @@ impl Turn<'_, '_> {
                     args: args.clone(),
                     generation,
                 });
+                if let Some(host) = self.hosts.environment.as_deref().and_then(|e| e.source_host) {
+                    let name = self.doc.constants.string(self.doc.functions[call.function as usize])
+                        .ok_or(Error::InvalidReference)?;
+                    if let Some(value) = host.initial(name, self.values(), &args)? {
+                        let before = self.state.written.len();
+                        self.deliver(source.slot, value)?;
+                        delivered |= self.state.written.len() != before;
+                    }
+                }
                 let replies = if self
                     .hosts
                     .environment
                     .as_deref()
-                    .is_some_and(|e| e.synchronous_sources)
+                    .is_some_and(|e| e.synchronous_sources && e.source_host.is_none())
                 {
                     binding.replies
                 } else {

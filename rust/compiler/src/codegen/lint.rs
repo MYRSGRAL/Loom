@@ -161,6 +161,7 @@ pub(super) fn edit_distance(a: &str, b: &str) -> usize {
 }
 
 fn literal_color_token(m: &Modifier) -> Option<String> {
+    if m.args.len() != 1 { return None; }
     match m.args.first().map(|a| &a.value) {
         Some(ArgValue::Expr(Ast::EnumCase(s))) => Some(s.to_string()),
         Some(ArgValue::Expr(Ast::Literal(Value::String(s)))) => Some(s.to_string()),
@@ -239,8 +240,8 @@ impl Codegen<'_> {
         if loc.offset >= PRELUDE_BASE && imported.is_none() {
             return;
         }
-        let color_modifier = modifiers.iter().rev().find(|m| m.name == "color");
-        let background_modifier = modifiers.iter().rev().find(|m| m.name == "background");
+        let color_modifier = modifiers.iter().rev().find(|m| PropKey::named(&m.name) == Some(PropKey::Foreground));
+        let background_modifier = modifiers.iter().rev().find(|m| PropKey::named(&m.name) == Some(PropKey::Background));
         let ink = color_modifier.map_or(Some("accentText".to_owned()), literal_color_token);
         let fill = background_modifier.map_or(Some("accent".to_owned()), literal_color_token);
         let (Some(color), Some(background)) = (ink, fill) else { return };

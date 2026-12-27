@@ -134,10 +134,19 @@ impl<'a> ChartSource<'a> {
     }
 }
 
+#[derive(Debug, PartialEq)]
+pub enum ChartStage {
+    Plot,
+    Skeleton,
+    Error(String),
+}
+
 pub struct ChartSelection {
     pub range: loom_charts::Span,
     pub visible: Vec<bool>,
     pub dual_axis: bool,
+    pub header: bool,
+    pub stage: ChartStage,
 }
 
 impl ChartSource<'_> {
@@ -153,11 +162,25 @@ impl ChartSource<'_> {
         }
         let mut minimum = 0.05;
         let mut dual_axis = false;
+        let mut header = true;
+        let mut error = "";
+        let mut loading = false;
         for options in options.into_iter().rev() {
             if let Some(value) = named(self.values, options, "minRange")?
                 && let Some(n) = self.values.double(value).filter(|n| n.is_finite())
             {
                 minimum = n.clamp(0.005, 1.);
+            }
+            if let Some(value) = named(self.values, options, "error")?
+                && let Some(message) = text(self.values, value)?
+            {
+                error = message;
+            }
+            if let Some(value) = named(self.values, options, "header")? {
+                header = self.values.truth(value)?;
+            }
+            if let Some(value) = named(self.values, options, "loading")? {
+                loading = self.values.truth(value)?;
             }
             if let Some(value) = named(self.values, options, "dualAxis")? {
                 dual_axis = self.values.truth(value)?;
@@ -219,6 +242,14 @@ impl ChartSource<'_> {
             range,
             visible,
             dual_axis,
+            header,
+            stage: if !error.is_empty() {
+                ChartStage::Error(error.to_owned())
+            } else if loading {
+                ChartStage::Skeleton
+            } else {
+                ChartStage::Plot
+            },
         })
     }
 }
@@ -242,5 +273,89 @@ impl ChartSelection {
         selected: Option<usize>,
     ) -> Vec<loom_charts::PieSlice> {
         loom_charts::pie_slices(data, &self.visible, weights, self.range, selected)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ChartMark<'a> {
+    Series(loom_charts::SeriesPath<'a>),
+    Pie(loom_charts::PieSlice),
+}
+
+#[derive(Default)]
+pub struct ChartPlot {
+    layout: loom_charts::PlotLayout,
+    weights: Vec<f64>,
+}
+
+impl ChartPlot {
+    pub fn draw(
+        &mut self,
+        data: &ChartData,
+        kind: ChartKind,
+        selection: &ChartSelection,
+        bounds: crate::model::Frame,
+        scale: f64,
+        mut emit: impl FnMut(crate::model::Frame, ChartMark<'_>),
+    ) -> std::result::Result<(), loom_charts::Error> {
+        use loom_charts::{PlotInput, Size, align_scales, vertical_scale};
+        if selection.stage != ChartStage::Plot || data.is_empty() {
+            return Ok(());
+        }
+        if !scale.is_finite()
+            || scale <= 0.
+            || ![bounds.x, bounds.y, bounds.width, bounds.height]
+                .into_iter()
+                .all(f64::is_finite)
+        {
+            return Err(loom_charts::Error::OutOfRange);
+        }
+        let top = if selection.header { 40. } else { 12. };
+        let frame = crate::model::Frame {
+            x: bounds.x + 16.,
+            y: bounds.y + top,
+            width: (bounds.width - 32.).max(1.),
+            height: (bounds.height - top - 35.).max(1.),
+        };
+        if kind == ChartKind::Pie {
+            for slice in selection.pie(data, None, None) {
+                emit(frame, ChartMark::Pie(slice));
+            }
+            return Ok(());
+        }
+        self.weights.clear();
+        self.weights
+            .extend(selection.visible.iter().map(|&shown| f64::from(shown)));
+        let (left, right) = selection.y_range(data, kind, Some(&self.weights))?;
+        let left = vertical_scale(left, frame.height, kind == ChartKind::Percent);
+        let (left, right) = match right {
+            Some(r) => {
+                let (l, r) = align_scales(
+                    left,
+                    vertical_scale(r, frame.height, false),
+                    selection.visible.first().copied().unwrap_or(true),
+                    selection.visible.get(1).copied().unwrap_or(true),
+                );
+                (l, Some(r.range()))
+            }
+            None => (left, None),
+        };
+        let input = PlotInput {
+            data,
+            kind,
+            size: Size {
+                width: frame.width,
+                height: frame.height,
+            },
+            scale,
+            range: selection.range,
+            left: left.range(),
+            right,
+            weights: &self.weights,
+            hovered: None,
+            preview: false,
+        };
+        self.layout
+            .paths(&input, |path| emit(frame, ChartMark::Series(path)))
     }
 }

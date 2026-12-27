@@ -96,6 +96,8 @@ impl Translations {
 pub struct Environment<'a> {
     pub(crate) palette: HashMap<String, crate::display::Rgba>,
     integers: Option<&'a LocaleInteger>,
+    pub(crate) source_host: Option<&'a dyn crate::host::SourceHost>,
+    pub(crate) millisecond_clock: bool,
     pub(crate) synchronous_sources: bool,
     pub(crate) library_host: Option<std::sync::Arc<dyn crate::host::LibraryHost>>,
     pub(crate) forms: Option<std::sync::Arc<Forms>>,
@@ -206,6 +208,16 @@ impl<'a> Environment<'a> {
         self.provider
             .as_ref()
             .is_some_and(|(_, mask)| mask[(op / 64) as usize] & (1u64 << (op % 64)) != 0)
+    }
+
+    pub fn with_source_host(mut self, host: &'a dyn crate::host::SourceHost) -> Self {
+        self.source_host = Some(host);
+        self
+    }
+
+    pub fn with_millisecond_clock(mut self) -> Self {
+        self.millisecond_clock = true;
+        self
     }
 
     pub fn with_synchronous_sources(mut self) -> Self {

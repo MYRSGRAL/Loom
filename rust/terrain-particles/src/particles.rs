@@ -498,7 +498,9 @@ impl System {
             values.iter().all(|value| range.contains(value))
         };
         if !values.into_iter().all(valid_coordinates)
-            || !within(&area[..3], 0.1..=200.0)
+            || xyz(area)
+                .into_iter()
+                .any(|axis| axis != 0.0 && !(0.1..=200.0).contains(&axis))
             || !within(&life[..2], 0.02..=60.0)
             || !within(&life[2..], 0.0..=120.0)
             || !within(&size[..1], 0.005..=5.0)
@@ -1264,6 +1266,82 @@ mod tests {
         step(&systems, &frame, None, &mut cards)?;
         assert_eq!(cards.len(), 1);
         assert!(cards[0].centre[1] < 1.0 && cards[0].is_narrow);
+        Ok(())
+    }
+
+    #[test]
+    fn a_flat_gpu_emitter_preserves_seeded_bounce_and_splash_order() -> Result<(), Error> {
+        let mut values = [
+            [0.0, 1.0, 0.0, 0.0],
+            [2.0, 0.0, 2.0, 0.0],
+            [0.0, -2.0, 0.0, 0.0],
+            [0.0, -2.0, 0.0, 0.0],
+            [0.0; 4],
+            [2.0; 4],
+            [0.12, 0.12, 0.0, 0.0],
+            [1.0; 4],
+            [1.0, 1.0, 1.0, 0.5],
+            [0.0, 0.0, 0.12, 1.0],
+            [-12.0, -12.0, 0.5, 1.0],
+            [0.0; 4],
+        ];
+        let glyphs = pack_glyphs(b"abcdefghijklmnop");
+        let splashes = pack_glyphs(b"RSTUVWXYZ");
+        let counts = [16, 8, 3 | (9 << 8), 7];
+        let system = System::from_gpu(values, glyphs, splashes, counts)?;
+        for axis in [-0.1, 0.05, 200.01, f32::NAN, f32::INFINITY] {
+            values[1][1] = axis;
+            assert!(matches!(
+                System::from_gpu(values, glyphs, splashes, counts),
+                Err(Error::InvalidData)
+            ));
+        }
+        for axis in [0.1, 200.0] {
+            values[1][1] = axis;
+            assert!(System::from_gpu(values, glyphs, splashes, counts).is_ok());
+        }
+        let systems = [system];
+        let heights = [0.0; HEIGHT_COUNT];
+        let frame = Frame {
+            time: 4096.25,
+            eye: [0.0, 0.0, 3.0],
+            ..Frame::default()
+        };
+        let batch = Batch::new(&systems, &frame, Some(&heights))?;
+        let sample = batch.state(3)?;
+        assert_eq!(sample.hash, 0xca5c_ec65);
+        assert_eq!(
+            [
+                sample.age,
+                sample.start[0],
+                sample.start[1],
+                sample.start[2]
+            ]
+            .map(f32::to_bits),
+            [0x3f19_5d42, 0xbf04_c0da, 0x3f80_0000, 0xbea1_b1a8]
+        );
+        let mut cards = Vec::new();
+        for (index, expected) in [
+            b"".as_slice(),
+            b"e",
+            b"",
+            b"oWZV",
+            b"YUX",
+            b"j",
+            b"TTT",
+            b"c",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            batch.step_range(index..index + 1, &mut cards)?;
+            assert!(
+                cards
+                    .iter()
+                    .map(|card| card.code)
+                    .eq(expected.iter().copied())
+            );
+        }
         Ok(())
     }
 

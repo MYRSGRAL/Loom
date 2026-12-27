@@ -5,7 +5,7 @@ use loom_render::{
     Frame,
     geometry::Affine,
     picture::PictureBitmap,
-    picture_layer::{CornerClip, PictureLayer},
+    picture_layer::{Cap, CornerClip, Element, Gradient, Join, Pen, PictureLayer, Spread},
 };
 use std::sync::Mutex;
 
@@ -90,6 +90,155 @@ fn change(id: u64, work: impl FnOnce(&mut Vec<PictureLayer>) -> Option<()>) -> b
     })
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct Pixel {
+    pub blue: f32,
+    pub green: f32,
+    pub red: f32,
+    pub alpha: f32,
+}
+impl Pixel {
+    fn channels(self) -> [f32; 4] {
+        [self.blue, self.green, self.red, self.alpha]
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct GradientLine {
+    kind: u32,
+    start_x: f64,
+    start_y: f64,
+    end_x: f64,
+    end_y: f64,
+}
+
+pub(crate) fn gradient(
+    id: u64,
+    transform: Transform,
+    clip: Corners,
+    line: GradientLine,
+    colors: &[f32],
+    places: &[f64],
+) -> bool {
+    let (colors, rest) = colors.as_chunks::<4>();
+    if !rest.is_empty() {
+        return false;
+    }
+    change(id, |stack| {
+        let gradient = Gradient {
+            spread: match line.kind {
+                0 => Spread::Axial,
+                1 => Spread::Radial,
+                2 => Spread::Conic,
+                _ => return None,
+            },
+            size: [clip.frame.width, clip.frame.height],
+            start: [line.start_x, line.start_y],
+            end: [line.end_x, line.end_y],
+            colors,
+            places: Some(places),
+        };
+        stack
+            .last_mut()?
+            .draw_gradient(&gradient, clip.clip()?, transform.into())
+            .ok()
+    })
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct PathStyle {
+    fill: Pixel,
+    stroke: Pixel,
+    width: f64,
+    miter: f64,
+    start: f64,
+    end: f64,
+    cap: u32,
+    join: u32,
+    even_odd: bool,
+}
+
+fn elements(mut numbers: &[f64]) -> Option<Vec<Element>> {
+    fn point(numbers: &mut &[f64]) -> Option<[f64; 2]> {
+        let (pair, tail) = numbers.split_first_chunk::<2>()?;
+        *numbers = tail;
+        pair.iter().all(|n| n.is_finite()).then_some(*pair)
+    }
+    let mut path = Vec::new();
+    while let Some((&tag, rest)) = numbers.split_first() {
+        numbers = rest;
+        path.push(match tag {
+            0. => Element::Move(point(&mut numbers)?),
+            1. => Element::Line(point(&mut numbers)?),
+            2. => Element::Curve(
+                point(&mut numbers)?,
+                point(&mut numbers)?,
+                point(&mut numbers)?,
+            ),
+            3. => Element::Close,
+            _ => return None,
+        });
+    }
+    Some(path)
+}
+
+pub(crate) fn path(id: u64, transform: Transform, style: PathStyle, numbers: &[f64]) -> bool {
+    change(id, |stack| {
+        let pen = Pen {
+            width: style.width,
+            miter_limit: style.miter,
+            cap: match style.cap {
+                0 => Cap::Butt,
+                1 => Cap::Round,
+                2 => Cap::Square,
+                _ => return None,
+            },
+            join: match style.join {
+                0 => Join::Miter,
+                1 => Join::Round,
+                2 => Join::Bevel,
+                _ => return None,
+            },
+        };
+        stack
+            .last_mut()?
+            .draw_path(
+                &elements(numbers)?,
+                transform.into(),
+                style.fill.channels(),
+                style.even_odd,
+                style.stroke.channels(),
+                &pen,
+                style.start..style.end,
+            )
+            .ok()
+    })
+}
+
+pub(crate) fn fill(
+    id: u64,
+    transform: Transform,
+    outer: Corners,
+    hole: bool,
+    inner: Corners,
+    color: Pixel,
+) -> bool {
+    change(id, |stack| {
+        stack
+            .last_mut()?
+            .fill_round(
+                outer.clip()?,
+                if hole { Some(inner.clip()?) } else { None },
+                transform.into(),
+                color.channels(),
+            )
+            .ok()
+    })
+}
+
 pub(crate) fn image(
     id: u64,
     bitmap: u64,
@@ -99,6 +248,32 @@ pub(crate) fn image(
     tint: u32,
     clip: Corners,
 ) -> bool {
+    let [r, g, b, a] = tint.to_be_bytes().map(|v| f32::from(v) / 255.);
+    image_color(
+        id,
+        bitmap,
+        frame,
+        transform,
+        flags,
+        Pixel {
+            blue: b * a,
+            green: g * a,
+            red: r * a,
+            alpha: a,
+        },
+        clip,
+    )
+}
+
+pub(crate) fn image_color(
+    id: u64,
+    bitmap: u64,
+    frame: Rect,
+    transform: Transform,
+    flags: u32,
+    tint: Pixel,
+    clip: Corners,
+) -> bool {
     change(id, |stack| {
         if flags & !7 != 0 {
             return None;
@@ -106,12 +281,12 @@ pub(crate) fn image(
         let image = find::<PictureBitmap>(bitmap)?;
         stack
             .last_mut()?
-            .draw_image(
+            .draw_tinted(
                 &image,
                 frame.into(),
                 transform.into(),
                 flags & 1 != 0,
-                (flags & 2 != 0).then_some(tint),
+                (flags & 2 != 0).then(|| tint.channels()),
                 if flags & 4 != 0 {
                     Some(clip.clip()?)
                 } else {
@@ -145,6 +320,7 @@ pub(crate) fn group(id: u64, operation: u32, opacity: f32) -> bool {
             match operation {
                 1 => parent.composite(top, opacity).ok()?,
                 2 => parent.keep_alpha(top).ok()?,
+                3 => parent.cross(top, opacity).ok()?,
                 _ => return None,
             }
             stack.pop();

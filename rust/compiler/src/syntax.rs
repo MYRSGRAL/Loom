@@ -82,7 +82,7 @@ pub enum Stmt {
     Toggle(String, Location),
     Append(String, Expr, Location),
     Remove(String, Expr, Location),
-    SetField(String, Expr, String, Expr, Location),
+    SetField(String, Option<Expr>, String, Expr, Location),
     SetIndex(String, Expr, Expr, Location),
     Emit(String, Vec<Expr>, Location),
     Animate(f64, Vec<Stmt>),

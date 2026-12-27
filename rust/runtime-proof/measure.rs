@@ -81,7 +81,7 @@ pub(super) fn run(bytes: &[u8], header: &[u8], facts: &Resources) -> Result<()> 
         let start = Instant::now();
         let doc = decode(bytes, DecodeProfile::Bundled).map_err(error)?;
         let session =
-            Session::open_with_environment(doc, Trust::App, initial, &[], facts.environment()?)
+            Session::open_with_environment(doc, Trust::App, initial, &[], facts.environment(&[])?)
                 .map_err(error)?;
         held = Some(Page::open(session, surface, &mut Cells).map_err(error)?);
         elapsed = start.elapsed().as_nanos();
