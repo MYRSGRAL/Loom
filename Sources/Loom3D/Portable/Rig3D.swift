@@ -253,6 +253,7 @@ final class CharacterRig3D {
 
     private(set) var spec: RigSpec
     private var boundAsset: ObjectIdentifier?
+    private weak var playbackPlayer: AnimationPlayer3D?
     private var object: LoomBridgeObject?
     private var springSources: [Int] = []
     private(set) var legs: [Leg] = []
@@ -419,7 +420,7 @@ final class CharacterRig3D {
     }
 
     func releaseLocomotion(speed: Float?, player: AnimationPlayer3D) {
-        guard let object, boundAsset == ObjectIdentifier(player.asset) else { return }
+        guard let object, playbackPlayer === player else { return }
         let playback = withExtendedLifetime(object) { loom_rig_release_locomotion(object.id, .init(speed)) }
         updatePlayback(playback, player: player)
     }
@@ -443,6 +444,7 @@ final class CharacterRig3D {
         yawOffset = output.yaw_offset
         leanRoll = output.lean_roll
         leanPitch = output.lean_pitch
+        if output.playback.changed != 0 { playbackPlayer = player }
         updatePlayback(output.playback, player: player)
     }
 

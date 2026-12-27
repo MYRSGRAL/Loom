@@ -250,6 +250,22 @@ final class RigPoseTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(rig.chains.first).spec.damping, 0.4)
     }
 
+    func testReleaseBeforePendingRebindRestoresOnlyThePlayerThatWasPaused() throws {
+        let asset = try fixtureAsset()
+        let player = AnimationPlayer3D(asset: asset)
+        let replacement = AnimationPlayer3D(asset: asset)
+        let rig = CharacterRig3D(spec: RigSpec(locomotion: .init(walk: "walk")))
+        rig.step(node: .init(instance: M3D.identity, position: .zero), player: player, dt: 1 / 60, docClip: nil)
+        XCTAssertEqual(player.speed, 0)
+
+        rig.update(spec: RigSpec(locomotion: .init(walk: "run")))
+        replacement.setSpeed(2.5)
+        rig.releaseLocomotion(speed: nil, player: replacement)
+        XCTAssertEqual(replacement.speed, 2.5)
+        rig.releaseLocomotion(speed: nil, player: player)
+        XCTAssertEqual(player.speed, 1)
+    }
+
     func testRejectedRigRebindKeepsMotionHistoryWithoutManagingTheNewPlayer() throws {
         let player = AnimationPlayer3D(asset: try fixtureAsset())
         let nextPlayer = AnimationPlayer3D(asset: try fixtureAsset())
