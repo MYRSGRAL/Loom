@@ -6,29 +6,29 @@ use loom_runtime::{
     values::Values,
 };
 
-struct Writer(Vec<u8>);
+pub(super) struct Writer(pub(super) Vec<u8>);
 
 impl Writer {
-    fn put(&mut self, data: &[u8]) -> Option<()> {
+    pub(super) fn put(&mut self, data: &[u8]) -> Option<()> {
         if self.0.len().checked_add(data.len())? > 32 << 20 {
             return None;
         }
         self.0.extend_from_slice(data);
         Some(())
     }
-    fn byte(&mut self, n: u8) -> Option<()> {
+    pub(super) fn byte(&mut self, n: u8) -> Option<()> {
         self.put(&[n])
     }
-    fn u32(&mut self, n: u32) -> Option<()> {
+    pub(super) fn u32(&mut self, n: u32) -> Option<()> {
         self.put(&n.to_le_bytes())
     }
     fn u64(&mut self, n: u64) -> Option<()> {
         self.put(&n.to_le_bytes())
     }
-    fn count(&mut self, n: usize) -> Option<()> {
+    pub(super) fn count(&mut self, n: usize) -> Option<()> {
         self.u32(n.try_into().ok()?)
     }
-    fn floats(&mut self, values: &[f64]) -> Option<()> {
+    pub(super) fn floats(&mut self, values: &[f64]) -> Option<()> {
         for &n in values {
             self.put(&n.to_le_bytes())?;
         }
@@ -41,11 +41,11 @@ impl Writer {
         self.count(data.len())?;
         self.put(data)
     }
-    fn string(&mut self, s: &str) -> Option<()> {
+    pub(super) fn string(&mut self, s: &str) -> Option<()> {
         self.blob(s.as_bytes())
     }
 
-    fn value(&mut self, values: Values<'_>, value: Value, depth: usize) -> Option<()> {
+    pub(super) fn value(&mut self, values: Values<'_>, value: Value, depth: usize) -> Option<()> {
         if depth > 64 {
             return None;
         }

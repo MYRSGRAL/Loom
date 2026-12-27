@@ -1,10 +1,31 @@
 use crate::model::{PropertyValue, SlotId};
 
+pub(crate) enum Reads {
+    One(SlotId),
+    Other(Box<[SlotId]>),
+}
+
+impl Reads {
+    fn new(slots: &[SlotId]) -> Self {
+        match slots {
+            &[slot] => Self::One(slot),
+            slots => Self::Other(slots.into()),
+        }
+    }
+
+    fn slots(&self) -> &[SlotId] {
+        match self {
+            Self::One(slot) => std::slice::from_ref(slot),
+            Self::Other(slots) => slots,
+        }
+    }
+}
+
 pub(crate) struct Consumer {
     pub instance: u32,
     pub property: usize,
     pub source: PropertyValue,
-    pub reads: Vec<SlotId>,
+    reads: Reads,
 }
 
 #[derive(Default)]
@@ -27,15 +48,31 @@ impl Dependencies {
     }
 
     pub(crate) fn follow(&mut self, to: impl Fn(u32, usize) -> Option<(u32, usize)>) {
+        if self.consumers.is_empty() {
+            return;
+        }
+        let mut prev = 0;
+        let mut sorted = true;
         self.consumers.retain_mut(|consumer| {
             let to = to(consumer.instance, consumer.property);
-            (consumer.instance, consumer.property) = to.unwrap_or_default();
-            to.is_some()
+            if let Some((instance, property)) = to {
+                if property < prev {
+                    sorted = false;
+                }
+                prev = property;
+                consumer.instance = instance;
+                consumer.property = property;
+                true
+            } else {
+                false
+            }
         });
-        self.consumers.sort_by_key(|consumer| consumer.property);
+        if !sorted {
+            self.consumers.sort_by_key(|consumer| consumer.property);
+        }
         self.by_slot.iter_mut().for_each(Vec::clear);
         for (index, consumer) in self.consumers.iter().enumerate() {
-            for slot in &consumer.reads {
+            for slot in consumer.reads.slots() {
                 self.by_slot[slot.0 as usize].push(index);
             }
         }
@@ -83,7 +120,7 @@ impl Dependencies {
             instance,
             property,
             source,
-            reads: reads.to_vec(),
+            reads: Reads::new(reads),
         });
     }
     pub(crate) fn affected(&self, slot: SlotId) -> &[usize] {
@@ -95,13 +132,15 @@ impl Dependencies {
     pub(crate) fn consumer(&self, id: usize) -> &Consumer {
         &self.consumers[id]
     }
-    pub(crate) fn replace(&mut self, id: usize, mut reads: Vec<SlotId>) {
+    pub(crate) fn updated_reads(&self, id: usize, reads: &mut Vec<SlotId>) -> Option<Reads> {
         reads.sort_unstable_by_key(|s| s.0);
         reads.dedup();
-        let old = &mut self.consumers[id].reads;
-        if *old == reads {
-            return;
-        }
+        (self.consumers[id].reads.slots() != reads.as_slice()).then(|| Reads::new(reads))
+    }
+
+    pub(crate) fn replace(&mut self, id: usize, updated: Reads) {
+        let old = self.consumers[id].reads.slots();
+        let reads = updated.slots();
         for s in old.iter().filter(|s| !reads.contains(s)) {
             self.by_slot[s.0 as usize].retain(|&c| c != id);
         }
@@ -112,6 +151,6 @@ impl Dependencies {
             }
             self.by_slot[s].push(id);
         }
-        *old = reads;
+        self.consumers[id].reads = updated;
     }
 }

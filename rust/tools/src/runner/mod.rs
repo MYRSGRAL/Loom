@@ -186,8 +186,9 @@ fn run_file(
         lints: false,
         pixels: false,
     };
+    let resource = |name: &str| files::text_resource(&screen, name);
     let compile = |source: &str| {
-        loom_compiler::compile_with_source_map(source, &options, None, false)
+        loom_compiler::compile_with_source_map(source, &options, Some(&resource), false)
             .map(|(compiled, _)| compiled)
     };
     let mut result = compile(text);

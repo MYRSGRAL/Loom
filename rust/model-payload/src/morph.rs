@@ -1,9 +1,9 @@
 use std::collections::HashSet;
 
 use super::{
-    Error, Limits, Mesh, Reader, Words,
+    Error, Mesh, Reader, SignedLimits, Words,
     animation::{clip_key, valid_name, valid_times},
-    consume,
+    consume, exceeds,
 };
 use Error::{LimitExceeded, Malformed};
 
@@ -71,10 +71,10 @@ pub(super) fn targets<'a>(
 pub(super) fn clips<'a>(
     reader: &mut Reader<'a>,
     meshes: &[Mesh<'a>],
-    limits: Limits,
+    limits: SignedLimits,
 ) -> Result<Vec<MorphClip<'a>>, Error> {
     let count = reader.word()? as usize;
-    if count > limits.clips {
+    if exceeds(count, limits.clips) {
         return Err(LimitExceeded);
     }
     let mut clips = Vec::new();
@@ -90,7 +90,7 @@ pub(super) fn clips<'a>(
             let mesh = reader.word()?;
             let keys = reader.word()? as usize;
             let targets = meshes.get(mesh as usize).ok_or(Malformed)?.targets.len();
-            if keys > limits.keys_per_track {
+            if exceeds(keys, limits.keys_per_track) {
                 return Err(LimitExceeded);
             }
             if targets == 0 {
@@ -118,7 +118,7 @@ pub(super) fn clips<'a>(
 pub(super) fn validate(
     clips: &[MorphClip<'_>],
     meshes: &[Mesh<'_>],
-    mut limits: Limits,
+    mut limits: SignedLimits,
 ) -> Result<(), Error> {
     let mut words_left = limits.payload_bytes / 4;
     for mesh in meshes {

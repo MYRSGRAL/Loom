@@ -8,3 +8,4 @@ publish = false
 
 [dependencies]
 loom-runtime = { path = "../runtime" }
+loom-pixels = { path = "../pixels" }

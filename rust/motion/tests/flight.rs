@@ -450,3 +450,16 @@ fn testModalSampleCoverageAndAnchoredContent() {
     let first = live.converted_frame(&m, 0., |_| p(900., 900.));
     assert_eq!(first.background_opacity, 1.);
 }
+
+#[test]
+fn fractional_coordinates_keep_the_native_midpoint_and_covered_extent() {
+    let origin = f64::from_bits(0x407360ea5ae26cf0);
+    let height = f64::from_bits(0x405d5e2068f3c57b);
+    let frame = Rect::new(10., origin, 0.3, height);
+    let halfway = if cfg!(target_vendor = "apple") { 0x40770cae6800e59f } else { 0x40770cae6800e5a0 };
+    assert_eq!(frame.mid_y().to_bits(), halfway);
+    let landing = Landing::new(frame, Rect::new(0., 0., 2048., 2048.));
+    let area =
+        if cfg!(target_vendor = "apple") { ((10. + 0.3) - 10.) * ((origin + height) - origin) } else { 0.3 * height };
+    assert_eq!(landing.area.to_bits(), area.to_bits());
+}

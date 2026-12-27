@@ -231,6 +231,7 @@ struct FrameState {
 
 pub struct Session<'a> {
     has_appearance: bool,
+    appeared: Option<(u64, u64, usize, usize)>,
     compact_at: usize,
     projecting: bool,
     environment_revision: u64,
@@ -983,6 +984,7 @@ impl<'a> Session<'a> {
                 .properties
                 .iter()
                 .any(|p| matches!(p.key, 267 | 268)),
+            appeared: None,
             compact_at: frame.arena.compaction_threshold(),
             projecting: false,
             environment_revision: 1,
@@ -1038,6 +1040,14 @@ impl<'a> Session<'a> {
         }));
         self.frame.arena.rewind(mark);
         result.unwrap_or(Err(Error::PageFault))
+    }
+
+    pub fn trust(&self) -> Trust {
+        self.trust
+    }
+
+    pub fn vector(&self, picture: u32) -> Option<&crate::document::Picture<'a>> {
+        self.document.vectors().get(picture as usize)
     }
 
     pub fn document(&self) -> &Document<'a> {
@@ -1144,7 +1154,8 @@ impl<'a> Session<'a> {
                     rebuild = true;
                     return Ok(None);
                 }
-                patches.push((id, property, value, turn.state.reads.clone()));
+                let reads = turn.state.dependencies.updated_reads(id, &mut turn.state.reads);
+                patches.push((id, property, value, reads));
                 if turn.state.instances[owner as usize].kind == 28 && value != prior.value {
                     if local_update.is_some() {
                         rebuild = true;
@@ -1180,7 +1191,9 @@ impl<'a> Session<'a> {
                         changed.push(self.frame.dependencies.consumer(id).instance);
                     }
                     self.frame.properties[property].value = value;
-                    self.frame.dependencies.replace(id, reads);
+                    if let Some(reads) = reads {
+                        self.frame.dependencies.replace(id, reads);
+                    }
                 }
                 changed.sort_unstable();
                 changed.dedup();

@@ -77,6 +77,20 @@ impl Measured<'_> {
             natural,
         )
     }
+    pub fn paint(
+        &self,
+        request: &loom_render::page_text::TextRequest<'_>,
+        output: &mut loom_render::page_text::TextOutput<'_>,
+    ) -> Result<(), Error> {
+        let origin = request.origin(self.flow.size().1);
+        for line in self
+            .flow
+            .place(alignment(request.alignment), request.natural)
+        {
+            output.line(TextLine::placed(self.block.handle(), line, origin)?)?;
+        }
+        Ok(())
+    }
     pub fn bands(
         &self,
         origin: [f64; 2],

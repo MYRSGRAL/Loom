@@ -709,6 +709,15 @@ VStack {
         expected.iter().enumerate().map(|(index, text)| (index as i32, text.to_string())).collect::<Vec<_>>()
     );
     assert_eq!(compiled.document.nodes.len(), 5);
+    let symbols = compiled.symbols.unwrap();
+    assert_eq!(symbols.calls.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Badge", "Title"]);
+    assert_eq!(symbols.calls[0].site.file.as_deref(), Some("screen.loom"));
+    assert_eq!(symbols.calls[0].site.line, 5);
+    assert_eq!(symbols.node_sites[&0].file.as_deref(), Some("./parts.loom"));
+    assert_eq!(symbols.node_sites[&0].line, 1);
+    assert_eq!(symbols.node_sites[&1].line, 2);
+    assert_eq!(symbols.node_sites.len(), 4);
+    assert_eq!(symbols.node_calls.into_iter().collect::<Vec<_>>(), [(0, 0), (1, 1)]);
 }
 
 #[test]
@@ -739,4 +748,43 @@ VStack { Text(str(double(n))) }"#;
     assert_eq!(functions["half"], DocumentFunction::Pure { index: 1, arity: 1 });
     assert_eq!(functions["unused"], DocumentFunction::Pure { index: 2, arity: 1 });
     assert_eq!(functions["change"], DocumentFunction::Action { asynchronous: false });
+}
+
+#[test]
+fn repeated_components_keep_the_call_chain_for_each_copy() {
+    use loom_compiler::{Trust, compile_with_source_map};
+    let libraries = Libraries::standard();
+    let options = Options {
+        trust: Trust::App,
+        prelude: None,
+        libraries: &libraries,
+        resolver: None,
+        source_id: Some("screen.loom"),
+        lints: true,
+        pixels: false,
+    };
+    let source = r#"component Title(text) { Text(text) }
+component Card(title) {
+  VStack { Title(title) Text("b") Text("c") Text("d") }
+}
+VStack {
+  Card("a").padding(3)
+  Card("a")
+}"#;
+    let (built, map) = compile_with_source_map(source, &options, None, false).unwrap();
+    let (checked, checked_map) = compile_with_source_map(source, &options, None, true).unwrap();
+    assert_eq!(checked.document.encoded().unwrap(), built.document.encoded().unwrap());
+    assert_eq!(checked.symbols, built.symbols);
+    assert_eq!(checked_map, map);
+    let symbols = built.symbols.unwrap();
+    assert_eq!(built.document.nodes.len(), 11);
+    assert_eq!(built.document.encoded().unwrap(), compile(source, &options).unwrap().document.encoded().unwrap());
+    for (node, line) in [(0, 6), (5, 7)] {
+        let title = &symbols.calls[symbols.node_calls[&node] as usize];
+        assert_eq!((title.name.as_str(), title.site.line), ("Title", 3));
+        let card = &symbols.calls[title.parent.unwrap() as usize];
+        assert_eq!((card.name.as_str(), card.site.line), ("Card", line));
+        assert_eq!(symbols.node_sites[&node].line, 1);
+        assert_eq!(map[&node], map[&0]);
+    }
 }

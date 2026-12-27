@@ -17,23 +17,50 @@ pub use surface::Surface;
 use Error::{Empty, LimitExceeded, Malformed};
 
 #[derive(Clone, Copy, Debug)]
-pub struct Limits {
-    pub file_bytes: usize,
-    pub meshes: usize,
-    pub materials: usize,
-    pub textures: usize,
-    pub vertices: usize,
-    pub triangles: usize,
-    pub texture_dimension: usize,
-    pub texture_bytes: usize,
-    pub payload_bytes: usize,
-    pub joints: usize,
-    pub clips: usize,
-    pub keys_per_track: usize,
-    pub total_keys: usize,
-    pub events: usize,
-    pub name_bytes: usize,
+pub struct ModelLimits<N> {
+    pub file_bytes: N,
+    pub meshes: N,
+    pub materials: N,
+    pub textures: N,
+    pub vertices: N,
+    pub triangles: N,
+    pub texture_dimension: N,
+    pub texture_bytes: N,
+    pub payload_bytes: N,
+    pub joints: N,
+    pub clips: N,
+    pub keys_per_track: N,
+    pub total_keys: N,
+    pub events: N,
+    pub name_bytes: N,
     pub duration: f32,
+}
+
+pub type Limits = ModelLimits<usize>;
+pub type SignedLimits = ModelLimits<i64>;
+
+impl From<Limits> for SignedLimits {
+    fn from(value: Limits) -> Self {
+        let signed = |n| i64::try_from(n).unwrap_or(i64::MAX);
+        Self {
+            file_bytes: signed(value.file_bytes),
+            meshes: signed(value.meshes),
+            materials: signed(value.materials),
+            textures: signed(value.textures),
+            vertices: signed(value.vertices),
+            triangles: signed(value.triangles),
+            texture_dimension: signed(value.texture_dimension),
+            texture_bytes: signed(value.texture_bytes),
+            payload_bytes: signed(value.payload_bytes),
+            joints: signed(value.joints),
+            clips: signed(value.clips),
+            keys_per_track: signed(value.keys_per_track),
+            total_keys: signed(value.total_keys),
+            events: signed(value.events),
+            name_bytes: signed(value.name_bytes),
+            duration: value.duration,
+        }
+    }
 }
 
 impl Limits {
@@ -97,6 +124,10 @@ impl Limits {
 pub struct Words<'a>(&'a [[u8; 4]]);
 
 impl<'a> Words<'a> {
+    pub fn little_endian_bytes(self) -> &'a [u8] {
+        self.0.as_flattened()
+    }
+
     pub fn integers(self) -> impl ExactSizeIterator<Item = u32> + 'a {
         self.0.iter().copied().map(u32::from_le_bytes)
     }
@@ -351,9 +382,9 @@ impl<'a> Reader<'a> {
         self.0 = rest;
         Ok(prefix)
     }
-    fn name(&mut self, limits: Limits) -> Result<&'a str, Error> {
+    fn name(&mut self, limits: SignedLimits) -> Result<&'a str, Error> {
         let size = self.word()? as usize;
-        if size > limits.name_bytes {
+        if exceeds(size, limits.name_bytes) {
             return Err(LimitExceeded);
         }
         let bytes = self.take(size)?;
@@ -382,8 +413,16 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn consume(budget: &mut usize, count: usize) -> Result<(), Error> {
-    *budget = budget.checked_sub(count).ok_or(LimitExceeded)?;
+fn exceeds(count: usize, limit: i64) -> bool {
+    i64::try_from(count).map_or(true, |count| count > limit)
+}
+
+fn consume(budget: &mut i64, count: usize) -> Result<(), Error> {
+    let count = i64::try_from(count).map_err(|_| LimitExceeded)?;
+    if count > *budget {
+        return Err(LimitExceeded);
+    }
+    *budget -= count;
     Ok(())
 }
 
@@ -391,8 +430,15 @@ fn valid_index(index: i32, count: usize) -> bool {
     index == -1 || usize::try_from(index).is_ok_and(|i| i < count)
 }
 
-pub fn decode(input: &[u8], mut limits: Limits) -> Result<Model<'_>, Error> {
-    if input.len() > limits.payload_bytes {
+pub fn decode(input: &[u8], limits: Limits) -> Result<Model<'_>, Error> {
+    decode_with_signed_limits(input, limits.into())
+}
+
+pub fn decode_with_signed_limits(
+    input: &[u8],
+    mut limits: SignedLimits,
+) -> Result<Model<'_>, Error> {
+    if exceeds(input.len(), limits.payload_bytes) {
         return Err(LimitExceeded);
     }
     let mut reader = Reader(input);
@@ -426,12 +472,12 @@ pub fn decode(input: &[u8], mut limits: Limits) -> Result<Model<'_>, Error> {
     } else {
         (0, 0)
     };
-    if joint_count > limits.joints
+    if exceeds(joint_count, limits.joints)
         || joint_count > u16::MAX as usize
-        || clip_count > limits.clips
-        || material_count > limits.materials
-        || texture_count > limits.textures
-        || mesh_count > limits.meshes
+        || exceeds(clip_count, limits.clips)
+        || exceeds(material_count, limits.materials)
+        || exceeds(texture_count, limits.textures)
+        || exceeds(mesh_count, limits.meshes)
     {
         return Err(LimitExceeded);
     }
@@ -510,7 +556,7 @@ pub fn decode(input: &[u8], mut limits: Limits) -> Result<Model<'_>, Error> {
     for _ in 0..texture_count {
         let width = reader.word()? as usize;
         let height = reader.word()? as usize;
-        if width == 0 || height == 0 || width.max(height) > limits.texture_dimension {
+        if width == 0 || height == 0 || exceeds(width.max(height), limits.texture_dimension) {
             return Err(LimitExceeded);
         }
         let size = width
@@ -617,7 +663,13 @@ pub fn decode(input: &[u8], mut limits: Limits) -> Result<Model<'_>, Error> {
     } else {
         Vec::new()
     };
-    if !reader.0.is_empty() || !valid {
+    if !reader.0.is_empty() {
+        return Err(Malformed);
+    }
+    if limits.name_bytes < 0 {
+        return Err(LimitExceeded);
+    }
+    if !valid {
         return Err(Malformed);
     }
     morph::validate(&morph_clips, &meshes, limits)?;

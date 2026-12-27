@@ -16,67 +16,44 @@ fn list<'a>(v: &'a Value, key: &str) -> &'a [Value] {
     v.field(key).as_list().unwrap_or_default()
 }
 
-fn schema(data: &Value, name: &str, description: &Value) -> Value {
-    let args = data.field("arguments").field(name);
-    let fields = data.field("fields");
-    let mut props = Record::empty();
-    for key in list(args, "required")
-        .iter()
-        .chain(list(args, "optional"))
-        .filter_map(Value::as_str)
-    {
-        let field = match (name, key) {
-            ("task", "variants") => "candidates",
-            ("ast", "edits") => "ast",
-            _ => key,
-        };
-        let value = if name.starts_with("skin_") && key == "source" {
-            object([
-                ("type", Value::string("string")),
-                (
-                    "description",
-                    Value::string(if name == "skin_import" {
-                        "UTF-8 .tgskin JSON"
-                    } else {
-                        "Complete Loom source or an empty string to remove."
-                    }),
-                ),
-            ])
-        } else if fields.contains(field) {
-            fields.field(field).clone()
-        } else {
-            object([("type", Value::string("string"))])
-        };
-        props.set(key, value);
-    }
-    let mut input = object([
-        ("type", Value::string("object")),
-        ("properties", Value::Record(props)),
-        ("required", args.field("required").clone()),
-        ("additionalProperties", Value::Bool(false)),
-    ]);
-    let alternatives = match name {
-        "write_file" => Some(["text", "base64"]),
-        "skin_import" => Some(["source", "files"]),
-        _ => None,
-    };
-    if let Some(fields) = alternatives
-        && let Value::Record(r) = &mut input
-    {
-        r.set(
-            "oneOf",
-            Value::list(
-                fields
-                    .map(|k| object([("required", Value::list(vec![Value::string(k)]))]))
-                    .into(),
-            ),
-        );
-    }
+const TOOL_SCHEMAS: &str = include_str!("../../resources/mcp-tools.json");
+
+enum Response {
+    Message(Value),
+    Catalog(Value),
+}
+
+fn success(id: Value, result: Value) -> Value {
     object([
-        ("name", Value::string(&format!("loom_{name}"))),
-        ("description", description.clone()),
-        ("inputSchema", input),
+        ("jsonrpc", Value::string("2.0")),
+        ("id", id),
+        ("result", result),
     ])
+}
+
+impl Response {
+    fn value(self) -> Value {
+        match self {
+            Self::Message(value) => value,
+            Self::Catalog(id) => success(
+                id,
+                object([(
+                    "tools",
+                    json::parse(TOOL_SCHEMAS).expect("MCP tool schemas"),
+                )]),
+            ),
+        }
+    }
+    fn wire(self) -> String {
+        match self {
+            Self::Message(value) => crate::protocol::rpc(&value, WIRE_FIELDS),
+            Self::Catalog(id) => format!(
+                r#"{{"result":{{"tools":{}}},"id":{},"jsonrpc":"2.0"}}"#,
+                TOOL_SCHEMAS.trim_end(),
+                encode(&id)
+            ),
+        }
+    }
 }
 
 fn text(s: &str) -> Value {
@@ -128,7 +105,6 @@ pub struct Server<F> {
     catalog: Value,
     name: Option<String>,
     initialized: bool,
-    tools: Option<Value>,
     call: F,
 }
 
@@ -153,13 +129,12 @@ impl<F: FnMut(&str, &str, &Parameters) -> Result<Value, String>> Server<F> {
                 .expect("MCP catalog"),
             name,
             initialized: false,
-            tools: None,
             call,
         }
     }
 
     fn dispatch(&mut self, method: &str, params: &Value) -> Result<Value, Error> {
-        let tools = self.catalog.field("tools");
+        let tools = list(&self.catalog, "tools");
         match method {
             "initialize" => {
                 let Some(version) = params
@@ -195,24 +170,15 @@ impl<F: FnMut(&str, &str, &Parameters) -> Result<Value, String>> Server<F> {
             }
             "ping" => Ok(object([])),
             _ if !self.initialized => Err((-32601, "Initialize the server first.".into())),
-            "tools/list" => {
-                let result = self.tools.get_or_insert_with(|| {
-                    Value::list(
-                        tools
-                            .as_record()
-                            .unwrap()
-                            .iter()
-                            .map(|(name, desc)| schema(&self.catalog, name, desc))
-                            .collect(),
-                    )
-                });
-                Ok(object([("tools", result.clone())]))
-            }
             "tools/call" => {
                 let Some(op) = params
                     .string("name")
                     .and_then(|n| n.strip_prefix("loom_"))
-                    .filter(|n| tools.contains(n))
+                    .filter(|n| {
+                        tools
+                            .binary_search_by(|v| v.as_str().unwrap().cmp(n))
+                            .is_ok()
+                    })
                 else {
                     return Err((-32602, "Unknown Loom tool.".into()));
                 };
@@ -239,8 +205,14 @@ impl<F: FnMut(&str, &str, &Parameters) -> Result<Value, String>> Server<F> {
         }
     }
 
-    pub fn respond(&mut self, line: &[u8]) -> Option<Value> {
-        let invalid = || Some(error(&Value::Null, -32700, "Invalid JSON."));
+    fn response(&mut self, line: &[u8]) -> Option<Response> {
+        let invalid = || {
+            Some(Response::Message(error(
+                &Value::Null,
+                -32700,
+                "Invalid JSON.",
+            )))
+        };
         if line.len() > FRAME_LIMIT {
             return invalid();
         }
@@ -254,30 +226,41 @@ impl<F: FnMut(&str, &str, &Parameters) -> Result<Value, String>> Server<F> {
             .string("method")
             .filter(|_| request.string("jsonrpc") == Some("2.0"))
         else {
-            return Some(error(&Value::Null, -32600, "Invalid JSON-RPC request."));
+            return Some(Response::Message(error(
+                &Value::Null,
+                -32600,
+                "Invalid JSON-RPC request.",
+            )));
         };
         if !request.contains("id") {
             return None;
         }
         let id = request.field("id");
         if !matches!(id, Value::String(_) | Value::Int(_) | Value::Double(_)) {
-            return Some(error(&Value::Null, -32600, "Invalid request id."));
+            return Some(Response::Message(error(
+                &Value::Null,
+                -32600,
+                "Invalid request id.",
+            )));
         }
-        Some(match self.dispatch(method, request.field("params")) {
-            Ok(result) => object([
-                ("jsonrpc", Value::string("2.0")),
-                ("id", id.clone()),
-                ("result", result),
-            ]),
-            Err((code, msg)) => error(id, code, &msg),
-        })
+        if method == "tools/list" && self.initialized {
+            return Some(Response::Catalog(id.clone()));
+        }
+        Some(Response::Message(
+            match self.dispatch(method, request.field("params")) {
+                Ok(result) => success(id.clone(), result),
+                Err((code, msg)) => error(id, code, &msg),
+            },
+        ))
+    }
+
+    pub fn respond(&mut self, line: &[u8]) -> Option<Value> {
+        self.response(line).map(Response::value)
     }
 
     pub fn serve(&mut self, input: impl BufRead, output: impl Write) -> io::Result<()> {
         frames(input, output, FRAME_LIMIT, false, |line| {
-            self.respond(line)
-                .as_ref()
-                .map(|reply| crate::protocol::rpc(reply, WIRE_FIELDS))
+            self.response(line).map(Response::wire)
         })
     }
 }

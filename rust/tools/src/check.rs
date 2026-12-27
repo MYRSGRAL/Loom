@@ -1,8 +1,5 @@
 use crate::{cost::Cost, docs::quote, fixture};
-use loom_compiler::{
-    CompileError, Options, Prelude, Trust, compile_with_performance_checks as compile,
-    libraries::Libraries,
-};
+use loom_compiler::{CompileError, Options, Prelude, Trust, libraries::Libraries};
 use std::{
     collections::{BTreeMap, HashSet},
     fs,
@@ -88,6 +85,61 @@ pub struct Report {
     regressions: BTreeMap<PathBuf, Vec<String>>,
 }
 
+fn path_order(a: &Path, b: &Path) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    const PUNCTUATION: &[u8] = br##" _-,;:!?.'"()[]{}@*/\&#%`^+<=>|~$"##;
+    const WEIGHTS: [u16; 256] = {
+        let mut weights = [0; 256];
+        let mut i = 0;
+        while i < weights.len() {
+            weights[i] = 128 + (i as u8).to_ascii_lowercase() as u16;
+            i += 1;
+        }
+        i = 0;
+        while i < PUNCTUATION.len() {
+            weights[PUNCTUATION[i] as usize] = i as u16 + 1;
+            i += 1;
+        }
+        weights
+    };
+    let (a, b) = (a.to_string_lossy(), b.to_string_lossy());
+    let (mut left, mut right) = (a.as_bytes(), b.as_bytes());
+    let mut zeros = Ordering::Equal;
+    while let (Some(&x), Some(&y)) = (left.first(), right.first()) {
+        if x.is_ascii_digit() && y.is_ascii_digit() {
+            let nx = left
+                .iter()
+                .position(|v| !v.is_ascii_digit())
+                .unwrap_or(left.len());
+            let ny = right
+                .iter()
+                .position(|v| !v.is_ascii_digit())
+                .unwrap_or(right.len());
+            let digits = |s: &[u8]| s.iter().take_while(|&&d| d == b'0').count();
+            let x = &left[digits(&left[..nx])..nx];
+            let y = &right[digits(&right[..ny])..ny];
+            let order = x.len().cmp(&y.len()).then_with(|| x.cmp(y));
+            if order != Ordering::Equal {
+                return order;
+            }
+            zeros = zeros.then_with(|| nx.cmp(&ny));
+            left = &left[nx..];
+            right = &right[ny..];
+        } else {
+            let order = WEIGHTS[x as usize].cmp(&WEIGHTS[y as usize]);
+            if order != Ordering::Equal {
+                return order;
+            }
+            left = &left[1..];
+            right = &right[1..];
+        }
+    }
+    left.len()
+        .cmp(&right.len())
+        .then(zeros)
+        .then_with(|| a.cmp(&b))
+}
+
 impl Report {
     pub fn ok(&self) -> bool {
         self.issues.iter().all(|i| i.severity != "error")
@@ -100,23 +152,28 @@ impl Report {
                 ",\"cost\":{}",
                 self.costs.values().next().unwrap().json(true)
             ),
-            _ => format!(
-                ",\"cost\":{{{}}}",
-                self.costs
-                    .iter()
-                    .map(|(path, cost)| format!(
-                        "{}:{}",
-                        quote(&path.to_string_lossy()),
-                        cost.json(self.regressions.contains_key(path))
-                    ))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ),
+            _ => {
+                let mut costs: Vec<_> = self.costs.iter().collect();
+                costs.sort_unstable_by(|a, b| path_order(a.0, b.0));
+                format!(
+                    ",\"cost\":{{{}}}",
+                    costs
+                        .into_iter()
+                        .map(|(path, cost)| format!(
+                            "{}:{}",
+                            quote(&path.to_string_lossy()),
+                            cost.json(self.regressions.contains_key(path))
+                        ))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                )
+            }
         };
-        let extra = |key: &str, values: Vec<(&PathBuf, String)>| {
+        let extra = |key: &str, mut values: Vec<(&PathBuf, String)>| {
             if values.is_empty() {
                 return String::new();
             }
+            values.sort_unstable_by(|a, b| path_order(a.0, b.0));
             let body = if self.costs.len() == 1 {
                 values[0].1.clone()
             } else {
@@ -448,7 +505,10 @@ impl Environment {
             if previous.as_ref().is_none_or(|(p, _)| p != &screen) {
                 let source = fs::read_to_string(&screen)
                     .map_err(|e| Issue::new(file, "error", e.to_string()))?;
-                match compile(source.strip_prefix('\u{feff}').unwrap_or(&source), &options) {
+                match crate::files::compile_checked(
+                    source.strip_prefix('\u{feff}').unwrap_or(&source),
+                    &options,
+                ) {
                     Ok(c) => *previous = Some((screen.clone(), c.document)),
                     Err(_) if all.contains(screen.as_path()) => {
                         return Err(Issue::new(
@@ -471,7 +531,7 @@ impl Environment {
             return Ok(());
         }
         *previous = None;
-        let compiled = match compile(text, &options) {
+        let compiled = match crate::files::compile_checked(text, &options) {
             Ok(c) => c,
             Err(e)
                 if e.message == "no views" && e.file.is_none() && crate::files::is_module(text) =>

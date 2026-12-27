@@ -258,6 +258,20 @@ fn decimal(negative: bool, mut value: u64, digits: usize) -> std::string::String
 
 fn fixed(number: f64, digits: usize) -> std::string::String {
     if number.is_nan() {
+        let bits = number.to_bits();
+        if cfg!(target_os = "windows") {
+            if bits == 0xfff8_0000_0000_0000 {
+                return "-nan(ind)".into();
+            }
+            if bits & (1 << 51) == 0 {
+                return if number.is_sign_negative() {
+                    "-nan(snan)"
+                } else {
+                    "nan(snan)"
+                }
+                .into();
+            }
+        }
         return if !cfg!(target_vendor = "apple") && number.is_sign_negative() {
             "-nan"
         } else {

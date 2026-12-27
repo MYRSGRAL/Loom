@@ -10,6 +10,7 @@ pub(crate) mod graphemes;
 mod json;
 mod keys;
 mod locale;
+pub(crate) mod locale_integer;
 pub(crate) mod numeric;
 #[path = "../spans/mod.rs"]
 pub(crate) mod spans;

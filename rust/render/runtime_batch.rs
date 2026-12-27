@@ -187,6 +187,10 @@ fn draw(
                 quad(batch, q)?;
             }
             Op::Picture { frame, radius } => {
+                if let Some(list) = resources.placed_picture(layer)? {
+                    drawing(batch, list, opacity, exact)?;
+                    continue;
+                }
                 let mut image = resources.picture(layer, frame)?;
                 image.shape.frame = frame;
                 image.shape.radii = [radius.max(0.) as f32; 4];
@@ -240,8 +244,13 @@ fn draw(
                 color,
                 tint,
             } => {
-                let list = resources.vector(layer, frame, picture, color, tint)?;
-                drawing(batch, list, opacity, exact)?;
+                if let Some((sources, trust)) = resources.vector_source(layer) {
+                    let plan = loom_render::vector::VectorDrawing::from_op(sources, op, trust)?;
+                    drawing(batch, plan.list(), opacity, exact)?;
+                } else {
+                    let list = resources.vector(layer, frame, picture, color, tint)?;
+                    drawing(batch, list, opacity, exact)?;
+                }
             }
             Op::Fill { .. } | Op::Stroke { .. } => unreachable!(),
         }

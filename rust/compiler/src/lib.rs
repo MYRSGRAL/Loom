@@ -43,7 +43,7 @@ pub mod shader;
 pub mod syntax;
 mod text;
 
-pub use codegen::{Compiled, DocumentFunction, ModuleSource, Prelude, Resolver};
+pub use codegen::{Compiled, ComponentCall, DebugSymbols, DocumentFunction, ModuleSource, Prelude, Resolver, SourceSite};
 pub use error::{CompileError, Edit, Fix, excerpt};
 pub use lexer::{Lexer, Token, TokenKind};
 pub use parser::{Parser, parse, syntax_errors};

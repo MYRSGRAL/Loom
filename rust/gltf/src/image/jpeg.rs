@@ -643,40 +643,110 @@ pub(super) fn decode(data: &[u8], options: Options) -> Option<Image> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const FIXTURES: &[(&[u8], usize, usize, u32)] = &[
+        (
+            include_bytes!("../../../../Tests/Fixtures/gltf/jpeg/gray.jpg"),
+            30,
+            30,
+            0x5918d56d,
+        ),
+        (
+            include_bytes!("../../../../Tests/Fixtures/gltf/jpeg/half-color.jpg"),
+            27,
+            11,
+            0x0076513a,
+        ),
+        (
+            include_bytes!("../../../../Tests/Fixtures/gltf/jpeg/progressive.jpg"),
+            33,
+            15,
+            0x705ee076,
+        ),
+        (
+            include_bytes!("../../../../Tests/Fixtures/gltf/jpeg/restarts.jpg"),
+            27,
+            11,
+            0x8165c12d,
+        ),
+        (
+            include_bytes!("../../../../Tests/Fixtures/gltf/jpeg/progressive-restarts.jpg"),
+            32,
+            16,
+            0xa2073186,
+        ),
+        (
+            include_bytes!("../../../../Tests/Fixtures/gltf/jpeg/plain-r-g-b.jpg"),
+            12,
+            16,
+            0xbbe8fda8,
+        ),
+    ];
+
+    fn marker(data: &[u8], code: u8) -> usize {
+        data.windows(2).position(|b| b == [0xff, code]).unwrap()
+    }
+
     #[test]
     fn jpeg_reference_pixels_and_bounds() {
-        let fixtures = include_str!("../../../../Tests/LoomGLTFTests/GLTFJPEGTests.swift");
-        let mut count = 0;
-        for line in fixtures.lines().filter(|s| s.contains("Sample(name: \"")) {
-            let field = |key: &str| {
-                line.split_once(key)
-                    .unwrap()
-                    .1
-                    .split([',', '"'])
-                    .next()
-                    .unwrap()
-            };
-            let data = loom_wire_bytes::decode_base64(field("jpeg: \"").as_bytes()).unwrap();
-            let expected = u32::from_str_radix(field("checksum: 0x"), 16).unwrap();
-            let w = field("width: ").parse::<usize>().unwrap();
-            let h = field("height: ").parse::<usize>().unwrap();
+        for &(data, width, height, expected) in FIXTURES {
             let mut options = Options::from(loom_model_payload::Limits::UNTRUSTED);
-            options.source_pixels = w * h;
-            options.limits.texture_dimension = w.max(h);
-            let image = decode(&data, options).unwrap();
-            assert_eq!((image.width, image.height), (w, h));
-            assert_eq!(
-                loom_wire_bytes::crc32(&image.pixels),
-                expected,
-                "{}",
-                field("name: \"")
-            );
+            options.source_pixels = width * height;
+            options.limits.texture_dimension = width.max(height);
+            let image = decode(data, options).unwrap();
+            assert_eq!((image.width, image.height), (width, height));
+            assert_eq!(loom_wire_bytes::crc32(&image.pixels), expected);
+            for limit in [1, 3, 7, 32, 64] {
+                options.limits.texture_dimension = limit;
+                let fitted = Image::render(width, height, limit, |y, row| {
+                    row.copy_from_slice(&image.pixels[y * width * 4..(y + 1) * width * 4]);
+                });
+                let texture = super::super::decode(data, options, true).unwrap();
+                assert_eq!(
+                    (texture.width, texture.height),
+                    (fitted.width, fitted.height)
+                );
+                assert_eq!(texture.pixels, fitted.pixels);
+            }
+            for n in 0..marker(data, 0xda) + 12 {
+                assert!(decode(&data[..n], options).is_none());
+            }
+            let without_end = decode(&data[..data.len() - 2], options).unwrap();
+            assert_eq!(image.pixels, without_end.pixels);
             options.source_pixels -= 1;
-            assert!(decode(&data, options).is_none());
+            assert!(decode(data, options).is_none());
             options.limits.texture_dimension = 1;
-            assert!(decode(&data, options).is_none());
-            count += 1
+            assert!(decode(data, options).is_none());
         }
-        assert_eq!(count, 6)
+    }
+
+    #[test]
+    fn repeated_scans_and_unsupported_frames_are_refused() {
+        let options = Options::from(loom_model_payload::Limits::UNTRUSTED);
+        let gray = FIXTURES[0].0;
+        let mut repeated = gray[..gray.len() - 2].to_vec();
+        repeated.extend_from_slice(&gray[marker(gray, 0xda)..]);
+        assert!(decode(&repeated, options).is_none());
+        let mut large = gray.to_vec();
+        let frame = marker(gray, 0xc0);
+        large[frame + 5..frame + 9].copy_from_slice(&[0x20, 0, 0x20, 0]);
+        assert!(decode(&large, options).is_none());
+        let rgb = FIXTURES[1].0;
+        let frame = marker(rgb, 0xc0);
+        for (offset, byte) in [
+            (1, 0xc3),
+            (1, 0xc9),
+            (4, 12),
+            (9, 4),
+            (11, 0),
+            (11, 0x51),
+            (11, 0x32),
+        ] {
+            let mut data = rgb.to_vec();
+            data[frame + offset] = byte;
+            assert!(
+                decode(&data, options).is_none(),
+                "offset {offset}, value {byte}"
+            );
+        }
     }
 }

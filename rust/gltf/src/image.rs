@@ -363,3 +363,6 @@ fn blocks(
     });
     intact.then_some(image)
 }
+
+#[cfg(test)]
+mod png_tests;

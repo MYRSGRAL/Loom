@@ -2,11 +2,16 @@ use super::*;
 use loom_raster_3d::Light;
 pub struct Driver {
     pub scene: Scene,
+    trust: Trust,
+    pub(crate) resources: std::collections::HashMap<u32, std::sync::Arc<ModelResource>>,
     pub camera: GameCamera,
     pub config: Config,
     pub budget: TickBudget,
     pub pointer: Pointer,
+    pub(crate) view: Option<(Projection, [f64; 2])>,
+    panels: PagePanels,
     pub navigation: Navigation,
+    walks: Vec<Walk>,
     pub phases: Phases,
     picture: crate::raster::Picture,
     pub time: f64,
@@ -14,6 +19,9 @@ pub struct Driver {
     pub ticking: bool,
     pub wind: V,
     pub shadows: bool,
+    pub shadow_strength: f32,
+    pub shadow_ambient: f32,
+    pub(crate) follow_instance: Option<(Option<u64>, V, f32)>,
     last_tick: f64,
     limit: f64,
 }
@@ -24,17 +32,23 @@ pub struct Frame<'a> {
     pub picture: &'a loom_raster_3d::Scene,
     pub tick: Option<f64>,
     pub lively: bool,
+    pub panels: &'a [PanelView],
 }
 impl Driver {
     pub const MAX_SCENES: usize = 4;
     pub fn new(trust: Trust) -> Self {
         Self {
             scene: Scene::new(trust),
+            trust,
+            resources: Default::default(),
             camera: GameCamera::default(),
             config: Config::default(),
             budget: TickBudget::new(trust, f64::NAN),
             pointer: Pointer::default(),
+            view: None,
+            panels: PagePanels::new(trust),
             navigation: Navigation::default(),
+            walks: Vec::new(),
             phases: Phases::default(),
             picture: crate::raster::Picture::new(trust),
             time: 0.,
@@ -42,6 +56,9 @@ impl Driver {
             ticking: true,
             wind: [0.; 3],
             shadows: true,
+            shadow_strength: 0.65,
+            shadow_ambient: 1.,
+            follow_instance: None,
             last_tick: 0.,
             limit: trust.limits().ticks as f64,
         }
@@ -49,11 +66,70 @@ impl Driver {
     pub fn texture(&mut self, name: &str, texture: Option<&loom_raster_3d::Texture>) {
         self.picture.texture(name, texture)
     }
+    pub fn model_asset(
+        &mut self,
+        id: u32,
+        asset: Option<ModelAsset<'_>>,
+    ) -> Result<(), loom_raster_3d::Error> {
+        let resource = asset
+            .map(|a| ModelResource::prepare(a, self.trust))
+            .transpose()?;
+        self.model_resource(id, resource)
+    }
+    pub fn model_resource(
+        &mut self,
+        id: u32,
+        resource: Option<std::sync::Arc<ModelResource>>,
+    ) -> Result<(), loom_raster_3d::Error> {
+        if resource.as_ref().is_some_and(|r| r.trust != self.trust) {
+            return Err(loom_raster_3d::Error::Limit);
+        }
+        if let (Some(current), Some(new)) = (self.resources.get(&id), resource.as_ref()) {
+            if std::sync::Arc::ptr_eq(current, new) {
+                return Ok(());
+            }
+        }
+        self.picture.model(id, resource.as_deref());
+        self.scene
+            .install_bounds(id, resource.as_ref().and_then(|r| r.bounds));
+        if let Some(r) = resource {
+            self.resources.insert(id, r);
+        } else {
+            self.resources.remove(&id);
+        }
+        Ok(())
+    }
     pub fn mesh(&mut self, id: u32, asset: Option<&loom_raster_3d::Mesh>) -> bool {
         self.picture.mesh(id, asset)
     }
+    pub fn fixed_navigation(&mut self, h: f32, physics: &mut impl Physics) {
+        self.walks.clear();
+        self.navigation
+            .step(h, physics.characters(), &mut self.walks);
+        if !self.walks.is_empty() {
+            physics.walk(&self.walks);
+        }
+    }
+    pub fn panel_pictures(&mut self, pictures: &[(Id, Option<&loom_raster_3d::Texture>)]) {
+        for &(id, picture) in pictures {
+            if self.scene.is_panel(id) {
+                self.panels.install(id, picture);
+            }
+        }
+    }
     pub fn frame(
         &mut self,
+        elapsed: f64,
+        size: [f32; 2],
+        commands: &[Command],
+        physics: &mut impl Physics,
+        poses: &mut impl ModelPoses,
+    ) -> Frame<'_> {
+        self.frame_layout(None, elapsed, size, commands, physics, poses)
+    }
+    pub(crate) fn frame_layout(
+        &mut self,
+        layout: Option<&loom_runtime::layout::page::PageLayout>,
         elapsed: f64,
         size: [f32; 2],
         commands: &[Command],
@@ -65,16 +141,54 @@ impl Driver {
         } else {
             elapsed.clamp(0., 0.1)
         };
+        self.walks.clear();
+        for command in commands {
+            if let Command::Game(game) = *command {
+                match game {
+                    GameCommand::Shake(amount) => self.camera.shake(amount),
+                    GameCommand::SetCamera(camera) => self.camera.override_view = camera,
+                    GameCommand::Navigate {
+                        body,
+                        target,
+                        speed,
+                    } => {
+                        self.scene.update_navigation(&mut self.navigation);
+                        if let Some((_, from)) = physics.characters().iter().find(|c| c.0 == body) {
+                            if let Some(walk) = self.navigation.navigate(body, *from, target, speed)
+                            {
+                                self.walks.push(walk);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !self.walks.is_empty() {
+            physics.walk(&self.walks);
+        }
         self.time += step;
         let snapshot = self
             .scene
             .evaluate(self.time, step as f32, commands, physics, poses);
         let c = self.config.effective(60.);
+        if let Some((key, offset, smoothing)) = self.follow_instance {
+            let id = key.and_then(|k| snapshot.authored(k)).unwrap_or(Id {
+                index: u32::MAX,
+                generation: 0,
+            });
+            self.camera.follow = Some(Follow {
+                id,
+                offset,
+                smoothing,
+            });
+        }
         let camera = self.camera.look(&snapshot, step, None);
         let projection = camera.project(size);
+        self.view = Some((projection, size.map(f64::from)));
         self.phases
             .advance(self.time, self.wind, c.gust, c.atmosphere.velocity);
         self.picture.sync(&snapshot);
+        let sprites_active = self.picture.animating_sprites(&snapshot);
         let picture = &mut self.picture.scene;
         let view = &mut picture.view;
         view.eye = camera.position;
@@ -98,6 +212,8 @@ impl Driver {
         picture.detail.wetness = c.wetness;
         let active = snapshot.lighting(&mut view.light, c.linear);
         c.atmosphere.configure(&mut view.light, &self.phases);
+        view.light.strength = self.shadow_strength;
+        view.light.shadow_ambient = self.shadow_ambient;
         view.light.fog = c.fog;
         view.light.fog_color = rgb(c.fog_color.unwrap_or(c.background));
         view.light.projection = (active && self.shadows)
@@ -114,11 +230,10 @@ impl Driver {
         } else {
             None
         };
-        let lively = snapshot.moving
-            || snapshot.tweening
-            || !self.camera.settled
-            || snapshot.emitters().any(|(_, e)| e.active());
+        let lively = snapshot.moving || snapshot.tweening || !self.camera.settled || sprites_active;
+        self.panels.compose(&snapshot, size, layout, picture);
         Frame {
+            panels: &self.panels.views,
             snapshot,
             light: &picture.view.light,
             picture,

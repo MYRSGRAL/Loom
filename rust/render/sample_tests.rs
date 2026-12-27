@@ -278,3 +278,17 @@ fn sampled_pictures_preserve_edges_and_average_stripes() {
         );
     }
 }
+
+#[test]
+fn decoded_bitmap_handle_skips_padding_and_preserves_premultiplied_bgra() {
+    use loom_render::picture::PictureBitmap;
+    let _guard = exclusive();
+    let bitmap = PictureBitmap::from_bgra(1, 2, 6, vec![1, 2, 3, 4, 99, 99, 4, 3, 2, 5, 99, 99]).unwrap();
+    let image = DecodedPicture::from_bitmap(&bitmap).unwrap();
+    let id = image.handle().unwrap();
+    assert_eq!(copy(id, [1, 2]).unwrap(), [1, 2, 3, 4, 4, 3, 2, 5]);
+    let blank = PictureBitmap::draw([1, 1], true, &[], &[], None).unwrap();
+    image.replace_bitmap(&blank).unwrap();
+    assert_eq!(image.handle().unwrap(), id);
+    assert_eq!(copy(id, [1, 1]).unwrap(), [0, 0, 0, 255]);
+}

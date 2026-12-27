@@ -218,7 +218,7 @@ impl Codegen<'_> {
             Ast::EnumCase(name) => code.push(Instr::Push(Value::string(name))),
             Ast::Ident(name, l) => {
                 if self.emit_prelude_constant(name, *l, scope, code)? {
-                } else if let Some((index, tag)) = scope.lookup_lifted().filter(|_| name == "lifted") {
+                } else if name == "lifted" && let Some((index, tag)) = scope.lookup_lifted() {
                     code.push(Instr::Lifted(index, tag));
                 } else if let Some(local) = scope.lookup_local(name) {
                     code.push(Instr::Local(local));
@@ -1445,10 +1445,13 @@ impl Codegen<'_> {
         scope: &Scope,
         code: &mut Vec<Instr>,
     ) -> Result<bool> {
-        if loc.offset < super::PRELUDE_BASE || scope.module() != 0 || scope.declares_own(name) {
+        if loc.offset < super::PRELUDE_BASE || scope.module() != 0 {
             return Ok(false);
         }
         let Some(key) = self.modules.as_ref().and_then(|m| m.prelude_constant(name)) else { return Ok(false) };
+        if scope.declares_own(name) {
+            return Ok(false);
+        }
         self.emit_module_constant_key(&key, name, code)
     }
 

@@ -6,8 +6,8 @@ use crate::layout::style::{Align, flag};
 use crate::layout::tree::{Kind, NIL, bit};
 use crate::model::Frame;
 
-const MAX_LAYERS: usize = 200_000;
-const MAX_DEPTH: usize = 512;
+pub(super) const MAX_LAYERS: usize = 200_000;
+pub(super) const MAX_DEPTH: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Grid {
@@ -109,12 +109,16 @@ impl Display {
         &self.ops[first..end]
     }
 
+    pub fn surface(&self) -> Option<(Size, Grid)> {
+        self.shown.map(|(_, size, grid)| (size, grid))
+    }
+
     pub fn is_complete(&self) -> bool {
         !self.overflow
     }
 }
 
-fn crossing(a: Frame, b: Frame) -> Frame {
+pub(super) fn crossing(a: Frame, b: Frame) -> Frame {
     let (x, y) = (a.x.max(b.x), a.y.max(b.y));
     let right = (a.x + a.width).min(b.x + b.width);
     let bottom = (a.y + a.height).min(b.y + b.height);
@@ -126,7 +130,7 @@ fn crossing(a: Frame, b: Frame) -> Frame {
     }
 }
 
-fn empty(frame: Frame) -> bool {
+pub(super) fn empty(frame: Frame) -> bool {
     !(frame.width > 0.0 && frame.height > 0.0)
 }
 
@@ -176,6 +180,16 @@ fn moved(reach: [f32; 4], by: [f64; 2]) -> [f32; 4] {
         beyond(bottom + by[1]),
     ];
     if sides.iter().any(|side| side.is_nan()) { EVERYWHERE } else { sides }
+}
+
+fn widened([left, top, right, bottom]: [f32; 4], by: f64) -> [f32; 4] {
+    let by = by as f32;
+    [left - by, top - by, right + by, bottom + by]
+}
+
+fn framed(reach: [f32; 4]) -> Frame {
+    let [x, y, right, bottom] = reach.map(f64::from);
+    Frame { x, y, width: right - x, height: bottom - y }
 }
 
 struct Scope {
@@ -250,7 +264,7 @@ impl PageLayout {
             into.overflow = true;
             return;
         }
-        if !leaf && scope.skips && !self.reaches_into(e, scope) {
+        if !leaf && scope.skips && !self.reaches_into(e, scope.clip, scope.origin) {
             return;
         }
         let mut frame = own;
@@ -322,9 +336,8 @@ impl PageLayout {
         }
     }
 
-    fn reaches_into(&mut self, e: u32, scope: &Scope) -> bool {
-        let clip = scope.clip;
-        let [x, y] = [clip.x - scope.origin[0], clip.y - scope.origin[1]];
+    pub(super) fn reaches_into(&mut self, e: u32, clip: Frame, origin: [f64; 2]) -> bool {
+        let [x, y] = [clip.x - origin[0], clip.y - origin[1]];
         let [left, top, right, bottom] = self.reach(e, 0).map(f64::from);
         !(right < x || bottom < y || left > x + clip.width || top > y + clip.height)
     }
@@ -342,13 +355,24 @@ impl PageLayout {
             reach = NOWHERE;
         } else if depth >= MAX_DEPTH {
             return EVERYWHERE;
-        } else if !scrolls && !self.paints[e as usize].clips {
+        } else if !scrolls && !(self.paints[e as usize].clips && self.clips_children(e, kind)) {
             let by = if transparent { [0.0; 2] } else { [frame.x, frame.y] };
             for at in 0..count {
                 let child = self.layout.tree.children(e)[at];
                 let inner = self.reach(child, depth + 1);
                 reach = joined(reach, moved(inner, by));
             }
+        }
+        if !transparent && reach != NOWHERE {
+            if let Some(effects) = self.effects.get(&e) {
+                reach = widened(reach, effects.spread());
+            }
+            if let Some(pose) = self.posed(e, frame) {
+                reach = joined(reach, around(pose.bounds(framed(reach))));
+            }
+        }
+        if self.effects.get(&e).is_some_and(|effects| effects.motions.is_some()) && !self.layout.tree.style(e).has(flag::HIDDEN) {
+            reach = EVERYWHERE;
         }
         self.layout.tree.m(e).bits |= bit::REACHED;
         self.reaches[e as usize] = reach;
@@ -390,18 +414,7 @@ impl PageLayout {
                     });
                 }
             }
-            Kind::Divider => {
-                let row = matches!(
-                    self.layout.tree.host_kind(e),
-                    Some(Kind::HStack | Kind::Button | Kind::HList | Kind::HScroll)
-                );
-                ops.push(Op::Fill {
-                    frame: grid.divider(inset(r, self.insets(e)), row),
-                    color: theme.color(paint.foreground.or(paint.background), "separator"),
-                    radius: 0.0,
-                    ellipse: false,
-                });
-            }
+            Kind::Divider => ops.extend(self.content_op(e, kind, paint, frame, foreground, grid)),
             _ => {
                 if let Some(color) = shown(paint.background) {
                     ops.push(if paint.corners {
@@ -425,9 +438,36 @@ impl PageLayout {
                 radius: if kind == Kind::Circle { half } else { paint.radius },
             });
         }
-        match kind {
-            Kind::Text => ops.push(Op::Text {
-                frame: r,
+        if kind != Kind::Divider {
+            ops.extend(self.content_op(e, kind, paint, frame, foreground, grid));
+        }
+    }
+
+    pub(super) fn content_op(
+        &self,
+        e: u32,
+        kind: Kind,
+        paint: &Paint,
+        frame: Frame,
+        foreground: Ink,
+        grid: Grid,
+    ) -> Option<Op> {
+        let theme = &self.theme;
+        Some(match kind {
+            Kind::Divider => {
+                let row = matches!(
+                    self.layout.tree.host_kind(e),
+                    Some(Kind::HStack | Kind::Button | Kind::HList | Kind::HScroll)
+                );
+                Op::Fill {
+                    frame: grid.divider(inset(frame, self.insets(e)), row),
+                    color: theme.color(paint.foreground.or(paint.background), "separator"),
+                    radius: 0.0,
+                    ellipse: false,
+                }
+            }
+            Kind::Text => Op::Text {
+                frame,
                 color: theme.color(foreground, "text"),
                 align: match paint.align {
                     align if paint.natural || !self.layout.tree.n(e).has(bit::RTL) => align,
@@ -435,18 +475,18 @@ impl PageLayout {
                     Align::End => Align::Start,
                     align => align,
                 },
-            }),
-            Kind::Image => ops.push(Op::Picture {
-                frame: r,
-                radius: if paint.clips { paint.radius.min(half) } else { 0.0 },
-            }),
-            Kind::Svg if (paint.vector as usize) < self.pictures => ops.push(Op::Vector {
-                frame: inset(r, self.insets(e)),
+            },
+            Kind::Image => {
+                let half = frame.width.min(frame.height) / 2.0;
+                Op::Picture { frame, radius: if paint.clips { paint.radius.min(half) } else { 0.0 } }
+            }
+            Kind::Svg if (paint.vector as usize) < self.pictures => Op::Vector {
+                frame: inset(frame, self.insets(e)),
                 picture: paint.vector,
                 color: theme.color(foreground, "text"),
-                tint: shown(paint.tint),
-            }),
-            _ => {}
-        }
+                tint: paint.tint.shown().map(|ink| theme.rgba(ink)),
+            },
+            _ => return None,
+        })
     }
 }

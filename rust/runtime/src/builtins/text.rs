@@ -218,16 +218,36 @@ pub(super) fn call(
             out
         }
         31 => {
-            plain(&source)?;
-            let start = offset(&source, v.integer(b).unwrap_or(0).max(0) as usize);
-            let end = v
-                .integer(c)
-                .map_or(source.len(), |n| offset(&source, n.max(0) as usize))
-                .max(start);
+            let from = v.integer(b).unwrap_or(0).max(0) as usize;
+            let through = v.integer(c).map(|n| n.max(0) as usize);
+            let bytes = source.as_bytes();
+            let (start, end) = if let Some(end) = through
+                && end <= bytes.len()
+                && from <= end
+                && bytes[..(end + 1).min(bytes.len())].is_ascii()
+                && !bytes[..end].contains(&b'\r')
+            {
+                (from, end)
+            } else {
+                plain(&source)?;
+                let start = offset(&source, from);
+                (
+                    start,
+                    through
+                        .map_or(source.len(), |n| offset(&source, n))
+                        .max(start),
+                )
+            };
             if start == 0 && end == source.len() && matches!(a, String(_)) {
                 return Ok(a);
             }
-            source[start..end].to_owned()
+            let slice = &source[start..end];
+            let mut short = [0; 32];
+            if let Some(dest) = short.get_mut(..slice.len()) {
+                dest.copy_from_slice(slice.as_bytes());
+                return arena.push_text(std::str::from_utf8(dest).unwrap());
+            }
+            slice.to_owned()
         }
         32 | 33 => {
             let pad = if args.len() > 2 {

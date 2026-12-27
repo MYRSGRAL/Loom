@@ -62,6 +62,10 @@ impl Section {
 }
 
 impl Prelude {
+    pub(super) fn section_names(&self) -> impl Iterator<Item = &str> {
+        self.sections.iter().map(|section| section.name.as_str())
+    }
+
     pub fn parse(source: &str) -> Result<Self> {
         let mut sections = vec![Section::new("prelude")];
         let mut owners = HashMap::new();

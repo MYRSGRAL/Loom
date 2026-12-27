@@ -618,8 +618,8 @@ struct Codegen {
             if shown == name || table[shown] == nil { table[shown] = function }
         }
         for (name, types) in file.functionTypes where types.isHigherOrder { add(name, .higherOrder) }
-        for (name, action) in resolvedActionFunctions { add(name, .action(async: action.isAsync)) }
-        for (name, function) in userFunctions { add(name, .pure(index: function.index, arity: function.arity)) }
+        for (name, action) in resolvedActionFunctions.sorted(by: { $0.key < $1.key }) { add(name, .action(async: action.isAsync)) }
+        for (name, function) in userFunctions.sorted(by: { $0.value.index < $1.value.index }) { add(name, .pure(index: function.index, arity: function.arity)) }
         return table
     }
 

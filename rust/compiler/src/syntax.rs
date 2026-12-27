@@ -231,7 +231,7 @@ pub struct ModuleImport {
     pub loc: Location,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum LoomType {
     Named(String),
     List(Box<LoomType>),

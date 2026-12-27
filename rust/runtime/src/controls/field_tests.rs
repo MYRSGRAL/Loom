@@ -1244,3 +1244,62 @@ fn ascii_fast_paths_preserve_crlf_graphemes() {
 
 #[path = "text_edit_tests.rs"]
 mod text_edit;
+
+#[test]
+fn remarking_a_word_keeps_the_open_menu_copy_target() {
+    for finish in [false, true] {
+        let mut field = FieldEditor::new("one two", false, 0, 1);
+        field.edit.select(0, 3);
+        field.open_menu();
+        apply(
+            &mut field,
+            Some(1),
+            FieldInput::Compose {
+                text: "one",
+                cursor: 1,
+            },
+        );
+        assert!(field.edit.selection().is_empty());
+        if finish {
+            apply(&mut field, Some(1), FieldInput::FinishComposition);
+        }
+        assert!(field.menu_open());
+        use crate::controls::clipboard::{Clipboard, ClipboardCall, Permissions};
+        let call = Clipboard::default().copy_from_menu(
+            &mut field,
+            Permissions {
+                editable: true,
+                exports: true,
+                imports: true,
+            },
+            7,
+        );
+        assert_eq!(
+            call,
+            Some(ClipboardCall::Write {
+                id: 1,
+                text: "one".into()
+            })
+        );
+        assert!(!field.menu_open());
+    }
+}
+#[test]
+fn typing_or_changing_the_mark_closes_the_menu() {
+    for input in [
+        FieldInput::Compose {
+            text: "ones",
+            cursor: 1,
+        },
+        FieldInput::Commit {
+            text: "one",
+            cursor: 1,
+        },
+    ] {
+        let mut field = FieldEditor::new("one two", false, 0, 1);
+        field.edit.select(0, 3);
+        field.open_menu();
+        apply(&mut field, Some(1), input);
+        assert!(!field.menu_open());
+    }
+}

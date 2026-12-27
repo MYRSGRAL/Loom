@@ -1,5 +1,5 @@
 use crate::{ActionOp, Document, Expr, Instr, Node, NodeKind, Prop, PropKey, PropValue, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 struct Places {
     ids: Vec<i32>,
@@ -115,7 +115,7 @@ fn visit_expr(expr: &mut Expr, exprs: &mut Places) {
 }
 
 impl Document {
-    pub(crate) fn prune_nodes(&mut self, sites: Option<&mut BTreeMap<i32, u64>>) {
+    pub(crate) fn prune_nodes(&mut self) -> Option<Vec<i32>> {
         let mut nodes = Places::new(self.nodes.len());
         nodes.visit(&mut self.root);
         while let Some(id) = nodes.pending.pop() {
@@ -124,7 +124,7 @@ impl Document {
             }
         }
         if !nodes.ids.contains(&-1) {
-            return;
+            return None;
         }
         let mut names = Vec::new();
         for key in [PropKey::Id, PropKey::AccessibilityRole] {
@@ -147,14 +147,6 @@ impl Document {
             }
         }
         nodes.retain(&mut self.nodes);
-        if let Some(sites) = sites {
-            for (old, start) in std::mem::take(sites) {
-                let index = nodes.ids[old as usize];
-                if index >= 0 {
-                    sites.insert(index, start);
-                }
-            }
-        }
         nodes.visit(&mut self.root);
         for node in &mut self.nodes {
             for child in &mut node.children {
@@ -162,6 +154,7 @@ impl Document {
             }
         }
         self.nodes.extend(names);
+        Some(nodes.ids)
     }
 
     fn visit_roots(&mut self, exprs: &mut Places, actions: &mut Places) {

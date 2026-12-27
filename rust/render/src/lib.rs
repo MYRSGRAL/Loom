@@ -10,11 +10,17 @@ mod extent;
 pub mod glass;
 pub mod inline;
 pub mod list;
+pub mod page_images;
 pub mod page_paint;
+pub mod page_text;
 mod path;
+pub mod placement;
 pub mod radial;
 pub mod runtime;
 pub mod sampling;
 pub mod stroke;
 pub mod text;
 pub mod vector;
+
+pub mod picture;
+pub mod picture_layer;

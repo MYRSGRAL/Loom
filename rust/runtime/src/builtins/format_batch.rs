@@ -9,6 +9,7 @@ use super::{batch::Reply, format_host};
 enum Field {
     Scalar(Value),
     Text { start: u32, end: u32 },
+    Emoji { start: u32, end: u32 },
 }
 
 #[derive(Default)]
@@ -57,6 +58,27 @@ impl FormatBatch {
         Ok(())
     }
 
+    pub fn push_emoji(&mut self, properties: &[u8]) -> Result<()> {
+        if properties.len() > STRING_BYTES
+            || self.ends.len() == COLLECTION_LIMIT
+            || self.bytes() + size_of::<u32>() + size_of::<Field>() + properties.len() > STATE_BYTES
+        {
+            return Err(Error::Limit("emoji reply"));
+        }
+        if properties.iter().any(|&p| p > 7) {
+            return Err(Error::InvalidReference);
+        }
+        let start = self.text.len() as u32;
+        self.text
+            .push_str(std::str::from_utf8(properties).map_err(|_| Error::InvalidReference)?);
+        self.fields.push(Field::Emoji {
+            start,
+            end: self.text.len() as u32,
+        });
+        self.ends.push(self.fields.len() as u32);
+        Ok(())
+    }
+
     fn bytes(&self) -> usize {
         self.text.len()
             + self.ends.len() * size_of::<u32>()
@@ -81,14 +103,30 @@ impl FormatBatch {
         let mut start = 0;
         let mut values = [Value::Null; 9];
         for ((req, &at), &end) in requests.iter().zip(positions).zip(&self.ends) {
-            if !matches!(req.opcode, 55..=60 | 66 | 67 | 81..=87 | 102 | 103) {
-                return Err(Error::InvalidReference);
-            }
             let row = &self.fields[start..end as usize];
             start = end as usize;
+            let output = output.get_mut(at).ok_or(Error::InvalidReference)?;
+            if req.opcode == 101 {
+                let [Field::Emoji { start, end }] = row else {
+                    return Err(Error::InvalidReference);
+                };
+                let flags = &self.text.as_bytes()[*start as usize..*end as usize];
+                let source = req.arguments.first().copied().unwrap_or(Value::Null);
+                *output = Reply::Value(super::emoji::normalize(
+                    constants,
+                    arena,
+                    source,
+                    Some(flags),
+                )?);
+                continue;
+            }
+            if !matches!(req.opcode, 55..=60 | 65..=67 | 81..=87 | 102 | 103 | 106) {
+                return Err(Error::InvalidReference);
+            }
             for (value, field) in values.iter_mut().zip(row) {
                 *value = match *field {
                     Field::Scalar(v) => v,
+                    Field::Emoji { .. } => return Err(Error::InvalidReference),
                     Field::Text { start, end } => {
                         arena.push_text(&self.text[start as usize..end as usize])?
                     }
@@ -101,7 +139,7 @@ impl FormatBatch {
                 req.arguments,
                 &values[..row.len()],
             )?;
-            *output.get_mut(at).ok_or(Error::InvalidReference)? = Reply::Value(result);
+            *output = Reply::Value(result);
         }
         Ok(())
     }
@@ -111,6 +149,33 @@ impl FormatBatch {
 mod tests {
     use super::*;
     use crate::values::Values;
+
+    #[test]
+    fn emoji_flags_share_the_batch_and_do_not_enter_the_value_arena() {
+        let c = Constants::default();
+        let mut arena = Arena::default();
+        let text = arena.push_text("✈️").unwrap();
+        let mut batch = FormatBatch::default();
+        assert_eq!(batch.push_emoji(&[8]), Err(Error::InvalidReference));
+        batch.push_emoji(&[1, 4]).unwrap();
+        let before = arena.used_bytes();
+        let mut result = [Reply::Value(Value::Null)];
+        batch
+            .import(
+                &c,
+                &mut arena,
+                &[Query {
+                    opcode: 101,
+                    arguments: &[text],
+                }],
+                &[0],
+                &mut result,
+                STATE_BYTES,
+            )
+            .unwrap();
+        assert!(matches!(result[0], Reply::Value(value) if value == text));
+        assert_eq!(arena.used_bytes(), before);
+    }
 
     #[test]
     fn temporary_native_buffers_are_copied_and_failed_rows_are_atomic() {

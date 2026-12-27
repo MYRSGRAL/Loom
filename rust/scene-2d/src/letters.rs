@@ -127,9 +127,9 @@ pub struct Letters {
     snap_start: Option<f64>,
     shown: Vec<LetterTransform>,
 }
-fn snap_factor(start: f64, clock: f64) -> Option<f64> {
+pub fn letter_snap_factor(start: f64, clock: f64) -> Option<f64> {
     let u = ((clock - start) / 0.12).min(1.);
-    (u < 1.).then(|| (1. - u).powi(3))
+    (u < 1.).then(|| (1. - u).powf(3.))
 }
 impl Letters {
     pub fn begin(
@@ -197,7 +197,7 @@ impl Letters {
         clock: f64,
     ) -> &[LetterTransform] {
         if let Some(start) = self.snap_start {
-            let Some(left) = snap_factor(start, clock) else {
+            let Some(left) = letter_snap_factor(start, clock) else {
                 self.end(world);
                 return &self.shown;
             };
@@ -316,13 +316,13 @@ mod tests {
         for (angle, v, spin) in [(pi / 90., 0., 0.), (0., 0.5, 0.), (0., 0., 30. * pi / 180.)] {
             assert!(!record(true, 0., 0., angle, v, spin).snap(1., 50.));
         }
-        assert_eq!(snap_factor(1., 1.), Some(1.));
-        let left = snap_factor(1., 1.06).unwrap();
+        assert_eq!(letter_snap_factor(1., 1.), Some(1.));
+        let left = letter_snap_factor(1., 1.06).unwrap();
         assert!((left - 0.125).abs() < 1e-6);
         for (v, target) in [(10., 1.25), (-20., -2.5), (0.4, 0.05)] {
             assert!((v * left - target).abs() < 1e-6);
         }
-        assert_eq!(snap_factor(1., 1.12), None);
-        assert_eq!(snap_factor(1., 2.), None);
+        assert_eq!(letter_snap_factor(1., 1.12), None);
+        assert_eq!(letter_snap_factor(1., 2.), None);
     }
 }

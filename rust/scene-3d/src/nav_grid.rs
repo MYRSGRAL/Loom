@@ -44,6 +44,9 @@ pub struct NavGrids {
     work: f64,
 }
 impl NavGrids {
+    pub(crate) fn contains(&self, id: Id) -> bool {
+        self.grids.iter().any(|p| p.0 == id)
+    }
     pub fn remove(&mut self, id: Id) {
         self.grids.retain(|(i, _)| *i != id)
     }
@@ -66,7 +69,7 @@ impl NavGrids {
                 && grid.cell() == cell
                 && grid.cell_count() <= limits.cells
             {
-                grid.update(blocked, open);
+                self.work -= grid.update(blocked, open).max(0) as f64;
                 return true;
             }
         }
@@ -75,6 +78,7 @@ impl NavGrids {
             return false;
         };
         grid.update(blocked, open);
+        self.work -= grid.work().max(0) as f64;
         if self.grids.len() >= 8 {
             self.grids.clear()
         }
@@ -90,15 +94,30 @@ impl NavGrids {
         radius: f32,
     ) -> Option<GridAnswer> {
         let limits = trust.navigation_limits();
+        if !self.admit(limits, now) {
+            return None;
+        }
+        self.answer(id, limits, query, radius)
+    }
+    pub(crate) fn admit(&mut self, limits: NavLimits, now: f64) -> bool {
         let elapsed = self.last.map_or(1., |t| (now - t).clamp(0., 1.));
         self.last = Some(self.last.unwrap_or(now).max(now));
         self.queries =
             (self.queries + elapsed * limits.queries_per_second).min(limits.queries_per_second);
         self.work = (self.work + elapsed * limits.work_per_second).min(limits.work_per_second);
         if self.queries < 1. || self.work <= 0. {
-            return None;
+            return false;
         }
         self.queries -= 1.;
+        true
+    }
+    pub(crate) fn answer(
+        &mut self,
+        id: Id,
+        limits: NavLimits,
+        query: GridQuery,
+        radius: f32,
+    ) -> Option<GridAnswer> {
         let (_, grid) = self.grids.iter_mut().find(|(i, _)| *i == id)?;
         let cost = grid.work();
         let radius = crate::scalar(radius.into(), 0.);

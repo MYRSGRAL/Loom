@@ -11,7 +11,7 @@ from pathlib import Path
 parser = argparse.ArgumentParser(description="Compare retained 3D frames with Swift, word by word")
 parser.add_argument("out", type=Path)
 parser.add_argument("--reuse-reference", action="store_true")
-parser.add_argument("--suite", choices=["all","tree","camera","voxels","emitters","models","panels","ticks","terrain","sprites","phases"], default="all")
+parser.add_argument("--suite", choices=["all","tree","camera","voxels","emitters","models","panels","ticks","terrain","sprites","phases","lighting","page"], default="all")
 parser.add_argument("--bench", action="store_true")
 parser.add_argument("--bench-only", action="store_true")
 parser.add_argument("--reuse-modules", action="store_true")
@@ -113,13 +113,28 @@ def scenes():
             wind = [rng.uniform(-6,6) for _ in range(3)] if i%4 else [0,0,0]
             series.extend([bits(t),*map(bits,wind),bits(rng.uniform(0,6)),j%2,*map(bits,[rng.uniform(-10,10) for _ in range(4)])])
         yield " ".join(map(str,[9,*series]))
+    for i in range(500):
+        n = rng.randrange(1,32)
+        magnitude = (1.,1e-20,1e20,1000.)[i % 4]
+        raw = [bits(rng.uniform(-1,1)*magnitude) for _ in range(n*3)]
+        if i % 9 == 0: raw[0] = 0x80000000
+        normals = [] if i % 3 else [bits(rng.uniform(-2,2)) for _ in range(n*3)]
+        indices = [rng.randrange(n) for _ in range(rng.randrange(1,70)*3)]
+        yield " ".join(map(str, [10,n,int(bool(normals)),*raw,*normals,*indices]))
+    for i in range(250):
+        lamps = []
+        for j in range(i % 15):
+            direction = [0.,0.,0.] if j%6==1 else [rng.uniform(-1,1) for _ in range(3)]
+            values = [rng.uniform(-5,120),rng.uniform(-3,12),*direction,*[rng.uniform(-20,20) for _ in range(3)]]
+            lamps.extend([rng.randrange(3),rng.randrange(2**32),int(j%4!=0),j%2,*map(bits,values)])
+        yield " ".join(map(str,[11,i%2,*lamps]))
     for n in (0,1,17,1000):
         yield f"4 {n}"
 
 def compare():
     import itertools
     import tempfile
-    suites = {"1":"camera","2":"voxels","3":"emitters","4":"models","5":"panels","6":"ticks","7":"terrain","8":"sprites","9":"phases"}
+    suites = {"1":"camera","2":"voxels","3":"emitters","4":"models","5":"panels","6":"ticks","7":"terrain","8":"sprites","9":"phases","10":"models","11":"lighting"}
     def selected():
         remaining = 0
         for row in scenes():
@@ -157,6 +172,19 @@ def compare():
                 sys.exit("Rust driver failed")
     print(f"{args.suite}: {rows} rows, {words} equal words",flush=True)
 
+def compare_page(fixture):
+    import itertools
+    binary = out / f"scene-{fixture.stem}.loomb"
+    expected = subprocess.check_output([swift,"page",fixture,binary]).splitlines()
+    actual = subprocess.check_output([rust,"page",binary]).splitlines()
+    for row,(a,b) in enumerate(itertools.zip_longest(expected,actual)):
+        if a != b:
+            for k,(x,y) in enumerate(itertools.zip_longest((a or b"").split(),(b or b"").split())):
+                if x != y:
+                    sys.exit(f"{fixture.stem} row {row}, word {k}, Swift {x}, Rust {y}")
+            sys.exit(f"{fixture.stem} row {row} differs")
+    print(f"{fixture.stem}: {len(expected)} rows, {sum(len(x.split()) for x in expected)} equal words",flush=True)
+
 def benchmark():
     mismatches = []
     for case in ["100", "1000", "model"]:
@@ -185,6 +213,10 @@ if not args.reuse_reference:
     build_reference()
 cargo("loom-scene-3d", "--example", "scene_compare")
 if not args.bench_only:
-    compare()
+    if args.suite != "page":
+        compare()
+    if args.suite in ("all","page"):
+        for fixture in sorted((crate / "tests/fixtures").glob("*.loom")):
+            compare_page(fixture)
 if args.bench or args.bench_only:
     benchmark()

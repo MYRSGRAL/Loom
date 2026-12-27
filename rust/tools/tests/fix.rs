@@ -149,3 +149,23 @@ fn links_out_of_the_folder_and_read_only_folders_refuse_changes() {
     }
     fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o755)).unwrap();
 }
+
+#[test]
+fn cost_json_orders_screen_paths_by_punctuation_case_and_number() {
+    let dir = Folder::new();
+    let names = [
+        "pane_aux",
+        "pane-detail",
+        "pane.detail",
+        "pane2",
+        "pane10",
+        "PaneAlpha",
+        "paneBeta",
+    ];
+    for name in names.iter().rev() {
+        dir.write(&format!("{name}.loom"), "Text(1)");
+    }
+    let output = Environment::default().check(&dir.0).unwrap().json();
+    let positions = names.map(|name| output.find(&format!("{name}.loom\"")).unwrap());
+    assert!(positions.windows(2).all(|p| p[0] < p[1]), "{output}");
+}

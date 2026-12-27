@@ -1,4 +1,5 @@
 import Foundation
+import LoomCompiler
 @testable import LoomCore
 @testable import Loom3D
 import LoomSIMD
@@ -170,11 +171,65 @@ func more(_ a:[Int]) {
             print([phase.gust,phase.wind,phase.gustTurns,phase.sway,phase.clouds.x,phase.clouds.y].map { String($0.bitPattern) }.joined(separator:" "),phase.cloudsMoving ? 1 : 0)
             dumpWords(words(phase.direction)+[phase.gustWave(F3(f(j+8),0,f(j+9)),Float(s.time)).bitPattern])
         }
+    case 10:
+        let count=a[1], end=3+3*count, faces=end+(a[2]==1 ? 3*count : 0)
+        let mesh=ModelPreviewPayload.Mesh(positions:(3..<end).map(f),normals:(end..<faces).map(f),texcoords:[],indices:a[faces...].map(UInt32.init),material:0)
+        let sub=ModelSubmesh3D(mesh)
+        dumpWords(words(sub.lo)+words(sub.hi))
+        for v in sub.vertices {dumpWords(words(F3(v.nx,v.ny,v.nz)))}
+    case 11:
+        let scene=Scene3DModel()
+        scene.linear=a[1] != 0
+        for j in stride(from:2,to:a.count,by:12) {
+            let n=Node3D(element)
+            n.kind = .light
+            n.lightKind = a[j]==0 ? .directional : a[j]==1 ? .ambient : .point
+            n.lightColor=Scene3DModel.rgb(UInt32(truncatingIfNeeded:a[j+1]))
+            n.visible=a[j+2] != 0
+            n.shadow=a[j+3] != 0
+            n.intensity=min(scene.linear ? 10000 : 100,max(0,f(j+4)))
+            n.range=max(0.01,f(j+5))
+            let d=v(j+6)
+            n.direction=simd_normalize(simd_length(d)<1e-4 ? F3(0,-1,0) : d)
+            n.shownPos=v(j+9)
+            scene.nodes.append(n)
+        }
+        scene.update()
+        let lights=SceneLighting3D(scene.nodes)
+        dumpWords(words(-lights.direction)+words(lights.color)+words(lights.ambient))
+        print(SceneShadows3D().active(lights,linear:scene.linear) ? 1 : 0,lights.points)
+        let pos=[lights.pointPos.0,lights.pointPos.1,lights.pointPos.2,lights.pointPos.3]
+        let colors=[lights.pointColor.0,lights.pointColor.1,lights.pointColor.2,lights.pointColor.3]
+        for i in 0..<lights.points {dumpWords(words(pos[i])+words(colors[i]))}
     case 4: model(a[1],bench:false)
     default: break
     }
 }
-if CommandLine.arguments.dropFirst().first == "model" { model(100000,bench:true) }
+func page(_ source: String, _ binary: String) throws {
+    let document = try LoomCompiler.compile(String(contentsOfFile: source, encoding: .utf8))
+    try Data(document.encoded()).write(to: URL(fileURLWithPath: binary))
+    let runtime = LoomRuntime(document: document, trust: .app)
+    let driver = SceneDriver3D(trust: .app)
+    for step in 0..<5 {
+        if step == 1 { _ = runtime.set(slot: 0, .int(5)) }
+        if step == 3 || step == 4 { _ = runtime.set(slot: 1, .bool(step == 4)) }
+        _ = runtime.flush()
+        guard let container = SceneDriver3D.containers(in: runtime.root).first else { throw CocoaError(.fileReadCorruptFile) }
+        container.frame=CGRect(x:0,y:0,width:64,height:64)
+        driver.sync(container)
+        _ = driver.draw(width:64,height:64)
+        dumpWords(words(driver.view.viewProj))
+        for n in driver.scene.nodes {
+            dumpWords(words(n.world)+words(n.instance))
+            if n.hasBounds { dumpWords(words(n.lo)+words(n.hi)) }
+        }
+        print(driver.pixels.map(String.init).joined(separator: " "))
+    }
+}
+if CommandLine.arguments.count==4 && CommandLine.arguments[1]=="page" {
+    try page(CommandLine.arguments[2],CommandLine.arguments[3])
+}
+else if CommandLine.arguments.dropFirst().first == "model" { model(100000,bench:true) }
 else if let arg = CommandLine.arguments.dropFirst().first, let n = Int(arg) { bench(n) }
 else {
     while let line = readLine() {

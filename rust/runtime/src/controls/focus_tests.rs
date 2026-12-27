@@ -443,3 +443,245 @@ fn wheel_on_child_moves_nearest_area_then_parent_in_the_same_turn() {
         [Change::Consumed]
     );
 }
+
+#[test]
+fn press_look_tracks_exit_return_cancellation_and_busy_controls() {
+    let mut f = Fixture::default();
+    let mut c = Controls::default();
+    let mut scene = f.scene();
+    let point = Point { x: 31., y: 1. };
+    scene.targets[1].control.tap = true;
+    scene.targets[1].press_feedback = true;
+    let events = [
+        Input::Press { point },
+        Input::MovePress {
+            point: Point { x: 105., y: 1. },
+            threshold: 3.,
+        },
+        Input::MovePress {
+            point,
+            threshold: 3.,
+        },
+        Input::MovePress {
+            point,
+            threshold: 3.,
+        },
+        Input::Release {
+            point,
+            window_local: None,
+            cancelled: true,
+        },
+    ]
+    .map(|event| TimedInput { time: 1., event });
+    assert_eq!(
+        c.batch(&mut scene, &events),
+        [
+            Change::PressLook(Some(1)),
+            Change::PressLook(None),
+            Change::PressLook(Some(1)),
+            Change::PressLook(None)
+        ]
+    );
+    scene.targets[1].control.busy = true;
+    assert!(c.batch(&mut scene, &events).is_empty());
+}
+
+#[test]
+fn nested_buttons_own_their_state_images() {
+    let mut nodes = [HitNode::default(); 4];
+    let mut targets = [Target::default(); 4];
+    let edges = [1, 2, 3].map(|child| HitEdge {
+        child,
+        pinned_shift: None,
+    });
+    for i in 0..3 {
+        nodes[i].children = TableRange {
+            start: i as u32,
+            count: 1,
+        };
+    }
+    targets[0].control.kind = Kind::Button;
+    targets[2].control.tap = true;
+    targets[3].state_content = true;
+    assert!(super::appearance::content_targets(&nodes, &edges, &mut targets).unwrap());
+    assert_eq!(
+        targets.map(|t| t.state_content),
+        [false, false, true, false]
+    );
+    targets[2].state_content = false;
+    targets[3].state_content = true;
+    nodes[3].hidden = true;
+    assert!(!super::appearance::content_targets(&nodes, &edges, &mut targets).unwrap());
+}
+
+#[test]
+fn horizontal_wheel_skips_disabled_child_and_keeps_owner_outside_row() {
+    use super::wheel::Phase;
+    let mut fixture = Fixture::default();
+    fixture.targets[0].on_swipe = Some(ActionId(6));
+    fixture.targets[1].on_swipe = Some(ActionId(7));
+    fixture.targets[1].control.disabled = true;
+    let mut c = Controls::default();
+    let wheel = |time, x, dx, phase| TimedInput {
+        time,
+        event: Input::Wheel {
+            point: Point { x, y: 15. },
+            dx,
+            dy: 0.,
+            precise: true,
+            phase,
+            momentum: Phase::None,
+            modifiers: 0,
+            inverted: true,
+        },
+    };
+    let mut scene = fixture.scene();
+    let changes = c.batch(
+        &mut scene,
+        &[
+            wheel(0., 35., -10., Phase::Began),
+            wheel(0.01, 180., -40., Phase::Changed),
+            wheel(0.02, 180., -1., Phase::Changed),
+            wheel(0.03, 180., 0., Phase::Ended),
+        ],
+    );
+    assert_eq!(
+        changes.last(),
+        Some(&Change::Swipe {
+            instance: 0,
+            action: ActionId(6),
+            direction: 1
+        })
+    );
+    for end in [Phase::Ended, Phase::Cancelled] {
+        let dx = if end == Phase::Ended { -50. } else { -80. };
+        let changes = c.batch(
+            &mut scene,
+            &[wheel(1., 35., dx, Phase::Began), wheel(1.1, 35., 0., end)],
+        );
+        assert_eq!(changes, [Change::Consumed, Change::Consumed]);
+    }
+}
+
+#[test]
+fn an_offered_row_precedes_the_enclosing_swipe_at_its_edges() {
+    use super::wheel::Phase;
+    let mut fixture = Fixture::default();
+    fixture.targets[0].on_swipe = Some(ActionId(11));
+    fixture.targets[0].has_reveal_rows = true;
+    fixture.targets[1].reveal_edge = Some(6.);
+    fixture.targets[1].reveal_sides = 1;
+    let mut controls = Controls::default();
+    let mut scene = fixture.scene();
+    let wheel = |phase, x, dx, inverted| TimedInput {
+        time: 0.,
+        event: Input::Wheel {
+            point: Point { x, y: 4. },
+            dx,
+            dy: 0.,
+            phase,
+            momentum: Phase::None,
+            modifiers: 0,
+            precise: true,
+            inverted,
+        },
+    };
+    for (x, dx, inverted, claims) in [
+        (31., 60., true, true),
+        (31., -60., false, true),
+        (45., 60., true, false),
+        (31., -60., true, false),
+    ] {
+        let changes = controls.batch(
+            &mut scene,
+            &[
+                wheel(Phase::Began, x, dx, inverted),
+                wheel(Phase::Changed, 119., 2., inverted),
+                wheel(Phase::Ended, 119., 0., inverted),
+            ],
+        );
+        if claims {
+            assert_eq!(changes.len(), 4);
+            let rows = changes
+                .iter()
+                .map(|c| {
+                    let Change::RowSwipe(g) = c else { panic!() };
+                    assert_eq!(g.instance, 1);
+                    (g.phase, g.translation)
+                })
+                .collect::<Vec<_>>();
+            let distance = if inverted { 62. } else { 58. };
+            assert_eq!(
+                rows,
+                [
+                    (Phase::Began, 0.),
+                    (Phase::Changed, 60.),
+                    (Phase::Changed, distance),
+                    (Phase::Ended, distance)
+                ]
+            );
+        } else {
+            assert!(matches!(
+                changes.last(),
+                Some(Change::Swipe { instance: 0, .. })
+            ));
+        }
+    }
+}
+
+#[test]
+fn swipe_drag_reports_start_relative_moves_and_cancellation_in_row_coordinates() {
+    use super::wheel::Phase;
+    let mut f = Fixture::default();
+    f.targets[0].has_reveal_rows = true;
+    f.targets[0].has_reveal_drags = true;
+    f.targets[1].reveal_edge = Some(0.);
+    f.targets[1].reveal_drag = true;
+    f.targets[1].reveal_sides = 2;
+    f.targets[1].rtl = true;
+    let wheel = |time, dx, phase| TimedInput {
+        time,
+        event: Input::Wheel {
+            point: Point { x: 35., y: 15. },
+            dx,
+            dy: 0.,
+            phase,
+            momentum: Phase::None,
+            precise: true,
+            inverted: true,
+            modifiers: 0,
+        },
+    };
+    let events = [
+        wheel(0., 3., Phase::Began),
+        wheel(0.015625, 12., Phase::Changed),
+        wheel(0.03125, 0., Phase::Cancelled),
+    ];
+    let mut c = Controls::default();
+    let mut scene = f.scene();
+    let reports: Vec<_> = c
+        .batch(&mut scene, &events)
+        .iter()
+        .map(|c| {
+            let Change::SwipeDrag { instance, report } = c else {
+                panic!()
+            };
+            assert_eq!(*instance, 1);
+            (
+                report.phase,
+                report.translation,
+                report.progress,
+                report.velocity,
+            )
+        })
+        .collect();
+    assert_eq!(
+        reports,
+        [
+            ("began", -0., 0., -0.),
+            ("changed", -3., -0.1, -0.),
+            ("changed", -15., -0.5, -960.),
+            ("cancelled", -15., -0.5, -960.)
+        ]
+    );
+}

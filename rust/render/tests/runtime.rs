@@ -603,3 +603,170 @@ fn page_snapshot_supplies_the_display_and_its_idle_revision() {
     assert_eq!(next.session, original.session);
     assert_ne!(next.resources, original.resources);
 }
+
+#[test]
+fn visible_text_uses_session_content_and_reuses_unchanged_shaping() {
+    use loom_render::{
+        bindings::{PageScene, Prepared},
+        list::{Revision, TextLine},
+        page_text::PageText,
+    };
+    use loom_runtime::page::{Page, Surface};
+    let bytes = include_bytes!("../../../Tests/Fixtures/format/format.v9.loomb");
+    let surface = Surface {
+        viewport: Size {
+            width: 400.,
+            height: 700.,
+        },
+        ..Surface::default()
+    };
+    let mut page = Page::open_bytes(bytes, Trust::App, &[], &[], surface, &mut Lines).unwrap();
+    let snapshot = page.snapshot().unwrap();
+    let mut rows = PageText::default();
+    let mut count = 0;
+    assert!(
+        rows.prepare(&snapshot, |r, out| {
+            assert!(!r.properties.is_empty());
+            assert!(r.inner.width > 0.);
+            assert_eq!(r.origin(r.inner.height), [r.inner.x, r.inner.y]);
+            let pos = r.origin(16.);
+            count += 1;
+            out.line(TextLine {
+                block: r.instance,
+                line: 0,
+                x: pos[0] as f32,
+                baseline: pos[1] as f32 + 12.,
+                scale: 1.,
+                opacity: 1.,
+                tint: None,
+            })
+        })
+        .unwrap()
+    );
+    let revision = Revision::from(&snapshot);
+    let scene = PageScene::new(
+        &snapshot,
+        Prepared {
+            text_rows: Some((&rows, revision)),
+            ..Prepared::default()
+        },
+    );
+    let frame = scene.frame();
+    let mut seen = 0;
+    for (i, layer) in frame.display.layers.iter().enumerate() {
+        for &op in frame.display.ops(i) {
+            if let Op::Text {
+                frame: rect,
+                color,
+                align,
+            } = op
+            {
+                let runs = frame.resources.text(layer, rect, color, align).unwrap();
+                assert_eq!(runs.len(), 1);
+                assert_eq!(runs[0].block, layer.instance);
+                assert!(frame.resources.attachments(layer).unwrap().is_empty());
+                seen += 1;
+            }
+        }
+    }
+    assert!(count > 0);
+    assert_eq!(count, seen);
+    let idle = page.step(&[], &[], surface, &mut Lines).unwrap();
+    assert!(
+        !rows
+            .prepare(&idle, |_, _| panic!("idle page reshaped text"))
+            .unwrap()
+    );
+    let changed = page
+        .step(
+            &[],
+            &[],
+            Surface {
+                resources: 1,
+                ..surface
+            },
+            &mut Lines,
+        )
+        .unwrap();
+    let invalid = PageScene::new(
+        &changed,
+        Prepared {
+            text_rows: Some((&rows, revision)),
+            ..Prepared::default()
+        },
+    );
+    let layer = changed
+        .display
+        .layers
+        .iter()
+        .enumerate()
+        .find(|(i, _)| {
+            changed
+                .display
+                .ops(*i)
+                .iter()
+                .any(|v| matches!(v, Op::Text { .. }))
+        })
+        .unwrap()
+        .1;
+    assert!(matches!(
+        invalid.frame().resources.attachments(layer),
+        Err(Error::Resource)
+    ));
+    assert_eq!(
+        rows.prepare(&changed, |_, _| Err(Error::Resource)),
+        Err(Error::Resource)
+    );
+    assert!(rows.revision().is_none());
+    assert!(matches!(rows.lines(layer), Err(Error::Resource)));
+    assert!(rows.prepare(&changed, |_, _| Ok(())).unwrap());
+    assert!(rows.lines(layer).unwrap().is_empty());
+}
+
+#[test]
+fn an_idle_parent_observes_child_frames_assets_replacement_and_removal() {
+    use loom_render::{bindings::HostedRevisions, list::Revision};
+    let mut clock = HostedRevisions::default();
+    let root = Revision {
+        session: 1,
+        display: 10,
+        resources: 3,
+    };
+    let child = Revision {
+        session: 2,
+        display: 9,
+        resources: 5,
+    };
+    let first = clock.apply(root, &[(21, child)]).unwrap();
+    for _ in 0..10_000 {
+        assert_eq!(clock.apply(root, &[(21, child)]).unwrap(), first);
+    }
+    let moved = Revision {
+        display: 11,
+        ..root
+    };
+    let own = clock.apply(moved, &[(21, child)]).unwrap();
+    assert_eq!(own.resources, first.resources);
+    assert_ne!(own.display, first.display);
+    let child = Revision {
+        display: 10,
+        ..child
+    };
+    let scrolled = clock.apply(moved, &[(21, child)]).unwrap();
+    assert_ne!(scrolled.resources, own.resources);
+    let child = Revision {
+        resources: 6,
+        ..child
+    };
+    let avatar = clock.apply(moved, &[(21, child)]).unwrap();
+    assert_ne!(avatar.resources, scrolled.resources);
+    assert_eq!(
+        clock.apply(moved, &[(21, child), (21, child)]),
+        Err(Error::Index)
+    );
+    assert_eq!(clock.apply(moved, &[(21, child)]).unwrap(), avatar);
+    let replaced = clock.apply(moved, &[(22, child)]).unwrap();
+    assert_ne!(replaced.resources, avatar.resources);
+    let removed = clock.apply(moved, &[]).unwrap();
+    assert_ne!(replaced.resources, removed.resources);
+}

@@ -100,6 +100,7 @@ impl Camera {
         }
     }
 }
+#[derive(Clone, Copy)]
 pub struct Projection {
     pub matrix: Matrix,
     pub planes: [V4; 6],

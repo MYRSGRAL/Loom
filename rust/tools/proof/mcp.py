@@ -19,7 +19,8 @@ def probes():
     yield [init, frame("tools/list"), frame("tools/list")]
     yield [b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n', frame("ping")[:-1]]
     yield [b"x" * ((8 << 20) + 1) + b"\n", frame("ping")]
-    for name, args in [("pair", {}), ("logs", {"project": "p", "since": True}), ("read_file", {"path": 1}),
+    for name, args in [("check", {}), ("check", {"screen": "chatlist.list", "fix": "yes"}),
+                       ("check", {"project": "p", "screen": "chatlist.list"}), ("pair", {}), ("logs", {"project": "p", "since": True}), ("read_file", {"path": 1}),
                        ("docs", []), ("docs", {}), ("goto", {"version": -1}), ("undo", {"steps": True}),
                        ("edit_screen", {"edits": [{"old": False}]}), ("skin_import", {"files": {"a": 1}}),
                        ("graph", {"offset": 1.5}), ("previews", {"variants": []}), ("read_screen", {"id": "../a"})]:
@@ -57,5 +58,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("swift")
     parser.add_argument("rust")
+    parser.add_argument("--benchmark")
     args = parser.parse_args()
-    raise SystemExit(not compare(args.swift, args.rust))
+    ok = compare(args.swift, args.rust)
+    if ok and args.benchmark:
+        from release import measure
+        stream = frame("initialize", {"protocolVersion": "2025-11-25"})
+        stream += b"".join(frame("tools/list", identifier=i) for i in range(2, 130))
+        measure(args.swift, args.rust, args.benchmark, ["mcp"], 7, stream)
+    raise SystemExit(not ok)

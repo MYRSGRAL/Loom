@@ -59,3 +59,107 @@ fn generated_and_model_meshes_keep_their_render_attributes() {
     assert_eq!(v.uv, [0., 1.]);
     assert_eq!(v.normal, [0., 0., 1.]);
 }
+
+fn two_meshes() -> Vec<u8> {
+    let mut words = vec![0x334d4754, 1, 1, 0, 2];
+    words.extend([
+        1f32.to_bits(),
+        0,
+        0,
+        1f32.to_bits(),
+        0,
+        0.5f32.to_bits(),
+        u32::MAX,
+        1,
+        1,
+    ]);
+    for x in [0f32, 4.] {
+        words.extend([3, 1, 0, 0]);
+        words.extend([x, 0., 0., x + 1., 0., 0., x, 1., 0.].map(f32::to_bits));
+        words.extend([0, 1, 2]);
+    }
+    words.into_iter().flat_map(u32::to_le_bytes).collect()
+}
+
+#[test]
+fn arriving_model_replaces_all_submeshes_in_one_snapshot() {
+    let bytes = two_meshes();
+    let model = loom_model_payload::decode(&bytes, Trust::App.payload_limits()).unwrap();
+    let asset = ModelAsset::prepare(&model, Trust::App).unwrap();
+    let mut d = Driver::new(Trust::App);
+    let id = Id {
+        index: 0,
+        generation: 1,
+    };
+    let f = d.frame(
+        0.,
+        [60.; 2],
+        &[
+            Command::Add(None, Node::default()),
+            Command::Model(id, Some(7)),
+        ],
+        &mut NoPhysics,
+        &mut Rest,
+    );
+    assert!(f.picture.instances.is_empty());
+    d.model_asset(7, Some(asset)).unwrap();
+    let f = d.frame(0., [60.; 2], &[], &mut NoPhysics, &mut Rest);
+    assert_eq!(f.picture.instances.len(), 2);
+    assert_eq!(f.snapshot.get(id).unwrap().bounds.unwrap().hi, [5., 1., 0.]);
+    assert_eq!(f.picture.instances[0].mesh.indices(), [0, 1, 2]);
+    assert_eq!(
+        f.picture.instances[1].mesh.vertices()[0].position,
+        [4., 0., 0.]
+    );
+    assert!(
+        f.picture
+            .instances
+            .iter()
+            .all(|i| i.color == 0xff0000ff && !i.surface.culls && i.surface.flips_back)
+    );
+    d.model_asset(7, None).unwrap();
+    let f = d.frame(0., [60.; 2], &[], &mut NoPhysics, &mut Rest);
+    assert!(f.picture.instances.is_empty());
+    assert!(f.snapshot.get(id).unwrap().bounds.is_none());
+}
+
+#[test]
+fn source_scopes_trust_and_replacement_isolate_shared_models() {
+    use std::sync::Arc;
+    let mut library = ModelLibrary::default();
+    let bytes: Arc<[u8]> = two_meshes().into();
+    library.register("hero", Some(bytes.clone()));
+    assert!(library.registered("hero"));
+    let app = library.asset("hero", None, None, Trust::App).unwrap();
+    let same = library.asset("hero", None, None, Trust::App).unwrap();
+    assert!(Arc::ptr_eq(&app, &same));
+    assert!(matches!(
+        library.asset("hero", Some("page"), None, Trust::User),
+        Err(AssetError::Missing)
+    ));
+    let scoped = library
+        .asset("hero", Some("page"), Some(&bytes), Trust::User)
+        .unwrap();
+    assert!(!Arc::ptr_eq(&app, &scoped));
+    let mut restricted = Driver::new(Trust::User);
+    assert!(restricted.model_resource(0, Some(app)).is_err());
+    restricted.model_resource(0, Some(scoped)).unwrap();
+    library.register("hero", Some(Arc::from([0u8])));
+    assert_eq!(library.cached(), (0, 0));
+    assert!(matches!(
+        library.asset("hero", None, None, Trust::User),
+        Err(AssetError::Payload(_))
+    ));
+    library.register("hero", None);
+    assert!(!library.registered("hero"));
+    for i in 0..70 {
+        library
+            .asset("hero", Some(&i.to_string()), Some(&bytes), Trust::App)
+            .unwrap();
+    }
+    assert_eq!(library.cached().0, ModelLibrary::MAX_ASSETS);
+    assert!(library.cached().1 <= ModelLibrary::MAX_BYTES);
+    assert!(library.asset("hero", Some("0"), None, Trust::App).is_err());
+    library.clear_cache();
+    assert_eq!(library.cached(), (0, 0));
+}

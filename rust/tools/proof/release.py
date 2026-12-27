@@ -8,14 +8,14 @@ import statistics
 import subprocess
 
 
-def measure(swift, rust, destination, args, runs):
+def measure(swift, rust, destination, args, runs, stream=None):
     programs = dict(swift=swift, rust=rust)
     observations = {name: [] for name in programs}
     reference = None
     env = dict(os.environ, SWIFT_DETERMINISTIC_HASHING="1")
     for i in range(runs):
         for name in list(programs)[::1 if i % 2 == 0 else -1]:
-            p = subprocess.run(["/usr/bin/time", "-l", programs[name], *args], capture_output=True, env=env)
+            p = subprocess.run(["/usr/bin/time", "-l", programs[name], *args], capture_output=True, env=env, input=stream)
             elapsed = re.search(rb"(?m)^\s*(\d+\.\d+) real", p.stderr)
             rss = re.search(rb"(\d+)  maximum resident", p.stderr)
             if not elapsed or not rss:
@@ -28,6 +28,8 @@ def measure(swift, rust, destination, args, runs):
             observations[name].append([float(elapsed[1]), int(rss[1])])
     result = dict(args=args, output_bytes=len(reference[1]), platform=f"{platform.system()} {platform.machine()}",
                   columns=["wall_s", "maximum_rss_bytes"], **observations)
+    if stream is not None:
+        result["input_bytes"] = len(stream)
     Path(destination).write_text(json.dumps(result, indent=2) + "\n")
     print({name: [statistics.median(column) for column in zip(*values)] for name, values in observations.items()})
 

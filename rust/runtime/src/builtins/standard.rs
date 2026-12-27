@@ -468,17 +468,10 @@ pub(crate) fn resolve(
                     format!("{:.digits$}%", n * 100.0)
                 }
                 "format.number" => {
-                    let valid = match first {
-                        Int(i) => i.unsigned_abs() < 1_000_000_000_000_000_000,
-                        _ => n.abs() < 1e18,
-                    };
-                    if !valid {
+                    let Some(integer) =
+                        super::locale_integer::LocaleInteger::library_number(v, first)
+                    else {
                         return Ok(Null);
-                    }
-                    let integer = if let Int(n) = first {
-                        n
-                    } else {
-                        n.round() as i64
                     };
                     let [Int(observed), rest @ ..] = facts else {
                         return Err(Error::Unsupported("locale grouping"));

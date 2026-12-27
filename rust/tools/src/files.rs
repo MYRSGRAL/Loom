@@ -63,33 +63,82 @@ pub fn module_root(file: &Path) -> &Path {
         .unwrap_or(dir)
 }
 
-pub fn module(root: &Path, name: &str, importer: Option<&str>) -> Result<ModuleSource, String> {
+fn module_file(
+    root: &Path,
+    name: &str,
+    importer: Option<&str>,
+) -> Result<(PathBuf, Vec<u8>), String> {
     if name
         .split_once(':')
         .is_some_and(|(prefix, _)| !prefix.contains('/'))
     {
         return Err("expected a relative .loom module path or a built-in loom: module".into());
     }
-    let dir = if let Some(importer) = importer {
-        let path = Path::new(importer);
-        if !path.starts_with(root) {
+    let root = root.canonicalize().map_err(|e| e.to_string())?;
+    let directory = if let Some(importer) = importer {
+        let parent = Path::new(importer)
+            .parent()
+            .ok_or("module importer leaves the source directory")?;
+        let parent = parent.canonicalize().map_err(|e| e.to_string())?;
+        if !parent.starts_with(&root) {
             return Err("module importer leaves the source directory".into());
         }
-        path.parent().unwrap_or(root)
+        parent
     } else {
-        root
+        root.clone()
     };
-    let path = dir.join(name).canonicalize().map_err(|e| e.to_string())?;
-    if path == root || !path.starts_with(root) {
+    let path = directory
+        .join(name)
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
+    if path == root || !path.starts_with(&root) {
         return Err("module path leaves the source directory".into());
     }
     let data = bytes(&path, 1 << 20, true)
         .map_err(|_| "module must be a regular file of at most 1 MiB")?;
+    Ok((path, data))
+}
+
+pub fn module(root: &Path, name: &str, importer: Option<&str>) -> Result<ModuleSource, String> {
+    let (path, data) = module_file(root, name, importer)?;
     let text = String::from_utf8(data).map_err(|_| "module must be UTF-8 and at most 1 MiB")?;
     Ok(ModuleSource {
         id: path.to_string_lossy().into_owned(),
         text,
     })
+}
+
+pub fn text_resource(file: &Path, name: &str) -> Option<String> {
+    let folder = file.parent().unwrap_or(file);
+    let path = profile_path(folder, name).ok()?;
+    String::from_utf8(bytes(&path, loom_svg::Limits::APP.max_source_bytes, true).ok()?).ok()
+}
+
+pub fn compile_checked(
+    source: &str,
+    options: &loom_compiler::Options<'_>,
+) -> Result<loom_compiler::Compiled, loom_compiler::CompileError> {
+    compile_file(source, options, true)
+}
+
+pub fn compile_file(
+    source: &str,
+    options: &loom_compiler::Options<'_>,
+    performance_checks: bool,
+) -> Result<loom_compiler::Compiled, loom_compiler::CompileError> {
+    let Some(file) = options.source_id.map(Path::new) else {
+        return if performance_checks {
+            loom_compiler::compile_with_performance_checks(source, options)
+        } else {
+            loom_compiler::compile(source, options)
+        };
+    };
+    let root = module_root(file);
+    let resource = |name: &str| text_resource(file, name);
+    let binary = |name: &str, importer: Option<&str>| {
+        module_file(root, name, importer).map(|(_, bytes)| bytes)
+    };
+    loom_compiler::compile_with_assets(source, options, &resource, &binary, None, performance_checks)
 }
 
 pub fn is_module(source: &str) -> bool {

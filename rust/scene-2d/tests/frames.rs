@@ -363,3 +363,43 @@ fn compactionPreservesLiveHandlesAndRegistrationOrder() {
         [252, next]
     );
 }
+
+fn check_spatial_projection(origin: Point) {
+    let camera = CameraView {
+        center: [600., 50.],
+        size: [200., 100.],
+        zoom: 1.,
+    };
+    let bell = SpatialSource::Body([12., 1.]);
+    let lamp = SpatialSource::CameraChild {
+        frame: [origin[0], origin[1], 10., 10.],
+        offset: [615., 65.],
+    };
+    for (element, x, y) in [(bell, 100., 50.), (lamp, 120., 70.)] {
+        assert!(element.contains());
+        let position = element
+            .position(Some(camera), 50., origin, |[x, y]| {
+                [origin[0] + x, origin[1] + y]
+            })
+            .unwrap();
+        assert!((position[0] as f64 - (origin[0] + x)).abs() <= 0.6);
+        assert!((position[1] as f64 - (origin[1] + y)).abs() <= 0.6);
+        assert_eq!(position[2], 0.);
+    }
+    assert!(!SpatialSource::Outside.contains());
+    assert!(
+        SpatialSource::Outside
+            .position(None, 1., origin, |p| p)
+            .is_none()
+    );
+}
+
+#[test]
+fn testSpatialAudioPositionsAreSeenThroughTheCamera() {
+    check_spatial_projection([0., 0.]);
+}
+
+#[test]
+fn testASoundIsHeardWhereTheCameraShowsItsBody() {
+    check_spatial_projection([23., 11.]);
+}

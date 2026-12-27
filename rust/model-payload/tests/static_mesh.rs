@@ -92,3 +92,55 @@ fn malformed_values_and_precedence() {
     bytes[end - 4..].copy_from_slice(&1u32.to_le_bytes());
     assert_eq!(decode(&bytes, limits).unwrap_err(), Error::Malformed);
 }
+
+#[test]
+fn signed_budgets_retain_the_first_applicable_refusal() {
+    use loom_model_payload::{SignedLimits, decode_with_signed_limits};
+    let bytes = fixture();
+    let normal = SignedLimits::from(Limits::STANDARD);
+    let empty_bytes = SignedLimits {
+        payload_bytes: -1,
+        ..normal
+    };
+    assert_eq!(
+        decode_with_signed_limits(&[], empty_bytes).unwrap_err(),
+        Error::LimitExceeded
+    );
+    let no_joints = SignedLimits {
+        joints: -1,
+        ..normal
+    };
+    assert_eq!(
+        decode_with_signed_limits(&bytes[..8], no_joints).unwrap_err(),
+        Error::Malformed
+    );
+    assert_eq!(
+        decode_with_signed_limits(&bytes, no_joints).unwrap_err(),
+        Error::LimitExceeded
+    );
+    let no_names = SignedLimits {
+        name_bytes: -1,
+        ..normal
+    };
+    assert_eq!(
+        decode_with_signed_limits(&bytes, no_names).unwrap_err(),
+        Error::LimitExceeded
+    );
+    let mut trailing = bytes.clone();
+    trailing.push(0);
+    assert_eq!(
+        decode_with_signed_limits(&trailing, no_names).unwrap_err(),
+        Error::Malformed
+    );
+    let no_file = SignedLimits {
+        file_bytes: -1,
+        events: -1,
+        ..normal
+    };
+    let model = decode_with_signed_limits(&bytes, no_file).unwrap();
+    assert_eq!(model.encoded(), bytes);
+    assert_eq!(
+        model.meshes()[0].positions.little_endian_bytes(),
+        [0, 0, 0, 128, 1, 0, 0, 0, 0, 0, 0, 0]
+    );
+}

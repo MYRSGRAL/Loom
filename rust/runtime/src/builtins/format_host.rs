@@ -224,6 +224,9 @@ pub(crate) fn finish(
             }
             Ok(Null)
         }
+        (65, [Double(seconds), Int(day)]) => {
+            locale::historical_instant(c, arena, first, *seconds, *day)
+        }
         (67, [Double(start), Double(end)]) => {
             if !start.is_finite() || !end.is_finite() || start > end {
                 return Err(Error::InvalidReference);

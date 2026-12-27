@@ -31,3 +31,11 @@ pub(super) fn reciprocal_root(x: f32) -> f32 {
     }
     r
 }
+
+pub(super) fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    std::array::from_fn(|i| {
+        let j = (i + 1) % 3;
+        let k = (i + 2) % 3;
+        a[j].mul_add(b[k], -a[k] * b[j])
+    })
+}

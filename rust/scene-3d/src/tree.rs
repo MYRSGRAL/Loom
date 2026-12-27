@@ -94,8 +94,27 @@ impl Default for Placed {
         }
     }
 }
+#[derive(Clone, Copy, Debug)]
+pub struct AuthoredNode {
+    pub key: u64,
+    pub parent: Option<u64>,
+    pub node: Node,
+    pub motion: Option<Motion>,
+    pub surface: Option<Surface>,
+    pub model: Option<u32>,
+    pub emitter: bool,
+    pub panel: Option<PanelStyle>,
+    pub navigation_order: Option<usize>,
+    pub light: Option<Lamp>,
+}
+
 #[derive(Clone, Copy)]
 pub enum Command<'a> {
+    Game(GameCommand),
+    AuthoredEmitter(u64, &'a EmitterSpec),
+    Sync(&'a AuthoredNode),
+    Detach(u64),
+    Forget(u64),
     Tag(Id, Option<u32>),
     Model(Id, Option<u32>),
     Surface(Id, Option<Surface>),
@@ -110,6 +129,10 @@ pub enum Command<'a> {
     Tween(Id, Pose, f64, Option<Curve>),
 }
 pub trait Physics {
+    fn characters(&self) -> &[(u32, V)] {
+        &[]
+    }
+    fn walk(&mut self, _commands: &[Walk]) {}
     fn step(&mut self, dt: f32, commands: &[Command], outputs: &mut Vec<(Id, Pose)>);
 }
 pub struct NoPhysics;
@@ -155,8 +178,12 @@ struct Tween {
 }
 #[derive(Default)]
 struct Tables {
+    authored: std::collections::HashMap<u64, Id>,
+    keys: Vec<Option<u64>>,
     tags: Vec<Option<u32>>,
     models: Vec<(Id, u32)>,
+    model_slots: Vec<Option<u32>>,
+    model_bounds: std::collections::HashMap<u32, Bounds>,
     model_changes: Vec<(Id, Bounds)>,
     surfaces: Vec<Option<Surface>>,
     links: Vec<Link>,
@@ -170,6 +197,9 @@ struct Tables {
     changed: Vec<usize>,
     groups: Vec<usize>,
     stack: Vec<usize>,
+    panels: Vec<(Id, PanelStyle)>,
+    navigation_faces: std::collections::HashMap<usize, usize>,
+    navigation_dirty: bool,
     emitters: Vec<(Id, Emitter)>,
     lamps: Vec<(Id, Lamp)>,
     added: Vec<Id>,
@@ -190,9 +220,6 @@ pub struct Snapshot<'a> {
     pub rejected: usize,
 }
 impl Snapshot<'_> {
-    pub(crate) fn capacity(&self) -> usize {
-        self.data.links.len()
-    }
     pub fn surface(&self, id: Id) -> Option<Surface> {
         self.data
             .surfaces
@@ -200,10 +227,48 @@ impl Snapshot<'_> {
             .as_ref()
             .copied()
     }
+    pub fn authored(&self, key: u64) -> Option<Id> {
+        self.data.authored.get(&key).copied()
+    }
+    pub fn model(&self, id: Id) -> Option<u32> {
+        self.data
+            .model_slots
+            .get(self.data.resolve(id)?)
+            .copied()
+            .flatten()
+    }
     pub fn models(&self) -> &[(Id, u32)] {
         &self.data.models
     }
+    pub fn key(&self, id: Id) -> Option<u64> {
+        self.data
+            .keys
+            .get(self.data.resolve(id)?)
+            .copied()
+            .flatten()
+    }
+    pub fn parent(&self, id: Id) -> Option<Id> {
+        let i = self.data.links[self.data.resolve(id)?].parent;
+        (i != NONE).then(|| self.data.id(i))
+    }
     pub fn hit(&self, id: Id, tag: u32, margin: f32) -> Option<Id> {
+        self.hit_in(
+            id,
+            margin,
+            self.data
+                .tags
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| **t == Some(tag))
+                .filter_map(|(i, _)| self.at(i).map(|p| p.0)),
+        )
+    }
+    pub fn hit_in(
+        &self,
+        id: Id,
+        margin: f32,
+        mut candidates: impl Iterator<Item = Id>,
+    ) -> Option<Id> {
         if !(margin.abs() <= 1e6) {
             return None;
         }
@@ -211,14 +276,14 @@ impl Snapshot<'_> {
         let padding = [margin, 0., margin];
         let lo = add(a.lo, padding);
         let hi = sub(a.hi, padding);
-        self.data.tags.iter().enumerate().find_map(|(i, t)| {
-            if *t != Some(tag) || i == id.index as usize {
-                return None;
-            }
-            let (candidate, p) = self.at(i)?;
-            let b = p.bounds?;
-            (p.shown && (0..3).all(|axis| lo[axis] < b.hi[axis] && hi[axis] > b.lo[axis]))
-                .then_some(candidate)
+        candidates.find(|&candidate| {
+            candidate != id
+                && self.get(candidate).is_some_and(|p| {
+                    p.shown
+                        && p.bounds.is_some_and(|b| {
+                            (0..3).all(|axis| lo[axis] < b.hi[axis] && hi[axis] > b.lo[axis])
+                        })
+                })
         })
     }
     pub fn pick(&self, o: V, d: V, mut accepts: impl FnMut(Id) -> bool) -> Option<(Id, V)> {
@@ -245,6 +310,9 @@ impl Snapshot<'_> {
             }
         }
         best.map(|(t, id)| (id, add(o, scale(d, t))))
+    }
+    pub fn panels(&self) -> &[(Id, PanelStyle)] {
+        &self.data.panels
     }
     pub fn emitters(&self) -> impl Iterator<Item = (Id, &Emitter)> {
         self.data
@@ -273,11 +341,70 @@ impl Snapshot<'_> {
     }
 }
 impl Scene {
+    pub(crate) fn is_panel(&self, id: Id) -> bool {
+        self.data.panels.iter().any(|p| p.0 == id)
+    }
+    pub(crate) fn update_navigation(&mut self, nav: &mut Navigation) {
+        let d = &mut self.data;
+        if !std::mem::take(&mut d.navigation_dirty) {
+            return;
+        }
+        nav.polygons.clear();
+        for (&i, &order) in &d.navigation_faces {
+            let Some(placed) = d.placed.get(i) else {
+                continue;
+            };
+            let Some(b) = placed.bounds else { continue };
+            let mesh = d.surfaces.get(i).copied().flatten().map(|s| s.mesh);
+            let polygon = if matches!(mesh, Some(0 | 2)) {
+                let y = if mesh == Some(0) { 0.5 } else { 0. };
+                [
+                    [-0.5, y, 0.5],
+                    [0.5, y, 0.5],
+                    [0.5, y, -0.5],
+                    [-0.5, y, -0.5],
+                ]
+                .map(|v| xyz(transform(placed.instance, point(v))))
+            } else {
+                [
+                    [b.lo[0], b.hi[1], b.hi[2]],
+                    [b.hi[0], b.hi[1], b.hi[2]],
+                    [b.hi[0], b.hi[1], b.lo[2]],
+                    [b.lo[0], b.hi[1], b.lo[2]],
+                ]
+            };
+            nav.polygons.push(crate::game::WalkableFace(order, polygon));
+        }
+        nav.polygons.sort_unstable_by_key(|p| p.0);
+        nav.polygons.truncate(loom_game::MAX_POLYGONS);
+        nav.mesh =
+            (!nav.polygons.is_empty()).then(|| loom_game::NavMesh::new(&nav.polygons, 0.35, 0.05));
+    }
+    pub fn authored(&self, key: u64) -> Option<Id> {
+        self.data.authored.get(&key).copied()
+    }
     pub fn new(trust: Trust) -> Self {
         Self {
             trust,
             limits: trust.limits(),
             data: Tables::default(),
+        }
+    }
+    pub(crate) fn install_bounds(&mut self, asset: u32, bounds: Option<Bounds>) {
+        let d = &mut self.data;
+        if let Some(b) = bounds {
+            d.model_bounds.insert(asset, b);
+        } else {
+            d.model_bounds.remove(&asset);
+        }
+        for j in 0..d.models.len() {
+            let (id, index) = d.models[j];
+            if index == asset {
+                if let Some(i) = d.resolve(id) {
+                    d.nodes[i].shape = bounds;
+                    d.queue(i);
+                }
+            }
         }
     }
     pub fn frame(
@@ -328,6 +455,9 @@ impl Scene {
         }
         d.advance(time);
         d.update(time as f32);
+        if !d.navigation_faces.is_empty() {
+            d.navigation_dirty |= d.changed.iter().any(|i| d.navigation_faces.contains_key(i));
+        }
         let mut left = self.trust.particles();
         for (id, e) in &mut d.emitters {
             let p = &d.placed[id.index as usize];
@@ -336,18 +466,24 @@ impl Scene {
                 left = left.saturating_sub(e.particles().len())
             }
         }
-        Snapshot {
-            data: d,
-            changed: &d.changed,
-            added: &d.added,
-            removed: &d.removed,
-            moving: !d.movements.is_empty(),
-            tweening: !d.tweens.is_empty(),
-            rejected,
-        }
+        d.snapshot(rejected)
+    }
+    pub fn snapshot(&self) -> Snapshot<'_> {
+        self.data.snapshot(0)
     }
 }
 impl Tables {
+    fn snapshot(&self, rejected: usize) -> Snapshot<'_> {
+        Snapshot {
+            data: self,
+            changed: &self.changed,
+            added: &self.added,
+            removed: &self.removed,
+            moving: !self.movements.is_empty(),
+            tweening: !self.tweens.is_empty(),
+            rejected,
+        }
+    }
     fn id(&self, i: usize) -> Id {
         Id {
             index: i as u32,
@@ -425,6 +561,79 @@ impl Tables {
     }
     fn command(&mut self, c: Command, time: f64, limit: usize) -> Option<()> {
         match c {
+            Command::Game(_) => (),
+            Command::AuthoredEmitter(key, spec) => {
+                self.command(
+                    Command::Emitter(*self.authored.get(&key)?, Some(spec)),
+                    time,
+                    limit,
+                )?;
+            }
+            Command::Sync(authored) => {
+                let parent = match authored.parent {
+                    Some(key) => Some(*self.authored.get(&key)?),
+                    None => None,
+                };
+                let id = if let Some(&id) = self.authored.get(&authored.key) {
+                    let i = self.resolve(id)?;
+                    if self.links[i].parent != self.parent(parent)? {
+                        self.command(Command::Parent(id, parent), time, limit)?;
+                    }
+                    self.command(Command::Set(id, authored.node), time, limit)?;
+                    id
+                } else {
+                    self.command(Command::Add(parent, authored.node), time, limit)?;
+                    let id = *self.added.last()?;
+                    let i = id.index as usize;
+                    if self.keys.len() <= i {
+                        self.keys.resize(i + 1, None);
+                    }
+                    self.keys[i] = Some(authored.key);
+                    self.authored.insert(authored.key, id);
+                    id
+                };
+                if let Some(style) = authored.panel {
+                    if let Some((_, p)) = self.panels.iter_mut().find(|p| p.0 == id) {
+                        *p = style;
+                    } else {
+                        self.panels.push((id, style));
+                    }
+                } else if !self.panels.is_empty() {
+                    self.panels.retain(|p| p.0 != id);
+                }
+                let index = id.index as usize;
+                if let Some(order) = authored.navigation_order {
+                    self.navigation_dirty |=
+                        self.navigation_faces.insert(index, order) != Some(order);
+                } else {
+                    self.navigation_dirty |= self.navigation_faces.remove(&index).is_some();
+                }
+                self.command(Command::Move(id, authored.motion), time, limit)?;
+                self.command(Command::Surface(id, authored.surface), time, limit)?;
+                self.command(Command::Lamp(id, authored.light), time, limit)?;
+                if !authored.emitter && !self.emitters.is_empty() {
+                    self.command(Command::Emitter(id, None), time, limit)?;
+                }
+                if authored.model.is_some()
+                    || self
+                        .model_slots
+                        .get(id.index as usize)
+                        .is_some_and(Option::is_some)
+                {
+                    self.command(Command::Model(id, authored.model), time, limit)?;
+                    if authored.model.is_none() {
+                        self.nodes[id.index as usize].shape = authored.node.shape;
+                    }
+                }
+            }
+            Command::Detach(key) => {
+                let id = *self.authored.get(&key)?;
+                self.command(Command::Parent(id, None), time, limit)?;
+            }
+            Command::Forget(key) => {
+                let id = *self.authored.get(&key)?;
+                self.command(Command::Remove(id), time, limit)?;
+            }
             Command::Tag(id, tag) => {
                 let i = self.resolve(id)?;
                 if self.tags.len() <= i {
@@ -442,6 +651,16 @@ impl Tables {
             }
             Command::Model(id, asset) => {
                 let i = self.resolve(id)?;
+                if self.model_slots.len() <= i {
+                    self.model_slots.resize(i + 1, None);
+                }
+                let previous = self.model_slots[i];
+                self.model_slots[i] = asset;
+                if let Some(b) = asset.and_then(|k| self.model_bounds.get(&k)) {
+                    self.nodes[i].shape = Some(*b);
+                } else if previous.is_some_and(|k| self.model_bounds.contains_key(&k)) {
+                    self.nodes[i].shape = None;
+                }
                 if let Some(a) = asset {
                     if let Some(pair) = self.models.iter_mut().find(|x| x.0 == id) {
                         pair.1 = a
@@ -513,6 +732,13 @@ impl Tables {
                     self.stop_tween(j);
                     self.stop_motion(j);
                     self.removed.push(self.id(j));
+                    self.navigation_dirty |= self.navigation_faces.remove(&j).is_some();
+                    if let Some(s) = self.model_slots.get_mut(j) {
+                        *s = None;
+                    }
+                    if let Some(key) = self.keys.get_mut(j).and_then(Option::take) {
+                        self.authored.remove(&key);
+                    }
                     if let Some(surface) = self.surfaces.get_mut(j) {
                         *surface = None
                     }
@@ -527,6 +753,8 @@ impl Tables {
                 self.models
                     .retain(|(id, _)| self.links[id.index as usize].alive);
                 self.lamps
+                    .retain(|(id, _)| self.links[id.index as usize].alive);
+                self.panels
                     .retain(|(id, _)| self.links[id.index as usize].alive);
                 self.emitters
                     .retain(|(id, _)| self.links[id.index as usize].alive);

@@ -67,6 +67,15 @@ fn prefix<'a>(s: &'a str, marker: &str) -> Option<&'a str> {
 fn fits(s: &str) -> bool {
     s.len() <= 64 || s.len() <= 160 && (prefix(s, "mix").is_some() || s.contains("|mix"))
 }
+fn rgba_text(value: u32, bytes: &mut [u8; 9]) -> &str {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    bytes[0] = b'#';
+    for (pair, channel) in bytes[1..].chunks_exact_mut(2).zip(value.to_be_bytes()) {
+        pair[0] = HEX[(channel >> 4) as usize];
+        pair[1] = HEX[(channel & 15) as usize];
+    }
+    std::str::from_utf8(bytes).unwrap()
+}
 fn components(packed: u32) -> [f64; 4] {
     packed.to_be_bytes().map(|v| v as f64 / 255.0)
 }
@@ -295,13 +304,10 @@ impl<'a> Color<'a> {
         }
     }
     fn write(&self, out: &mut String) {
-        use std::fmt::Write;
         let number = |n: f64| double_text((n * 10000.0).round() / 10000.0);
         match self {
             Self::Token(s) => out.push_str(s),
-            Self::Rgba(v) => {
-                let _ = write!(out, "#{v:08x}");
-            }
+            Self::Rgba(v) => out.push_str(rgba_text(*v, &mut [0; 9])),
             Self::Pair(p) => {
                 p.0.write(out);
                 out.push('|');
@@ -560,6 +566,9 @@ pub(super) fn call(
         _ => None,
     };
     let Some(color) = result else { return Ok(Null) };
+    if let Color::Rgba(packed) = color {
+        return arena.push_text(rgba_text(packed, &mut [0; 9]));
+    }
     let mut output = std::string::String::new();
     color.write(&mut output);
     let allowed = match op {

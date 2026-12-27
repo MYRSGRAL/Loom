@@ -20,6 +20,10 @@ mod runtime_batch;
 
 use loom_render::clip::RoundedRect;
 
+#[path = "desktop_page.rs"]
+mod desktop_page;
+pub(crate) use desktop_page::DesktopPage;
+
 #[path = "cut.rs"]
 mod cut;
 
@@ -37,6 +41,27 @@ pub use damage::Damage;
 pub mod resources;
 
 #[derive(Default)]
+pub struct PageContent<'a> {
+    pub bindings: loom_render::bindings::Prepared<'a>,
+    pub children: &'a [(u32, Revision)],
+}
+
+pub fn with_page_scene<'a, T>(
+    handle: u64,
+    clock: &mut loom_render::bindings::HostedRevisions,
+    prepare: impl FnOnce(&loom_render::runtime::Snapshot<'_, 'static>) -> Result<PageContent<'a>, Error>,
+    draw: impl FnOnce(&loom_render::bindings::PageScene<'_>) -> Result<T, Error>,
+) -> Result<T, Error> {
+    loom_bridge::with_page_snapshot(handle, |snapshot| {
+        let content = prepare(&snapshot)?;
+        let scene = loom_render::bindings::PageScene::new(&snapshot, content.bindings)
+            .track_children(clock, content.children)?;
+        draw(&scene)
+    })
+    .ok_or(Error::Resource)?
+}
+
+#[derive(Default)]
 pub struct Presenter {
     stage: Stage,
     scene: Option<Scene>,
@@ -45,6 +70,22 @@ pub struct Presenter {
 }
 
 impl Presenter {
+    pub fn present_page<'a>(
+        &mut self,
+        window: &mut Window,
+        app: &mut App,
+        surface: Surface,
+        handle: u64,
+        clock: &mut loom_render::bindings::HostedRevisions,
+        prepare: impl FnOnce(
+            &loom_render::runtime::Snapshot<'_, 'static>,
+        ) -> Result<PageContent<'a>, Error>,
+    ) -> Result<Damage, Error> {
+        with_page_scene(handle, clock, prepare, |scene| {
+            self.present(window, app, surface, scene.revision(), scene.frame())
+        })
+    }
+
     pub fn present<'a>(
         &mut self,
         window: &mut Window,

@@ -119,6 +119,32 @@ impl Viewport {
             offset.y
         }
     }
+    pub(super) fn has_size(&self, i: usize) -> bool {
+        self.page.element(i).is_some_and(|e| {
+            let f = self.page.layout.n(e).frame;
+            f.width > 0. && f.height > 0.
+        })
+    }
+    pub(super) fn active(&self, i: usize) -> bool {
+        use loom_runtime::layout::tree::NIL;
+        let Some(mut element) = self.page.element(i) else {
+            return false;
+        };
+        let tree = &self.page.layout.tree;
+        while let Some(parent) = tree.host(element) {
+            if tree.n(parent).kind == Kind::Fits {
+                let mut chosen = tree.chosen(parent);
+                while chosen != element && chosen != NIL && chosen != parent {
+                    chosen = tree.n(chosen).parent;
+                }
+                if chosen != element {
+                    return false;
+                }
+            }
+            element = parent;
+        }
+        true
+    }
     pub fn bounds(&self, i: usize) -> (Frame, bool) {
         let Some(e) = self.page.element(i) else {
             return (Frame::default(), false);

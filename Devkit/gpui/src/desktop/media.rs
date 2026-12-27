@@ -33,7 +33,7 @@ pub use hosted::loom_image_close;
 #[cfg(any(test, feature = "runtime-render"))]
 pub use hosted::loom_image_create;
 #[cfg(feature = "runtime-render")]
-pub use hosted::loom_image_session;
+pub use hosted::{loom_image_push_rows, loom_image_session};
 
 #[cfg(feature = "runtime-render")]
 pub fn release_hosted(session: u64, id: u32) {

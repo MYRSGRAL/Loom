@@ -98,6 +98,76 @@ test "absent control" { focus("no") }
     (folder / "counter.mock.json").write_text('{"libraries":{"theme.key":{"value":8,"publish":[{"delayMs":100,"value":6}]}}}\n')
     yield [main]
     yield [main,"--filter","enter"]
+    main.write_text('''state result = []
+VStack {
+    Rect().frame(width: 100, height: 30).onTap { result = [x, y, rootX - x, rootY - y] }.id("point")
+    Button("Disabled") { result = [1] }.disabled(true).id("disabled")
+    Text("Reason").disabled(true).onTap { result = [2] }.id("reason")
+    Text("Plain").id("plain")
+    Text("Gone").opacity(0).id("gone")
+}
+''')
+    tests.write_text('''test "tap point" { tap("point", x: 8, y: 3) expect(result[0] == 8 && result[1] == 3) }
+test "center" { tap("point") expect(result[0] == 50 && result[1] == 15) }
+test "disabled control" { tap("disabled") expect(count(result) == 0) tap("reason") expect(result == [2]) }
+test "plain text" { tap("plain") }
+test "transparent" { tap("gone") }
+''')
+    yield [main]
+    for name in ("tap point", "center", "disabled control", "plain text", "transparent"):
+        yield [main, "--filter", name]
+    main.write_text('''state hit = ""
+VStack {
+    Text("zero").frame(width: 0, height: 0).id("both")
+    Text("sized").id("both")
+    ViewThatFits {
+        Group {
+            Button("wide") { hit = "wide" }.frame(minWidth: 480).id("wide")
+            Button("narrow") { hit = "narrow" }.id("narrow")
+        }
+    }
+    Text("forty two").id(42)
+}
+''')
+    tests.write_text('''test "first sized" { expect(element("both").text == "sized") }
+test "duplicate diagnosis" { tap("both") }
+test "inactive alternative" { expect(!element("wide").exists) tap("narrow") expect(hit == "narrow") }
+test "nameless root" { expect(element("").exists) }
+test "numeric id" { expect(element("42").text == "forty two") }
+''')
+    yield [main]
+    for name in ("first sized", "duplicate diagnosis", "inactive alternative", "nameless root", "numeric id"):
+        yield [main, "--filter", name]
+    main.write_text('''state selected = 0
+state picks = 0
+state last = []
+VStack(spacing: 0) {
+    Segments(titles: ["One","Two"], selected: $selected).id("segments").onTap { picks += 1 }
+    Segments(titles: ["A","B"], selected: 0).id("unbound")
+    Segments(titles: ["A","B"], selected: 0).disabled(true).id("disabled")
+    VStack(spacing: 0) {
+        Rect().frame(width: 100, height: 20).id("first")
+        Rect().frame(width: 100, height: 20).id("second").onMenu { last = ["inner", x, y, segment] }
+        Rect().frame(width: 100, height: 20).disabled().id("off").onMenu { last = ["off"] }
+    }.onMenu { last = ["outer", x, y] }
+}
+''')
+    tests.write_text('''test "segment write" { select("segments", 1) select("segments", 1) expect(selected == 0 && picks == 2) }
+test "no binding" { select("unbound", 1) }
+test "disabled segment" { select("disabled", 1) }
+test "child menu" { menu("second", x: 4, y: 3) expect(last == ["inner", 4.0, 3.0, -1]) }
+test "parent menu" { menu("first", x: 7, y: 9) expect(last == ["outer", 7.0, 9.0]) }
+test "disabled menu" { menu("off", x: 1, y: 2) expect(last == ["outer", 1.0, 42.0]) }
+''')
+    yield [main]
+    for name in ("segment write", "no binding", "disabled segment", "child menu", "parent menu", "disabled menu"):
+        yield [main, "--filter", name]
+    (folder / "badge.svg").write_text('<svg viewBox="0 0 4 4"><path d="M0 0L4 4"/></svg>')
+    tests.write_text('test "icon" { expect(element("icon").exists) }')
+    main.write_text('Svg("badge.svg").id("icon")')
+    yield [main]
+    main.write_text('Svg("missing.svg").id("icon")')
+    yield [main]
     tests.write_text('test "compile" { expect(true) }')
     main.write_text('Text(unknown)\n')
     yield [main]

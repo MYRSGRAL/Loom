@@ -9,7 +9,7 @@ mod proof;
 mod letters;
 
 use loom_runtime::binary::DecodeProfile;
-use loom_runtime::display::{Display, Grid};
+use loom_runtime::display::{Display, Grid, Scene};
 use loom_runtime::document::{Document, decode};
 use loom_runtime::environment::Environment;
 use loom_runtime::layout::box_model::Size;
@@ -28,6 +28,7 @@ struct Open<'a> {
     viewport: Size,
     shown: u128,
     drawn: u128,
+    scene: Scene,
 }
 
 const LETTER_CALLS: [u8; 11] = [0, 11, 20, 24, 31, 32, 33, 46, 47, 74, 96];
@@ -51,6 +52,7 @@ impl<'a> Open<'a> {
             viewport,
             shown: 0,
             drawn: 0,
+            scene: Scene::default(),
         };
         open.update();
         open
@@ -98,19 +100,23 @@ fn report(name: &str, mut times: Vec<u128>) {
 }
 
 fn staged(name: &str, count: usize, open: &mut Open<'_>, mut run: impl FnMut(&mut Open<'_>, usize)) {
-    let mut stages = [Vec::new(), Vec::new(), Vec::new()];
+    let mut stages = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
     for at in 0..count {
         let start = Instant::now();
         run(open, at);
         let total = start.elapsed().as_nanos();
-        for (all, time) in stages.iter_mut().zip([total, open.shown, open.drawn]) {
+        let start = Instant::now();
+        open.page.scene(open.viewport, Grid::default(), &mut open.scene);
+        let painted = start.elapsed().as_nanos();
+        for (all, time) in stages.iter_mut().zip([total, open.shown, open.drawn, painted]) {
             all.push(time);
         }
     }
-    let [total, shown, drawn] = stages;
+    let [total, shown, drawn, painted] = stages;
     report(name, total);
     report(&format!("{name}.show"), shown);
     report(&format!("{name}.display"), drawn);
+    report(&format!("{name}.scene"), painted);
 }
 
 fn timed(count: usize, mut run: impl FnMut(usize)) -> Vec<u128> {

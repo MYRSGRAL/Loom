@@ -52,6 +52,9 @@ pub(crate) fn finish(
 pub(crate) trait Host {
     fn provides_localization(&self) -> bool;
     fn observes_seeds(&self) -> bool;
+    fn integer_format(&self) -> Option<&super::locale_integer::LocaleInteger> {
+        None
+    }
     fn resolve(
         &mut self,
         constants: &Constants<'_>,
@@ -94,6 +97,14 @@ fn run(
     for (i, &req) in calls.iter().enumerate() {
         if req.arguments.len() > u8::MAX as usize {
             return Err(Error::Limit("builtin arity"));
+        }
+        if req.opcode == 55
+            && let Some(format) = host.integer_format()
+            && let Some(&number) = req.arguments.first()
+            && let Some(text) = format.text(number, &mut [0; 256])
+        {
+            result.push(arena.push_text(text)?);
+            continue;
         }
         let bound = matches!(req.opcode, 13 | 61) && host.provides_localization()
             || req.opcode == 40 && host.observes_seeds();

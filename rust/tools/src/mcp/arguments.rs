@@ -65,7 +65,7 @@ pub fn wire(key: &str, v: &Value) -> Option<String> {
                 _ => None,
             };
         }
-        "anonymize" | "discard" | "dry_run" => {
+        "anonymize" | "discard" | "dry_run" | "fix" => {
             return if let Value::Bool(flag) = v {
                 Some(flag.to_string())
             } else {
@@ -119,7 +119,7 @@ fn valid(method: &str, key: &str, s: &str) -> bool {
         "seconds" => number(1, 60),
         "direction" => matches!(s, "forward" | "back"),
         "mode" => matches!(s, "live" | "mock"),
-        "discard" | "anonymize" | "dry_run" => matches!(s, "true" | "false"),
+        "discard" | "anonymize" | "dry_run" | "fix" => matches!(s, "true" | "false"),
         "step" | "offset" | "to" | "points" | "color" | "steps" | "version" => {
             (1..=7).contains(&length) && s.bytes().all(|b| b.is_ascii_digit())
         }
@@ -140,6 +140,13 @@ pub fn accept(method: &str, schema: &Value, args: &Parameters) -> bool {
         })
         && match method {
             "tree" => has("project") != has("screen"),
+            "check" => {
+                ["project", "screen", "app", "skin"]
+                    .iter()
+                    .filter(|key| has(key))
+                    .count()
+                    == 1
+            }
             "write_file" => has("text") != has("base64"),
             "skin_set_tokens" => has("style") || has("theme"),
             "skin_create" => has("brief") || has("template"),
@@ -175,6 +182,18 @@ mod tests {
             ],
             true,
         );
+        check(
+            "check",
+            &[("screen", "chatlist.list"), ("fix", "true")],
+            true,
+        );
+        check("check", &[("skin", "desktop-base"), ("fix", "no")], false);
+        check(
+            "check",
+            &[("project", "p"), ("screen", "chatlist.list")],
+            false,
+        );
+        check("check", &[], false);
         check("history", &[("id", "components")], true);
         check("list_screens", &[], true);
         check(

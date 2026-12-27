@@ -16,7 +16,20 @@ pub struct MediaSlot<'a> {
     pub playback: Value,
 }
 
+pub struct ImageRequest<'a> {
+    pub identity: loom_runtime::identity::InstanceId,
+    pub name: std::borrow::Cow<'a, str>,
+    pub shape: BoxShape,
+    pub placement: crate::placement::Placement,
+    pub sampling: crate::sampling::Sampling,
+    pub tint: Value,
+    pub symbol: Value,
+    pub grayscale: bool,
+    pub original_colors: bool,
+}
+
 pub struct PagePaint<'a> {
+    pub(crate) vectors: &'a [crate::vector::VectorPicture<'a>],
     instances: &'a [Instance],
     properties: &'a [EvaluatedProperty],
     values: Values<'a>,
@@ -25,6 +38,7 @@ pub struct PagePaint<'a> {
 impl<'a> PagePaint<'a> {
     pub fn new(session: &'a Session<'_>) -> Self {
         Self {
+            vectors: session.document().vectors(),
             instances: session.instances(),
             properties: session.properties(),
             values: session.values(),
@@ -46,16 +60,8 @@ impl<'a> PagePaint<'a> {
         }
     }
 
-    pub fn media_slot(&self, layer: &DisplayLayer) -> Result<Option<MediaSlot<'a>>, Error> {
-        let instance = self
-            .instances
-            .get(layer.instance as usize)
-            .ok_or(Error::Index)?;
-        if Kind::from_code(instance.kind) != Some(Kind::Media) {
-            return Ok(None);
-        }
-        let props = self.properties(layer)?;
-        let text = |value| match value {
+    fn text(&self, value: Value) -> Result<std::borrow::Cow<'a, str>, Error> {
+        match value {
             Value::Null => Ok(std::borrow::Cow::Borrowed("")),
             Value::String(id) => self
                 .values
@@ -67,12 +73,74 @@ impl<'a> PagePaint<'a> {
                 .text(other)
                 .map(std::borrow::Cow::Owned)
                 .map_err(|_| Error::Index),
+        }
+    }
+
+    pub fn image(
+        &self,
+        layout: &PageLayout,
+        layer: &DisplayLayer,
+        op: crate::runtime::Op,
+    ) -> Result<ImageRequest<'a>, Error> {
+        let crate::runtime::Op::Picture { frame, .. } = op else {
+            return Err(Error::Resource);
         };
-        let image = text(last(props, 29))?;
+        let instance = self
+            .instances
+            .get(layer.instance as usize)
+            .ok_or(Error::Index)?;
+        if layout.element(layer.instance as usize) != Some(layer.element)
+            || instance.kind != Kind::Image as u8
+        {
+            return Err(Error::Index);
+        }
+        let props = self.properties(layer)?;
+        let name = self.text(last(props, 29))?;
+        let placement =
+            crate::placement::Placement::parse(&self.text(last(props, 126))?).unwrap_or_default();
+        let clip = self
+            .values
+            .truth(last(props, 42))
+            .map_err(|_| Error::Index)?;
+        let shape = if clip || placement.clips() {
+            self.corners(layout, &DisplayLayer { frame, ..*layer })?
+        } else {
+            BoxShape {
+                frame,
+                ..Default::default()
+            }
+        };
+        let sampling = crate::sampling::Sampling::from(self.text(last(props, 251))?.as_ref());
+        Ok(ImageRequest {
+            identity: instance.identity,
+            name,
+            shape,
+            placement,
+            sampling,
+            tint: last(props, 50),
+            symbol: last(props, 270),
+            grayscale: self
+                .values
+                .truth(last(props, 281))
+                .map_err(|_| Error::Index)?,
+            original_colors: self.text(last(props, 282))? == "original",
+        })
+    }
+
+    pub fn media_slot(&self, layer: &DisplayLayer) -> Result<Option<MediaSlot<'a>>, Error> {
+        let instance = self
+            .instances
+            .get(layer.instance as usize)
+            .ok_or(Error::Index)?;
+        if Kind::from_code(instance.kind) != Some(Kind::Media) {
+            return Ok(None);
+        }
+        let props = self.properties(layer)?;
+        let image = self.text(last(props, 29))?;
         Ok(Some(MediaSlot {
             identity: instance.identity,
             source: if image.is_empty() {
-                text(last(props, 0))?
+                self.text(last(props, 0))?
             } else {
                 image
             },
@@ -204,6 +272,42 @@ fn fitted(frame: Frame, mut radii: [f64; 4], curve: &str) -> Result<BoxShape, Er
         radii,
         smooth: curve == "continuous",
     })
+}
+
+pub(crate) fn visible_ops(
+    display: &crate::runtime::Display,
+    mut visit: impl FnMut(&DisplayLayer, crate::runtime::Op) -> Result<(), Error>,
+) -> Result<(), Error> {
+    use crate::list::MAX_COMMANDS;
+    if !display.is_complete()
+        || display.layers.len() > MAX_COMMANDS
+        || display.ops.len() > MAX_COMMANDS
+    {
+        return Err(Error::Limit);
+    }
+    if display
+        .layers
+        .first()
+        .map_or(!display.ops.is_empty(), |l| l.ops != 0)
+    {
+        return Err(Error::Index);
+    }
+    for (i, layer) in display.layers.iter().enumerate() {
+        let end = display
+            .layers
+            .get(i + 1)
+            .map_or(display.ops.len(), |next| next.ops as usize);
+        let ops = display
+            .ops
+            .get(layer.ops as usize..end)
+            .ok_or(Error::Index)?;
+        if layer.opacity > 0. {
+            for &op in ops {
+                visit(layer, op)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

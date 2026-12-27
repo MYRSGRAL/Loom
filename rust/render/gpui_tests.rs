@@ -1091,8 +1091,17 @@ fn damage_contains_every_changed_pixel_of_text_outlines_and_gradient_stops() {
 #[path = "border_tests.rs"]
 mod border_tests;
 
+#[path = "placement_tests.rs"]
+mod placement_tests;
+
 #[path = "cutout_tests.rs"]
 mod cutout_tests;
 
 #[path = "hosted_tests.rs"]
 mod hosted_tests;
+
+#[path = "vector_tests.rs"]
+mod vector_tests;
+
+#[path = "page_tests.rs"]
+mod page_tests;

@@ -66,7 +66,8 @@ const TWO: [(u32, u16); 64] = [
     (0x54540404, 0x8001),
 ];
 fn bc7(src: &[u8]) -> Option<Block> {
-    let mode = src[0].trailing_zeros() as usize;
+    let encoded = src.first_chunk::<16>()?;
+    let mode = encoded[0].trailing_zeros() as usize;
     let &(sets, partition, rgb, alpha, pbits, primary, secondary) = [
         (3, 4, 4, 0, 2, 3, 0),
         (2, 6, 6, 0, 1, 3, 0),
@@ -78,7 +79,7 @@ fn bc7(src: &[u8]) -> Option<Block> {
         (2, 6, 5, 5, 2, 2, 0),
     ]
     .get(mode)?;
-    let mut bits = u128::from_le_bytes(*src.first_chunk()?) >> (mode + 1);
+    let mut bits = u128::from_le_bytes(*encoded) >> (mode + 1);
     let mut take = |n: usize| {
         let v = bits & ((1 << n) - 1);
         bits >>= n;
@@ -353,3 +354,68 @@ const THREE: [(u32, u16); 64] = [
     (0xaaaaaa44, 0x8009),
     (0x2a4a5254, 0x0109),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::bc7;
+
+    #[test]
+    fn all_bc7_modes_keep_the_reference_pixels() {
+        let digests = [
+            0x2f02_6b88_5241_9ddb,
+            0x5a39_2ee1_5722_c8b7,
+            0x25eb_9982_40d2_ac4a,
+            0x4138_bc49_ecef_0b6c,
+            0xc625_4261_b085_2a32,
+            0xe92c_70ad_e92a_722d,
+            0x39bf_9982_afe3_8785,
+            0x59f3_502d_9d41_2173,
+        ];
+        for (mode, expected) in digests.into_iter().enumerate() {
+            let mut noise = 88_172_645_463_325_252u64;
+            let mut digest = 0xcbf2_9ce4_8422_2325u64;
+            for _ in 0..512 {
+                let mut bytes = [0; 16];
+                for b in &mut bytes {
+                    noise ^= noise << 13;
+                    noise ^= noise >> 7;
+                    noise ^= noise << 17;
+                    *b = (noise >> 24) as u8;
+                }
+                bytes[0] = (bytes[0] & !((2u16 << mode) - 1) as u8) | (1 << mode);
+                for pixel in bc7(&bytes).unwrap() {
+                    digest = (digest ^ u64::from(u32::from_le_bytes(pixel)))
+                        .wrapping_mul(0x100_0000_01b3);
+                }
+            }
+            assert_eq!(digest, expected, "mode {mode}");
+        }
+    }
+
+    #[test]
+    fn four_bit_bc7_weights_interpolate_every_channel() {
+        let mut bits = (1u128 << 6) | (1u128 << 64);
+        for channel in 0..4 {
+            bits |= 127u128 << (14 + channel * 14);
+        }
+        for i in 1..16 {
+            bits |= (i as u128) << (64 + i * 4);
+        }
+        let weights = [
+            0u16, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64,
+        ];
+        let pixels = bc7(&bits.to_le_bytes()).unwrap();
+        assert_eq!(
+            pixels,
+            weights.map(|weight| [((weight * 255 + 32) >> 6) as u8; 4])
+        );
+    }
+
+    #[test]
+    fn incomplete_bc7_blocks_and_missing_modes_are_refused() {
+        for size in 0..16 {
+            assert!(bc7(&[1; 16][..size]).is_none());
+        }
+        assert!(bc7(&[0; 16]).is_none());
+    }
+}

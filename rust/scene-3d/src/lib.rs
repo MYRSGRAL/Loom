@@ -135,7 +135,7 @@ impl Bounds {
 mod camera;
 mod panel;
 #[cfg(all(target_vendor = "apple", target_arch = "aarch64"))]
-use apple_math::{multiply, transform};
+use apple_math::{cross, multiply, transform};
 pub use camera::*;
 use loom_terrain_particles::rig_math::inverse;
 #[cfg(not(all(target_vendor = "apple", target_arch = "aarch64")))]
@@ -166,6 +166,8 @@ mod emitter;
 pub use emitter::*;
 mod voxels;
 pub use voxels::*;
+mod assets;
+pub use assets::*;
 mod model;
 pub use model::*;
 mod terrain;
@@ -180,3 +182,5 @@ mod nav_grid;
 pub use nav_grid::*;
 mod raster;
 pub use raster::generated_mesh;
+mod document;
+pub use document::{DocumentError, DocumentScene, GameAnswer};

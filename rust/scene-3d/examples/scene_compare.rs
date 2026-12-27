@@ -52,7 +52,77 @@ fn bench(n: usize) {
     }
     println!("{sum}");
 }
+fn page(path: &str) -> Result<(), String> {
+    use loom_runtime::{
+        binary::DecodeProfile,
+        document::decode,
+        model::SlotId,
+        session::{Event, Input, Session},
+    };
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let doc = decode(&bytes, DecodeProfile::Bundled).map_err(|e| format!("{e:?}"))?;
+    let mut session =
+        Session::open(doc, loom_runtime::model::Trust::App).map_err(|e| format!("{e:?}"))?;
+    let mut scene = DocumentScene::new(Trust::App);
+    let mut renderer = loom_raster_3d::Renderer::default();
+    for step in 0..5 {
+        let events = match step {
+            1 => vec![Event::Set(SlotId(0), Input::Int(5))],
+            3 | 4 => vec![Event::Set(SlotId(1), Input::Bool(step == 4))],
+            _ => vec![],
+        };
+        if !events.is_empty() {
+            session.step(&events).map_err(|e| format!("{e:?}"))?;
+        }
+        let root = session
+            .instances()
+            .iter()
+            .position(|n| n.kind == 24)
+            .ok_or("missing scene")?;
+        let f = scene
+            .frame_session(&session, 1, root, 0., [64.; 2], &mut NoPhysics, &mut Rest)
+            .map_err(|e| format!("{e:?}"))?;
+        dump(
+            f.picture
+                .view
+                .view_proj
+                .into_iter()
+                .flatten()
+                .map(f32::to_bits),
+        );
+        for instance in session.instances() {
+            if let Some(p) = f
+                .snapshot
+                .authored(instance.identity.0)
+                .and_then(|id| f.snapshot.get(id))
+            {
+                dump(
+                    p.world
+                        .into_iter()
+                        .chain(p.instance)
+                        .flatten()
+                        .map(f32::to_bits),
+                );
+                if let Some(b) = p.bounds {
+                    dump(b.lo.into_iter().chain(b.hi).map(f32::to_bits));
+                }
+            }
+        }
+        let image = renderer
+            .draw(f.picture, 64, 64)
+            .map_err(|e| format!("{e:?}"))?;
+        dump(image.pixels.iter().copied().map(u32::from));
+    }
+    Ok(())
+}
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("page") {
+        if let Err(e) = page(&std::env::args().nth(2).unwrap_or_default()) {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("model") {
         return model(100000, true);
     }
@@ -375,6 +445,75 @@ fn more(header: &str) {
                         .chain([phase.wave([f(j + 8), 0., f(j + 9)], f(j))])
                         .map(f32::to_bits),
                 )
+            }
+        }
+        Some(10) if a.len() >= 3 && (0..=100000).contains(&a[1]) => {
+            let n = a[1] as usize;
+            let end = 3 + n * 3;
+            let faces = end + if a[2] == 1 { n * 3 } else { 0 };
+            if faces > a.len() {
+                return;
+            }
+            let vectors = |span: std::ops::Range<usize>| span.step_by(3).map(v).collect();
+            let Ok(sub) = Submesh::new(
+                vectors(3..end),
+                vectors(end..faces),
+                a[faces..].iter().map(|i| *i as u32).collect(),
+                Trust::App,
+            ) else {
+                println!("-");
+                return;
+            };
+            dump(
+                [sub.bounds.lo, sub.bounds.hi]
+                    .into_iter()
+                    .flatten()
+                    .map(f32::to_bits),
+            );
+            for n in sub.normals {
+                dump(n.map(f32::to_bits));
+            }
+        }
+        Some(11) if a.len() >= 2 && (a.len() - 2) % 12 == 0 => {
+            let lamps = (2..a.len())
+                .step_by(12)
+                .filter(|&j| a[j + 2] != 0)
+                .map(|j| {
+                    let kind = match a[j] {
+                        0 => LightKind::Sun {
+                            direction: v(j + 6),
+                            shadows: a[j + 3] != 0,
+                        },
+                        1 => LightKind::Ambient,
+                        _ => LightKind::Point { range: f(j + 5) },
+                    };
+                    (
+                        Lamp {
+                            kind,
+                            color: a[j + 1] as u32,
+                            intensity: f(j + 4),
+                        },
+                        v(j + 9),
+                    )
+                });
+            let mut light = loom_raster_3d::Light::default();
+            let active = illuminate(&mut light, lamps, a[1] != 0);
+            dump(
+                [light.towards_sun, light.sun, light.ambient]
+                    .into_iter()
+                    .flatten()
+                    .map(f32::to_bits),
+            );
+            println!("{} {}", active as u8, light.points.len());
+            for p in light.points {
+                dump(
+                    p.position
+                        .into_iter()
+                        .chain([p.range])
+                        .chain(p.color)
+                        .chain([0.])
+                        .map(f32::to_bits),
+                );
             }
         }
         Some(4) if a.len() == 2 && (0..=100000).contains(&a[1]) => model(a[1] as usize, false),

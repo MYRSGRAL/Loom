@@ -239,6 +239,10 @@ impl Theme {
         ink.shown().map_or_else(|| self.token(token), |ink| self.rgba(ink))
     }
 
+    pub fn color_or(&self, ink: Ink, token: &str, other: &str) -> Rgba {
+        self.color(ink, if self.tokens.contains_key(token) { token } else { other })
+    }
+
     fn intern(&mut self, color: Rgba) -> Ink {
         let next = Ink(self.palette.len() as u32);
         let ink = *self.colors.entry(color.map(f64::to_bits)).or_insert(next);

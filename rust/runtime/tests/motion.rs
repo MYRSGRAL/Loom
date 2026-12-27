@@ -1,0 +1,191 @@
+#![forbid(unsafe_code)]
+use loom_runtime::binary::DecodeProfile;
+use loom_runtime::display::{Display, Effect, Grid, Scene, Shown, Stage, Step};
+use loom_runtime::document::decode;
+use loom_runtime::layout::box_model::Size;
+use loom_runtime::layout::engine::TextAnswer;
+use loom_runtime::layout::page::{PageLayout, TextHost, TextItem};
+use loom_runtime::layout::tree::NIL;
+use loom_runtime::model::{Frame, Trust};
+use loom_runtime::session::{Event, Input, Session};
+use std::collections::BTreeMap;
+
+const VIEWPORT: Size = Size { width: 300.0, height: 400.0 };
+
+struct Cells;
+
+impl TextHost for Cells {
+    fn text(&mut self, item: TextItem<'_>, _: f64) -> TextAnswer {
+        let width = item.text.encode_utf16().count() as f64 * 8.0;
+        TextAnswer { size: Size { width, height: 16.0 }, reusable: true }
+    }
+
+    fn image(&mut self, _: &str) -> Size {
+        Size { width: 16.0, height: 16.0 }
+    }
+}
+
+fn bytes(hex: &str) -> Vec<u8> {
+    let digits = (0..hex.len()).step_by(2);
+    digits.map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect()
+}
+
+type Values = BTreeMap<char, Vec<f64>>;
+
+fn values(shown: &Shown) -> Values {
+    let Frame { x, y, width, height } = shown.frame;
+    let turn = shown.turn;
+    let mut all = Values::from([
+        ('f', vec![x, y, width, height]),
+        ('o', vec![shown.opacity]),
+        ('t', vec![turn.scale[0], turn.scale[1], turn.angle, turn.offset[0], turn.offset[1]]),
+        ('r', vec![shown.radii[0], shown.radii[1], shown.radii[2], shown.radii[3]]),
+        ('b', vec![shown.border]),
+    ]);
+    let single = |value: Option<f64>| value.map(|value| vec![value]);
+    all.extend([('i', shown.fill.color), ('e', shown.edge.color)].into_iter().filter_map(|(k, c)| Some((k, c?.to_vec()))));
+    let rest = [
+        ('l', single(shown.blur)),
+        ('s', shown.trim.map(|trim| trim.to_vec())),
+        ('w', single(shown.line_width)),
+        ('p', single(shown.phase)),
+        ('k', single(shown.shadow_opacity)),
+        ('h', shown.shadow.map(|s| vec![s.opacity, s.radius, s.offset[0], s.offset[1]])),
+    ];
+    all.extend(rest.into_iter().filter_map(|(key, value)| Some((key, value?))));
+    all
+}
+
+fn expected(parts: &[&str]) -> Values {
+    let read = |part: &&str| {
+        let (key, list) = part.split_once('=').unwrap();
+        let numbers = list.split(',').map(|n| f64::from_bits(u64::from_str_radix(n, 16).unwrap()));
+        (key.chars().next().unwrap(), numbers.collect())
+    };
+    parts.iter().map(read).collect()
+}
+
+fn agree(ours: &Values, theirs: &Values) -> bool {
+    ours.len() == theirs.len()
+        && ours.iter().zip(theirs).all(|((a, x), (b, y))| {
+            a == b && x.len() == y.len() && x.iter().zip(y).all(|(x, y)| (x - y).abs() <= 1e-9)
+        })
+}
+
+fn replay(text: &str) -> usize {
+    let mut lines = text.lines().peekable();
+    let data = bytes(lines.next().unwrap().strip_prefix("page ").unwrap());
+    let mut seen = 0;
+    while let Some(line) = lines.next() {
+        let words: Vec<_> = line.split(' ').collect();
+        let trust = if words[2] == "true" { Trust::Untrusted } else { Trust::App };
+        let mut session = match trust {
+            Trust::App => Session::open(decode(&data, DecodeProfile::Bundled).unwrap(), trust).unwrap(),
+            _ => Session::open_restricted(&data, trust, &[], &[]).unwrap(),
+        };
+        let mut page = PageLayout::default();
+        page.layout.scale = 2.0;
+        page.layout.right_to_left = words[1] == "true";
+        page.row_keep = Some(4.0);
+        let mut scene = Scene::default();
+        page.show(&mut session, &mut Cells, VIEWPORT).unwrap();
+        while let Some(step) = lines.next_if(|line| line.starts_with("step ")) {
+            let mut words = step.splitn(3, ' ').skip(1);
+            let time: f64 = words.next().unwrap().parse().unwrap();
+            let calls = words.next().unwrap_or("").split(';').filter(|call| !call.is_empty());
+            let calls: Vec<_> = calls.map(|call| call.split(' ').collect::<Vec<_>>()).collect();
+            let inputs: Vec<_> = calls.iter().map(|call| [Input::Int(call[2].parse().unwrap())]).collect();
+            let events = calls.iter().zip(&inputs).map(|(call, input)| Event::Handler(call[1], input));
+            session.step(&events.collect::<Vec<_>>()).unwrap();
+            page.show(&mut session, &mut Cells, VIEWPORT).unwrap();
+            let stage = Stage::at(time);
+            page.scene_at(stage, VIEWPORT, Grid::default(), &mut scene);
+            assert!(scene.is_complete());
+            let mut elements = BTreeMap::new();
+            visit(&page, &session, page.root(), &mut elements);
+            loop {
+                let line = lines.next().unwrap();
+                if let Some(wake) = line.strip_prefix("wake ") {
+                    match wake.parse::<f64>() {
+                        Ok(wake) => {
+                            let ours = scene.wake.unwrap_or(f64::NAN);
+                            assert!((ours - wake).abs() < 1e-6, "{step}\nwake {ours} for {wake}");
+                        }
+                        Err(_) => assert_eq!(scene.wake, None, "{step}"),
+                    }
+                    break;
+                }
+                let parts: Vec<_> = line.split(' ').collect();
+                let e = elements[parts[0]];
+                let (shown, runs) = page.shown(e, &stage);
+                let (ours, theirs) = (values(&shown), expected(&parts[2..]));
+                assert!(agree(&ours, &theirs), "{step}\n{}\n{ours:?}\n{theirs:?}", parts[0]);
+                assert_eq!(runs, parts[1] == "1", "{step}\n{}", parts[0]);
+                seen += 1;
+            }
+        }
+    }
+    seen
+}
+
+fn visit(page: &PageLayout, session: &Session<'_>, e: u32, into: &mut BTreeMap<String, u32>) {
+    if e == NIL {
+        return;
+    }
+    let id = page.id(session, e);
+    if !id.is_empty() {
+        into.insert(id, e);
+    }
+    for &child in page.layout.tree.children(e) {
+        visit(page, session, child, into);
+    }
+}
+
+#[test]
+fn moving_values_are_the_same_as_in_swift() {
+    assert_eq!(replay(include_str!("fixtures/motion.txt")), 4 * 14 * 9);
+    assert!(replay(include_str!("fixtures/motion-parts.txt")) > 700);
+    if let Ok(path) = std::env::var("MOTION") {
+        println!("{} values", replay(&std::fs::read_to_string(path).unwrap()));
+    }
+}
+
+#[test]
+fn the_scene_shows_the_moving_values_and_rests_after_them() {
+    let text = include_str!("fixtures/motion.txt");
+    let data = bytes(text.lines().next().unwrap().strip_prefix("page ").unwrap());
+    let document = decode(&data, DecodeProfile::Bundled).unwrap();
+    let mut session = Session::open(document, Trust::App).unwrap();
+    let mut page = PageLayout::default();
+    let (mut scene, mut again, mut list) = (Scene::default(), Scene::default(), Display::default());
+    let mut draw = |page: &mut PageLayout, session: &mut Session<'_>, time: f64| {
+        page.show(session, &mut Cells, VIEWPORT).unwrap();
+        let changed = page.scene_at(Stage::at(time), VIEWPORT, Grid::default(), &mut scene);
+        page.display(VIEWPORT, Grid::default(), &mut list);
+        assert!(page.display_scene(&list, &mut again));
+        assert_eq!(again.commands, scene.commands);
+        let mut elements = BTreeMap::new();
+        visit(page, session, page.root(), &mut elements);
+        let (shown, _) = page.shown(elements["box"], &Stage::at(time));
+        let fill = scene.commands.iter().find_map(|command| match command.step {
+            Step::Fill { shell, color } if command.element == elements["box"] => Some((shell, color)),
+            _ => None,
+        });
+        let (shell, color) = fill.unwrap();
+        let faded = scene.commands.iter().any(|command| {
+            command.element == elements["pose"]
+                && matches!(command.step, Step::Group { effect: Effect::Opacity(by), .. } if by > 0.4 && by < 1.0)
+        });
+        assert_eq!((shell.frame, shell.radii, Some(color)), (shown.frame, shown.radii, shown.fill.color));
+        (changed, scene.wake, shell.frame.width, faded)
+    };
+    assert_eq!(draw(&mut page, &mut session, 1.0), (true, None, 40.0, false));
+    assert_eq!(draw(&mut page, &mut session, 1.1), (false, None, 40.0, false));
+    session.step(&[Event::Handler("size", &[Input::Int(2)])]).unwrap();
+    let (changed, wake, width, _) = draw(&mut page, &mut session, 1.1);
+    assert!(changed && wake.is_some() && width == 40.0);
+    let (changed, wake, width, faded) = draw(&mut page, &mut session, 1.25);
+    assert!(changed && wake.is_some() && width > 40.0 && width < 100.0 && faded);
+    assert_eq!(draw(&mut page, &mut session, 1.6), (true, None, 100.0, false));
+    assert_eq!(draw(&mut page, &mut session, 1.7), (false, None, 100.0, false));
+}

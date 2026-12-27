@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use super::{Error, Limits, Reader, Words, consume, valid_index};
+use super::{Error, Reader, SignedLimits, Words, consume, exceeds, valid_index};
 use Error::{LimitExceeded, Malformed};
 
 #[derive(Debug)]
@@ -100,7 +100,7 @@ fn quaternion(words: &[[u8; 4]]) -> bool {
 pub(super) fn joints<'a>(
     reader: &mut Reader<'a>,
     count: usize,
-    limits: Limits,
+    limits: SignedLimits,
     valid: &mut bool,
 ) -> Result<Vec<Joint<'a>>, Error> {
     let mut joints = Vec::with_capacity(count);
@@ -151,7 +151,7 @@ pub(super) fn clips<'a>(
     reader: &mut Reader<'a>,
     count: usize,
     joints: usize,
-    mut limits: Limits,
+    mut limits: SignedLimits,
     valid: &mut bool,
 ) -> Result<Vec<Clip<'a>>, Error> {
     let mut clips = Vec::with_capacity(count);
@@ -164,7 +164,7 @@ pub(super) fn clips<'a>(
         }
         let track_count = reader.word()? as usize;
         let event_count = reader.word()? as usize;
-        if track_count > joints || event_count > limits.events {
+        if track_count > joints || exceeds(event_count, limits.events) {
             return Err(LimitExceeded);
         }
         reader.check_size(&[(track_count, 16), (event_count, 9)])?;
@@ -178,7 +178,7 @@ pub(super) fn clips<'a>(
             if joint as usize >= joints || flags == 0 || flags > 7 || keys == 0 {
                 return Err(Malformed);
             }
-            if keys > limits.keys_per_track {
+            if exceeds(keys, limits.keys_per_track) {
                 return Err(LimitExceeded);
             }
             consume(&mut limits.total_keys, keys)?;

@@ -257,3 +257,37 @@ fn an_id_that_loses_or_changes_its_start_is_found() {
     assert_eq!(find("id1", "other2", "other", &["1", "2"]), Some(0));
     assert_eq!(find("id1", "other3", "other", &["1", "2"]), None);
 }
+
+#[test]
+fn rows_follow_a_spacing_that_changes_while_the_list_is_open() {
+    let bytes = page("spacing");
+    let viewport = Size { width: 300.0, height: 400.0 };
+    let mut session =
+        Session::open(decode(&bytes, DecodeProfile::Bundled).unwrap(), Trust::App).unwrap();
+    let mut layout = PageLayout::default();
+    let mut placed = |session: &mut Session<'_>, distance: f64| {
+        session.show(&mut layout, &mut Cells, viewport).unwrap();
+        if distance != 0.0 {
+            assert!(layout.scroll_by(layout.root(), distance));
+            session.show(&mut layout, &mut Cells, viewport).unwrap();
+        }
+        let tree = &layout.layout.tree;
+        (tree.offset(layout.root()).y, tree.content(layout.root()).height)
+    };
+    let gap = |session: &mut Session<'_>, gap: i64| {
+        session.step(&[Event::Set(SlotId(0), Input::Int(gap))]).unwrap();
+    };
+    assert_eq!(placed(&mut session, 0.0), (0.0, 1038.0));
+    gap(&mut session, 0);
+    assert_eq!(placed(&mut session, 150.0), (150.0, 960.0));
+    gap(&mut session, 10);
+    assert_eq!(placed(&mut session, 0.0), (210.0, 1350.0));
+    for shown in [false, true] {
+        session.step(&[Event::Set(SlotId(1), Input::Bool(shown))]).unwrap();
+        gap(&mut session, 3);
+        placed(&mut session, 0.0);
+    }
+    assert_eq!(placed(&mut session, 50.0), (50.0, 1077.0));
+    gap(&mut session, 0);
+    assert_eq!(placed(&mut session, 0.0), (47.0, 960.0));
+}

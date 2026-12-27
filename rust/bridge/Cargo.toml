@@ -11,4 +11,5 @@ crate-type = ["staticlib", "rlib"]
 [dependencies]
 loom-spelling = { path = "../spelling" }
 loom-runtime = { path = "../runtime" }
+loom-render = { path = "../render" }
 loom-terrain-particles = { path = "../terrain-particles" }

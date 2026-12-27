@@ -63,7 +63,7 @@ fn with_prepared<T>(
         lints: false,
         pixels: false,
     };
-    let doc = loom_compiler::compile(source.trim_start_matches('\u{feff}'), &options)
+    let doc = files::compile_file(source.trim_start_matches('\u{feff}'), &options, false)
         .map_err(|e| e.to_string())?
         .document;
     let mut prepared = prepare(doc, &libraries, env, Default::default())?;

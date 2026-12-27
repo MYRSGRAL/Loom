@@ -2,7 +2,7 @@
 name = "loom-scene-3d"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.96"
 publish = false
 
 [dependencies]
@@ -11,3 +11,7 @@ loom-terrain-particles = { path = "../terrain-particles" }
 loom-motion = { path = "../motion" }
 loom-model-payload = { path = "../model-payload" }
 loom-game = { path = "../game" }
+loom-runtime = { path = "../runtime" }
+
+[dev-dependencies]
+loom-compiler = { path = "../compiler" }

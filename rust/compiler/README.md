@@ -34,3 +34,5 @@ The proof binary also accepts `loom-compile OUTPUT PROFILE MODULES --document TR
 For editor and isolated compile-helper comparisons, set `LOOM_SOURCE_MAP=1` and use `--document TRUST`. This mode matches Swift’s `compileWithSourceMap` before unused expressions and actions are stripped. Each successful input also writes a `.map` file with one line per node in node-index order. The three decimal fields give the node index, inclusive UTF-16 start and exclusive UTF-16 end. The public Rust entry point is `compile_with_source_map`.
 
 Inspection also returns `Compiled::document_functions`. Each pure function carries its expression index in this document and its parameter count. Actions identify whether they are asynchronous. Higher-order functions have a distinct entry. The batch comparison writes the ordered entries to `.functions` alongside the source ranges.
+
+The inspection result includes the component call tree and source sites for surviving nodes. The comparison binary writes these to `.symbols` in a fixed order so the Swift and Rust records can be compared independently of dictionary iteration order.

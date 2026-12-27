@@ -629,15 +629,14 @@ impl Codegen<'_> {
         let site = self.view_sites.as_ref().and_then(|sites| {
             if loc.offset < PRELUDE_BASE { Some(loc.offset) } else { sites.caller }
         });
-        let from_prelude = scope.module() != 0 && !self.file.components.contains_key(&linked);
-        let component = if from_prelude {
-            self.modules.as_ref().and_then(|m| m.prelude.get(name).cloned())
-        } else {
-            self.file.components.get(&linked).cloned()
-        };
+        let declared = self.file.components.get(&linked).or_else(|| self.prelude_components.get(&linked));
+        let component = match declared {
+            None if scope.module() != 0 => self.prelude_components.get(name),
+            component => component,
+        }.cloned();
         if let Some(component) = component {
             if OPAQUE_SCREENS.contains(&name)
-                && (from_prelude || self.prelude_components.contains(&linked))
+                && component.loc.offset / PRELUDE_BASE == 1
                 && self.clear_background()
             {
                 return Err(error(
@@ -648,10 +647,12 @@ impl Codegen<'_> {
                 ));
             }
             let module = self.origin(&linked);
-            let caller = self.view_sites.as_mut().and_then(|sites| std::mem::replace(&mut sites.caller, site));
+            self.repeated.calls += 1;
+            let outer = self.view_sites.as_mut().map(|sites| sites.enter(&linked, loc, scope.module(), site));
             let expanded = self.expand(&component, args, children, modifiers, scope, loc, module);
-            if let Some(sites) = &mut self.view_sites {
+            if let (Some(sites), Some((caller, call))) = (&mut self.view_sites, outer) {
                 sites.caller = caller;
+                sites.active_call = call;
                 if let (Some(start), Ok(nodes)) = (site, &expanded) {
                     for &index in nodes {
                         sites.nodes.entry(index).or_insert(start);
@@ -897,8 +898,12 @@ impl Codegen<'_> {
         check_flips(kind, &props, loc)?;
         check_scroll_insets(kind, &props, loc)?;
         let mut index = self.add(Node::new(kind, dedupe(props), child_indices));
-        if let (Some(start), Some(sites)) = (site, &mut self.view_sites) {
-            sites.nodes.insert(index, start);
+        self.repeated.sites.push(index);
+        if let Some(sites) = &mut self.view_sites {
+            sites.symbols.node_sites.insert(index, sites.site(loc, scope.module()));
+            if let Some(start) = site {
+                sites.nodes.insert(index, start);
+            }
         }
         if self.lints && self.trust != crate::Trust::App && kind == NodeKind::List {
             let file = self.imported_file(scope);
@@ -1128,7 +1133,7 @@ impl Codegen<'_> {
             }
             user
         });
-        let mut out = self.views(&comp.body, &inner)?;
+        let mut out = self.component_views(comp, &inner)?;
         if let (Some(notes), Some(user)) = (&mut self.notes, user) {
             notes.user = user;
         }
@@ -1171,7 +1176,8 @@ impl Codegen<'_> {
             check_flips(node.kind, &node.props, loc)?;
             check_scroll_insets(node.kind, &node.props, loc)?;
             node.props = dedupe(node.props);
-            self.nodes[target as usize] = node;
+            let old = std::mem::replace(&mut self.nodes[target as usize], node);
+            if self.notes.is_none() { self.repeated.replace(target, old); }
             if split < modifiers.len() {
                 out = vec![self.masked(out[0], &modifiers[split..], scope)?];
             }

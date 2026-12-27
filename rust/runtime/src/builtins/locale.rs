@@ -42,7 +42,7 @@ fn month_days(year: i64, month: usize) -> i64 {
     OFFSETS[month - 1]
         + i64::from(month > 2 && year % 4 == 0 && (year % 100 != 0 || year % 400 == 0))
 }
-fn parse(s: &str) -> Result<Option<f64>> {
+fn parse(s: &str, historical: Option<(f64, i64)>) -> Result<Option<f64>> {
     let b = s.as_bytes();
     if !(20..=29).contains(&b.len()) || [b[4], b[7], b[10], b[13], b[16]] != *b"--T::" {
         return Ok(None);
@@ -96,17 +96,51 @@ fn parse(s: &str) -> Result<Option<f64>> {
         }
         (h * 3600 + m * 60) * if zone[0] == b'-' { -1 } else { 1 }
     };
-    if y <= 1582 {
-        return Err(Error::Unsupported("Foundation historical calendar"));
-    }
-    let m = m as usize;
-    if day > month_days(y, m + 1) - month_days(y, m) {
-        return Ok(None);
-    }
-    let seconds =
-        ((days(y) + month_days(y, m) + day - 1) * 86400 + h * 3600 + min * 60 + sec) as f64;
+    let seconds = if y <= 1582 {
+        let (seconds, observed_day) =
+            historical.ok_or(Error::Unsupported("Foundation historical calendar"))?;
+        if !seconds.is_finite() || seconds.fract() != 0.0 || !(1..=31).contains(&observed_day) {
+            return Err(Error::InvalidReference);
+        }
+        if (y == 1582 || day > 28) && observed_day != day {
+            return Ok(None);
+        }
+        seconds
+    } else {
+        let m = m as usize;
+        if day > month_days(y, m + 1) - month_days(y, m) {
+            return Ok(None);
+        }
+        ((days(y) + month_days(y, m) + day - 1) * 86400 + h * 3600 + min * 60 + sec) as f64
+    };
     let value = ((seconds - EPOCH) + (fraction - offset as f64)) + EPOCH;
     Ok((FIRST..=LAST).contains(&value).then_some(value))
+}
+
+fn instant(c: &Constants<'_>, arena: &mut Arena, seconds: Option<f64>) -> Result<Value> {
+    match seconds {
+        Some(seconds) => record(c, arena, &[("seconds", Double(seconds))]),
+        None => Ok(Null),
+    }
+}
+
+pub(super) fn historical_instant(
+    c: &Constants<'_>,
+    arena: &mut Arena,
+    input: Value,
+    seconds: f64,
+    day: i64,
+) -> Result<Value> {
+    let String(id) = input else {
+        return Ok(Null);
+    };
+    let source = Values {
+        constants: c,
+        arena,
+    }
+    .string(id)?;
+    let parsed = parse(source, Some((seconds, day)))?;
+    instant(c, arena, parsed)
 }
 
 pub(crate) fn date_parts(
@@ -263,10 +297,8 @@ pub(super) fn call(
             let Some(source) = string(0)? else {
                 return Ok(Null);
             };
-            return match parse(source)? {
-                Some(seconds) => record(constants, arena, &[("seconds", Double(seconds))]),
-                None => Ok(Null),
-            };
+            let seconds = parse(source, None)?;
+            return instant(constants, arena, seconds);
         }
         66 | 67 => {
             let Record(id) = a(0) else { return Ok(Null) };

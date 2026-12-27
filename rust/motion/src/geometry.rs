@@ -48,19 +48,19 @@ impl Rect {
     }
 
     pub fn max_x(&self) -> f64 {
-        self.min_x() + self.width()
+        upper(self.origin.x, self.size.width)
     }
 
     pub fn max_y(&self) -> f64 {
-        self.min_y() + self.height()
+        upper(self.origin.y, self.size.height)
     }
 
     pub fn mid_x(&self) -> f64 {
-        self.min_x() + self.width() / 2.0
+        midpoint(self.origin.x, self.size.width)
     }
 
     pub fn mid_y(&self) -> f64 {
-        self.min_y() + self.height() / 2.0
+        midpoint(self.origin.y, self.size.height)
     }
 
     pub fn is_null(&self) -> bool {
@@ -89,4 +89,17 @@ impl PartialEq for Rect {
 
 fn below_zero(length: f64) -> f64 {
     if length > 0.0 || length.is_nan() { 0.0 } else { length }
+}
+
+fn upper(origin: f64, size: f64) -> f64 {
+    if cfg!(target_vendor = "apple") {
+        origin + below_zero(size) + size.abs()
+    } else {
+        origin + crate::number::max(size, 0.)
+    }
+}
+
+fn midpoint(origin: f64, size: f64) -> f64 {
+    let lower = origin + below_zero(size);
+    if cfg!(target_vendor = "apple") { lower + size.abs() / 2. } else { (lower + upper(origin, size)) * 0.5 }
 }

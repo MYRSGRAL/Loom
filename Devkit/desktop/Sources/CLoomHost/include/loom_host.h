@@ -465,6 +465,9 @@ void loom_access_character(uint8_t bytes, bool starts_word, float x, float width
 void loom_access_selection(uint32_t anchor_run, uint32_t anchor_character, uint32_t run, uint32_t character);
 void loom_host_redraw(void);
 void loom_host_drawing(void);
+void loom_host_page_begin(void);
+bool loom_host_page_child(const char *_Nonnull name, uint64_t handle);
+bool loom_host_page_draw(uint64_t handle, float width, float height, float scale);
 double loom_host_refresh(void);
 void loom_host_redraw_window(uint32_t id);
 bool loom_host_active(void);

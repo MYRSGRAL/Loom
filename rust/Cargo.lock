@@ -18,6 +18,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "loom-asset-values"
+version = "0.1.0"
+dependencies = [
+ "loom-strings",
+ "loom-wire-bytes",
+]
+
+[[package]]
 name = "loom-audio-mixer"
 version = "0.1.0"
 
@@ -29,6 +37,7 @@ version = "0.1.0"
 name = "loom-bridge"
 version = "0.1.0"
 dependencies = [
+ "loom-render",
  "loom-runtime",
  "loom-spelling",
  "loom-terrain-particles",
@@ -113,6 +122,7 @@ version = "0.1.0"
 name = "loom-render"
 version = "0.1.0"
 dependencies = [
+ "loom-pixels",
  "loom-runtime",
 ]
 
@@ -144,10 +154,12 @@ dependencies = [
 name = "loom-scene-3d"
 version = "0.1.0"
 dependencies = [
+ "loom-compiler",
  "loom-game",
  "loom-model-payload",
  "loom-motion",
  "loom-raster-3d",
+ "loom-runtime",
  "loom-terrain-particles",
 ]
 

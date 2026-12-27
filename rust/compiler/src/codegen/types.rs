@@ -170,7 +170,10 @@ impl Codegen<'_> {
                 self.validate_type(result, Some(function.loc), &types.generics)?;
             }
         }
-        for component in self.file.components.values() {
+        let inherited = self.prelude_components.iter().filter_map(|(name, component)| {
+            (!self.file.components.contains_key(name)).then_some(component)
+        });
+        for component in self.file.components.values().chain(inherited) {
             for ty in component.param_types.values() {
                 self.validate_type(ty, Some(component.loc), &none)?;
             }

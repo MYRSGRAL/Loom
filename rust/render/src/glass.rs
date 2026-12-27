@@ -97,20 +97,7 @@ impl Panel {
         let alpha = strength.unwrap_or(0.3);
         let shown = own.or_else(|| base_tint.map(|[r, g, b, _]| [r, g, b, alpha]));
         let lens_tint = if self.clear { own } else { shown };
-        let color = shown.unwrap_or_else(|| theme.token("card"));
-        let share = shown.map_or(alpha, |t| t[3]);
-        let base = if dark { [0.17, 0.17, 0.18] } else { [1.; 3] };
-        let mut fill = [0.; 4];
-        for i in 0..3 {
-            fill[i] = base[i] * (1. - share) + color[i] * share;
-        }
-        fill[3] = if self.reduce_transparency {
-            1.
-        } else if dark {
-            0.94
-        } else {
-            0.97
-        };
+        let fill = loom_runtime::display::glass_fill(theme, dark, shown, alpha, self.reduce_transparency);
         let tint = if self.force_blur {
             own.filter(|_| self.custom_tint)
         } else {

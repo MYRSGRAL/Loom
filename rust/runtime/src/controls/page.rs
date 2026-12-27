@@ -65,6 +65,11 @@ fn read_properties(
 ) -> Result<f64> {
     let control = &mut target.control;
     let mut z = 0.;
+    let color = |value| -> Result<bool> {
+        Ok(
+            matches!(value,Value::String(id) if crate::builtins::color::Color::parse(values.string(id)?).is_some()),
+        )
+    };
     for p in props {
         let v = p.value;
         match p.key {
@@ -78,10 +83,32 @@ fn read_properties(
             62 => control.tap_on_press = values.truth(v)?,
             69 => focus.silent = matches!(v, Value::String(s) if values.string(s)? == "none"),
             74 => target.on_drag = p.action,
-            117 => control.long_press = p.action,
-            115 => {
-                target.hover_color = matches!(v,Value::String(id) if crate::builtins::color::Color::parse(values.string(id)?).is_some())
+            59 | 288 => target.press_feedback |= color(v)?,
+            81 => {
+                target.press_feedback |= values.double(v).is_some_and(|v| v.is_finite() && v != 1.)
             }
+            115 => target.hover_color = color(v)?,
+            116 => {
+                target.press_feedback |= values.double(v).is_some_and(|v| v.is_finite() && v < 1.)
+            }
+            117 => control.long_press = p.action,
+            177 | 178 => {
+                target.state_content |= match v {
+                    Value::String(id) => !values.string(id)?.is_empty(),
+                    _ => !values.text(v)?.is_empty(),
+                }
+            }
+            179 | 180 => target.state_content |= color(v)?,
+            138 if p.action.is_some() => {
+                if let Some(offer) = super::reveal::Offer::read(values, props)?
+                    && offer.offered()
+                {
+                    target.reveal_edge = Some(offer.edge.unwrap_or_default());
+                    target.reveal_drag = offer.drag;
+                    target.reveal_sides = offer.option_sides(values)?;
+                }
+            }
+            157 => target.on_swipe = p.action,
             160 => target.on_hover = p.action,
             171 => target.scrub_hover = p.action.is_some(),
             174 => {
@@ -169,6 +196,10 @@ impl ControlPage {
             return Err(Error::InvalidReference);
         }
         let mut swallows = false;
+        let mut swipes = false;
+        let mut scroll_handlers = false;
+        let mut reveal_rows = false;
+        let mut reveal_drags = false;
         let mut hover_questions = 0u8;
         for (index, item) in instances.iter().enumerate() {
             let e = page
@@ -282,6 +313,10 @@ impl ControlPage {
             self.nodes.push(node);
             self.focus.push(focus);
             swallows |= target.swallows_scroll;
+            swipes |= target.on_swipe.is_some();
+            scroll_handlers |= target.on_scroll.is_some();
+            reveal_rows |= target.reveal_sides != 0;
+            reveal_drags |= target.reveal_drag;
             hover_questions |= target.hover_mask();
             self.targets.push(target);
             self.rows.push(item.row_index.unwrap_or(n.row));
@@ -353,8 +388,17 @@ impl ControlPage {
             .rebuild(&self.focus, &self.logical, 0, None, false)
             .ok_or(Error::InvalidReference)?;
         self.revision = session.revision();
+        if hover_questions & 4 != 0
+            && !super::appearance::content_targets(&self.nodes, &self.edges, &mut self.targets)?
+        {
+            hover_questions &= !4;
+        }
         if let Some(root) = self.targets.first_mut() {
             root.swallows_in_tree = swallows;
+            root.has_swipe_handlers = Some(swipes || reveal_rows);
+            root.has_reveal_rows = reveal_rows;
+            root.has_reveal_drags = reveal_drags;
+            root.has_scroll_handlers = Some(scroll_handlers);
             root.hover_questions = Some(hover_questions);
         }
         self.ready = true;

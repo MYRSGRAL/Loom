@@ -15,6 +15,8 @@ pub(crate) struct Alac {
 }
 
 impl Alac {
+    pub(crate) const MIN_PACKETS_PER_JOB: usize = 8;
+
     pub(crate) fn new(cookie: &[u8]) -> Result<Self, Error> {
         let header = cookie.first_chunk::<24>().ok_or(Error::BadFormat)?;
         let frame_length =
@@ -91,7 +93,7 @@ impl Alac {
             return None;
         }
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
-        let share = packets.len().div_ceil(cores).max(8);
+        let share = packets.len().div_ceil(cores).max(Self::MIN_PACKETS_PER_JOB);
         let mut samples = Vec::new();
         samples
             .try_reserve_exact(frames.checked_mul(self.channels)?)

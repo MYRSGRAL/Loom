@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod actions;
+pub mod appearance;
 pub mod batch;
 pub mod caret;
 pub mod chain;

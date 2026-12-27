@@ -6,11 +6,13 @@ from threading import Timer
 from lsp import frame, unpack
 
 
-def dialogue(program):
-    doc = {"uri": "untitled:live.loom"}
+def dialogue(program, uri="untitled:live.loom", sources=None):
+    doc = {"uri": uri}
+    if sources is None:
+        sources = ['Text("a")', 'Text(missing)', 'Text("fixed")', 'VStack {', 'Text("🙂")']
     requests = [{"id": 1, "method": "initialize"},
-                {"method":"textDocument/didOpen","params":{"textDocument":dict(doc,text='Text("a")',version=1)}}]
-    for version, source in enumerate(['Text(missing)', 'Text("fixed")', 'VStack {', 'Text("🙂")'], 2):
+                {"method":"textDocument/didOpen","params":{"textDocument":dict(doc,text=sources[0],version=1)}}]
+    for version, source in enumerate(sources[1:], 2):
         requests.append({"method":"textDocument/didChange","params":{"textDocument":dict(doc,version=version),"contentChanges":[{"text":source}]}})
     requests.append({"id": 2, "method": "shutdown"})
     with subprocess.Popen([program,"lsp"],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE) as proc:

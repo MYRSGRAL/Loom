@@ -10,6 +10,7 @@ pub enum Content {
     Empty,
     Text(TableRange),
     Picture(u32),
+    PlacedPicture(u32),
     Vector {
         picture: u32,
         drawing: u32,
@@ -26,6 +27,9 @@ pub struct Instance {
 
 #[derive(Default)]
 pub struct Prepared<'a> {
+    pub vector_trust: Option<crate::list::Trust>,
+    pub image_rows: Option<(&'a crate::page_images::PageImages, crate::list::Revision)>,
+    pub text_rows: Option<(&'a crate::page_text::PageText, crate::list::Revision)>,
     pub hosted: &'a [crate::runtime::HostedPage<'a>],
     pub layout: Option<&'a PageLayout>,
     pub page: Option<crate::page_paint::PagePaint<'a>>,
@@ -91,6 +95,12 @@ impl Bindings for Prepared<'_> {
         _: Rgba,
         _: Align,
     ) -> Result<&[TextLine], Error> {
+        if let Some((rows, expected)) = self.text_rows {
+            if rows.revision() != Some(expected) {
+                return Err(Error::Resource);
+            }
+            return rows.lines(layer);
+        }
         let Content::Text(range) = self.instance(layer)?.content else {
             return Err(Error::Resource);
         };
@@ -98,9 +108,29 @@ impl Bindings for Prepared<'_> {
     }
 
     fn attachments(&self, layer: &DisplayLayer) -> Result<&[Picture], Error> {
+        if let Some((rows, expected)) = self.text_rows {
+            if rows.revision() != Some(expected) {
+                return Err(Error::Resource);
+            }
+            return rows.attachments(layer);
+        }
         self.instance(layer)?
             .attachments
             .slice(self.pictures)
+            .ok_or(Error::Index)
+    }
+
+    fn placed_picture(&self, layer: &DisplayLayer) -> Result<Option<DisplayList<'_>>, Error> {
+        if let Some((rows, expected)) = self.image_rows {
+            return rows.drawing(layer, expected).map(Some);
+        }
+        let Content::PlacedPicture(index) = self.instance(layer)?.content else {
+            return Ok(None);
+        };
+        self.drawings
+            .get(index as usize)
+            .copied()
+            .map(Some)
             .ok_or(Error::Index)
     }
 
@@ -114,6 +144,23 @@ impl Bindings for Prepared<'_> {
             .ok_or(Error::Index)
     }
 
+    fn vector_source(
+        &self,
+        layer: &DisplayLayer,
+    ) -> Option<(&[crate::vector::VectorPicture<'_>], crate::list::Trust)> {
+        if matches!(
+            self.instances
+                .get(layer.instance as usize)
+                .map(|item| item.content),
+            Some(Content::Vector { .. })
+        ) {
+            return None;
+        }
+        Some((
+            self.page.as_ref()?.vectors,
+            self.vector_trust.unwrap_or(crate::list::Trust::Untrusted),
+        ))
+    }
     fn vector(
         &self,
         layer: &DisplayLayer,
@@ -135,6 +182,58 @@ impl Bindings for Prepared<'_> {
     }
 }
 
+#[derive(Default)]
+pub struct PageResources {
+    pub text: crate::page_text::PageText,
+    pub images: crate::page_images::PageImages,
+}
+
+impl PageResources {
+    pub fn scene<'a>(
+        &'a self,
+        snapshot: &loom_runtime::page::Snapshot<'a, '_>,
+        mut prepared: Prepared<'a>,
+    ) -> PageScene<'a> {
+        let revision = snapshot.into();
+        prepared.text_rows = Some((&self.text, revision));
+        prepared.image_rows = Some((&self.images, revision));
+        PageScene::new(snapshot, prepared)
+    }
+}
+
+#[derive(Default)]
+pub struct HostedRevisions {
+    parent: Option<(u64, u64)>,
+    children: Vec<(u32, crate::list::Revision)>,
+    generation: u64,
+}
+
+impl HostedRevisions {
+    pub fn apply(
+        &mut self,
+        root: crate::list::Revision,
+        children: &[(u32, crate::list::Revision)],
+    ) -> Result<crate::list::Revision, Error> {
+        if children.len() > crate::list::MAX_COMMANDS {
+            return Err(Error::Limit);
+        }
+        if children.windows(2).any(|p| p[0].0 >= p[1].0) {
+            return Err(Error::Index);
+        }
+        let parent = (root.session, root.resources);
+        if self.parent != Some(parent) || self.children != children {
+            self.generation = self.generation.checked_add(1).ok_or(Error::Limit)?;
+            self.parent = Some(parent);
+            self.children.clear();
+            self.children.extend_from_slice(children);
+        }
+        Ok(crate::list::Revision {
+            resources: self.generation,
+            ..root
+        })
+    }
+}
+
 pub struct PageScene<'a> {
     display: &'a crate::runtime::Display,
     revision: crate::list::Revision,
@@ -146,17 +245,38 @@ impl<'a> PageScene<'a> {
         snapshot: &loom_runtime::page::Snapshot<'a, '_>,
         mut bindings: Prepared<'a>,
     ) -> Self {
+        if let Some((_, expected)) = &mut bindings.text_rows {
+            *expected = snapshot.into();
+        }
+        if let Some((_, expected)) = &mut bindings.image_rows {
+            *expected = snapshot.into();
+        }
+        bindings.vector_trust = Some(snapshot.session.trust());
         bindings.layout = Some(snapshot.layout);
         bindings.page = Some(crate::page_paint::PagePaint::new(snapshot.session));
         Self {
             display: snapshot.display,
-            revision: crate::list::Revision {
-                session: snapshot.session_id,
-                display: snapshot.revision,
-                resources: snapshot.resources,
-            },
+            revision: snapshot.into(),
             bindings,
         }
+    }
+    pub fn track_children(
+        mut self,
+        clock: &mut HostedRevisions,
+        children: &[(u32, crate::list::Revision)],
+    ) -> Result<Self, Error> {
+        if self.bindings.hosted.len() != children.len()
+            || !self
+                .bindings
+                .hosted
+                .iter()
+                .zip(children)
+                .all(|(host, rev)| host.instance == rev.0)
+        {
+            return Err(Error::Index);
+        }
+        self.revision = clock.apply(self.revision, children)?;
+        Ok(self)
     }
     pub fn frame(&self) -> crate::runtime::RuntimeFrame<'_> {
         crate::runtime::RuntimeFrame {
@@ -166,5 +286,15 @@ impl<'a> PageScene<'a> {
     }
     pub fn revision(&self) -> crate::list::Revision {
         self.revision
+    }
+}
+
+impl From<&loom_runtime::page::Snapshot<'_, '_>> for crate::list::Revision {
+    fn from(s: &loom_runtime::page::Snapshot<'_, '_>) -> Self {
+        Self {
+            session: s.session_id,
+            display: s.revision,
+            resources: s.resources,
+        }
     }
 }

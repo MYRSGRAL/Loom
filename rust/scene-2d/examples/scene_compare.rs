@@ -207,6 +207,8 @@ fn answer(op: &str, a: &[i64]) -> String {
     let d = |i: usize| f64::from_bits(a[i] as u64);
     let f = |i: usize| f32::from_bits(a[i] as u32);
     match op {
+        "n" if a.len() == 2 => letter_snap_factor(d(0), d(1))
+            .map_or_else(|| "-".to_owned(), |left| left.to_bits().to_string()),
         "b" if a.len() == 4 => colliders(a),
         "v" if a.len() == 7 => {
             let v = CameraView {

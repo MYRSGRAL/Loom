@@ -387,3 +387,34 @@ fn oversized_documents_are_refused_until_reopened() {
     c.open(u, "Text(\"a\")");
     assert!(c.issues()[u].is_empty());
 }
+
+#[test]
+fn screen_diagnostics_resolve_relative_svg_and_sprite_files() {
+    let folder = Folder::new(&[
+        (
+            "badge.svg",
+            "<svg viewBox='0 0 4 4'><path d='M0 0L4 4' stroke='currentColor'/></svg>",
+        ),
+        ("main.loom", ""),
+    ]);
+    fs::write(
+        folder.0.join("hero.aseprite"),
+        include_bytes!("../../../Tests/Fixtures/aseprite/tags3.aseprite"),
+    )
+    .unwrap();
+    let mut client = Client::new();
+    let uri = folder.uri("main.loom");
+    let source = "spritesheet hero(aseprite: \"hero.aseprite\")\nVStack { Sprite(\"hero\"); Svg(\"badge.svg\") }";
+    client.open(&uri, source);
+    assert!(client.issues()[&uri].is_empty());
+    fs::write(folder.0.join("main.loom"), source).unwrap();
+    let checked = loom_tools::check::Environment::default()
+        .check(&folder.0.join("main.loom"))
+        .unwrap();
+    assert!(checked.ok(), "{}", checked.text(false, false));
+    client.change(&uri, r#"{"text":"Svg(\"missing.svg\")"}"#);
+    assert_eq!(
+        client.issues()[&uri][0].string("message"),
+        Some("Svg file missing.svg not found")
+    );
+}

@@ -15,3 +15,25 @@ A step packet is [surface, measurements, events, scrolls]. Each scroll is [insta
 ## Output
 
 LPF1 precedes u64 session, revision and resource numbers, a byte for ongoing motion, and an optional binary64 next deadline (presence byte first). Then follow the ordered layer array, emitted host effects and accessibility nodes. Arrays start with a u32 count. Each layer carries the instance, persistent identity, kind, frame, clip, opacity, pose, evaluated properties and drawing operations. Rectangles use four binary64 numbers (x, y, width, height). Colors are binary64 RGBA. Vectors refer to the compiled document's picture table. Typed values in properties and host arguments use the input encoding. Output tag 8 contains the span text, a plain-text flag, and runs of UTF-16 location, length and attribute value. The exact field order for the six operations, effects and accessibility entries is in src/page/frame.rs. A frame may be read again. Deliver its effects once for its producing event batch.
+
+## Preparing a page
+
+loom_page_schema validates a document at the chosen trust level and returns LPS1, a counted array of slot names and a counted array of library function names. Array positions are the compiled indices. The app's trusted manifest supplies binding kinds, access and arities.
+
+loom_page_requirements takes the opening arguments and returns a buffer. LPM1 contains a u32 count of missing measurements. A text row contains byte 0, u32 instance, string, i64 line limit, binary64 offered width and a counted array of (u16 key, typed value) font and span properties. An image row contains byte 1 and its name. Supply the measurements in the opening packet and repeat until the count is zero. The preparation runs on a temporary page and emits no effects to the application.
+
+LPQ1 contains a counted array of missing pure library calls. A call consists of its length-prefixed name, u32 arity and typed arguments. Supply the answers in an optional fifth field of the opening packet, a list of [name, arguments, answer] entries. Echo the argument types and field order. The page owns the answers and reuses them on later turns. LPE1 followed by a UTF-8 diagnostic reports a refused document or runtime operation. Resource-dependent branches can require further batches.
+
+Rust renderers linked into the same bridge can borrow a live Snapshot using loom_bridge::with_page_snapshot(id, |snapshot| ...). It returns None for an unknown, released, failed or busy page. The closure completes before releasing the page lock. It may borrow a different child handle while drawing a hosted pane. Keep both endpoints in the same linked instance of the bridge.
+
+For an in-process consumer, loom_page_advance accepts the same batch as loom_page_step. On success it returns DONE with zero id and length. Read the revision, display, accessibility and effects in with_page_snapshot. This path skips encoding a frame packet on changed turns. Concurrent or reentrant operations on a busy page return REFUSED.
+
+A step may include a fifth field with additional or updated pure library replies. The page retains supplied measurements across turns. A new surface resource revision replaces measured text and image sizes. Send the new measurements with that turn. The total retained measurement and pure-answer tables are each bounded to 16 MiB.
+
+loom_page_vectors returns the immutable vector assets for the document as LPV1, a u32 count, and for each picture a u32 byte length and the encoded validated vector. Cache this table for the page lifetime. The picture operand of a vector draw indexes the table. Rust renderers use Session::vector and Session::trust directly.
+
+A sixth optional opening field enables native formatting. Pass an empty fifth field if there are no named replies. During preparation LPB1 carries a counted array of builtin queries. Each query contains a u8 opcode, u32 arity and typed arguments. Supply [opcode, arguments, fields] rows as the sixth field. The fields are the native provider's typed results for that opcode, as accepted by loom_runtime::environment::FormatBatch. A step can update the same table in its sixth field. The page validates the combined named and builtin reply budget before installing changes. The host supplies a consistent locale for the lifetime of this table.
+
+On a locale or other host environment change, loom_page_refresh_environment accepts [surface, measurements, namedReplies, formatReplies]. The two reply lists follow the same optional-field rules as open. It replaces the host tables, reevaluates the current page state, invalidates layout resources and returns its new frame. Supply all required answers for the new environment.
+
+loom_page_translations accepts an LPI1 record of localization keys to their translated strings. It returns an immutable handle that can be shared by all pages for a language. Append its integer id after the native formatter field when opening or refreshing a page. The page retains the table, including after the caller releases the handle. Replace the table when switching languages.

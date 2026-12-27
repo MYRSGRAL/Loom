@@ -1,0 +1,370 @@
+mod border;
+use crate::{LoomBridgeAnswer, find, keep, with_page_snapshot};
+use loom_render::page_paint::PagePaint;
+use loom_runtime::display::{Effect, Op, Scene, Shell, Step};
+use loom_runtime::model::{Frame, Value};
+use loom_runtime::page::Snapshot;
+use std::{collections::HashMap, sync::Mutex};
+
+#[repr(C)]
+#[derive(Default, Clone, PartialEq)]
+pub(super) struct Style {
+    kind: u32,
+    flags: u32,
+    frame: [f64; 4],
+    color: [f64; 4],
+    radii: [f64; 4],
+    args: [f64; 6],
+}
+
+impl Style {
+    fn rect(&mut self, r: Frame) {
+        self.frame = [r.x, r.y, r.width, r.height];
+    }
+    fn shell(&mut self, s: Shell) {
+        self.rect(s.frame);
+        self.radii = s.radii;
+        self.flags = u32::from(s.smooth);
+    }
+}
+
+#[derive(Clone, Default, PartialEq)]
+struct Node {
+    style: Style,
+    name: String,
+    resource: u64,
+    identity: u64,
+    instance: u32,
+    children: Vec<u64>,
+}
+
+type Key = (u64, u32, u32);
+#[derive(Default)]
+struct Tree {
+    keys: HashMap<Key, u64>,
+    nodes: Vec<(u64, Node)>,
+}
+#[derive(Default)]
+struct Presenter {
+    stamp: Option<(u64, u64, u64, u64)>,
+    next: u64,
+    previous: Tree,
+    scene: Scene,
+}
+
+fn open() -> LoomBridgeAnswer {
+    keep(|_| 0, || Some(Mutex::new(Presenter::default())))
+}
+
+type Sink =
+    extern "C" fn(usize, u32, u64, u64, u32, &Style, *const u8, usize, *const u64, usize) -> bool;
+
+fn send(sink: Sink, context: usize, event: u32, id: u64, node: &Node) -> bool {
+    sink(
+        context,
+        event,
+        id,
+        node.identity,
+        node.instance,
+        &node.style,
+        node.name.as_ptr(),
+        node.name.len(),
+        node.children.as_ptr(),
+        node.children.len(),
+    )
+}
+
+impl Presenter {
+    fn collect(&mut self, s: Snapshot<'_, '_>, scale: f64) -> Option<Tree> {
+        if !s.layout.display_scene(s.display, &mut self.scene)
+            || self.scene.guarded
+            || !self.scene.missing.is_empty()
+        {
+            return None;
+        }
+        let (size, _) = s.display.surface()?;
+        let canvas = Frame {
+            x: 0.,
+            y: 0.,
+            width: size.width,
+            height: size.height,
+        };
+        let mut tree = Tree::default();
+        tree.nodes.push((0, Node::default()));
+        let mut groups = vec![(self.scene.commands.len(), 0usize)];
+        let mut occurrences = HashMap::new();
+        let page = PagePaint::new(s.session);
+        for (i, cmd) in self.scene.commands.iter().enumerate() {
+            while groups.last().is_some_and(|p| p.0 == i) {
+                groups.pop();
+            }
+            let parent = groups.last()?.1;
+            let item = s.session.instances().get(cmd.instance as usize)?;
+            let mut node = Node {
+                identity: item.identity.0,
+                instance: cmd.instance,
+                ..Node::default()
+            };
+            let style = &mut node.style;
+            style.rect(canvas);
+            let mut end = None;
+            match cmd.step {
+                Step::Fill { shell, color } => {
+                    style.kind = 1;
+                    style.shell(shell);
+                    style.color = color;
+                }
+                Step::Border { shell, stroke } => {
+                    if stroke.dash.count != 0 || stroke.trim.is_some() {
+                        return None;
+                    }
+                    style.kind = 2;
+                    style.shell(shell);
+                    style.color = stroke.color;
+                    style.args[0] = stroke.width;
+                }
+                Step::Shadow {
+                    shell,
+                    color,
+                    offset,
+                    radius,
+                } => {
+                    style.kind = 3;
+                    style.shell(shell);
+                    style.color = color;
+                    style.args[..3].copy_from_slice(&[offset[0], offset[1], radius]);
+                }
+                Step::Group { effect, end: stop } => {
+                    end = Some(stop as usize);
+                    match effect {
+                        Effect::Clip(shell) => {
+                            style.kind = 4;
+                            style.shell(shell);
+                        }
+                        Effect::Opacity(a) => {
+                            style.kind = 5;
+                            style.args[0] = a;
+                        }
+                        Effect::Transform(t) => {
+                            style.kind = 6;
+                            style.args = [t.a, t.b, t.c, t.d, t.tx, t.ty];
+                        }
+                        Effect::Shadow {
+                            offset,
+                            radius,
+                            color,
+                        } => {
+                            style.kind = 7;
+                            style.color = color;
+                            style.args[..3].copy_from_slice(&[offset[0], offset[1], radius]);
+                        }
+                        Effect::Blur(r) => {
+                            style.kind = 8;
+                            style.args[0] = r;
+                        }
+                        _ => return None,
+                    }
+                }
+                Step::Content(op) => {
+                    let layer = loom_render::runtime::DisplayLayer {
+                        instance: cmd.instance,
+                        element: cmd.element,
+                        frame: canvas,
+                        clip: canvas,
+                        opacity: 1.,
+                        ops: 0,
+                    };
+                    node.resource = s.resources;
+                    match op {
+                        Op::Text {
+                            frame,
+                            color,
+                            align,
+                        } => {
+                            style.kind = 9;
+                            style.color = color;
+                            style.flags = align as u32;
+                            let pad = s.layout.insets(cmd.element);
+                            style.frame = [
+                                frame.x + pad.leading,
+                                frame.y + pad.top,
+                                (frame.width - pad.horizontal()).max(0.),
+                                (frame.height - pad.vertical()).max(0.),
+                            ];
+                            node.name = s.layout.content(s.session, cmd.instance).ok()?.0;
+                            let props = item.properties.slice(s.session.properties())?;
+                            let values = s.session.values();
+                            let last = |key| {
+                                props
+                                    .iter()
+                                    .rev()
+                                    .find(|p| p.action.is_none() && p.key == key)
+                                    .map(|p| p.value)
+                                    .unwrap_or(Value::Null)
+                            };
+                            let text = |key| match last(key) {
+                                Value::String(i) => values.string(i).unwrap_or(""),
+                                _ => "",
+                            };
+                            let (base, weight) = match text(24) {
+                                "largeTitle" => (26., 0.4),
+                                "title" => (20., 0.3),
+                                "title2" => (17., 0.3),
+                                "headline" => (15., 0.3),
+                                "callout" | "subheadline" => (12., 0.),
+                                "caption" => (11., 0.),
+                                "footnote" => (10., 0.),
+                                _ => (13., 0.),
+                            };
+                            style.args[0] = values
+                                .double(last(25))
+                                .or_else(|| values.double(last(24)))
+                                .filter(|v| v.is_finite())
+                                .unwrap_or(base)
+                                .clamp(1., 200.);
+                            style.args[1] = match text(26) {
+                                "regular" => 0.,
+                                "medium" => 0.23,
+                                "semibold" => 0.3,
+                                "bold" => 0.4,
+                                "heavy" => 0.56,
+                                "light" => -0.4,
+                                _ => weight,
+                            };
+                        }
+                        Op::Picture { frame, radius } => {
+                            style.rect(frame);
+                            style.radii = [radius; 4];
+                            if let Some(slot) = page.media_slot(&layer).ok()? {
+                                style.kind = 11;
+                                node.name = slot.source.into_owned();
+                            } else {
+                                style.kind = 10;
+                                node.name = page.image_name(&layer).ok()?.unwrap_or("").into();
+                            }
+                        }
+                        Op::Vector {
+                            frame,
+                            picture,
+                            color,
+                            tint,
+                        } => {
+                            style.kind = 12;
+                            style.rect(frame);
+                            style.args[0] = picture as f64;
+                            style.color = tint.unwrap_or(color);
+                        }
+                        _ => return None,
+                    }
+                }
+                Step::Control { kind, frame } => {
+                    style.kind = 13;
+                    style.rect(frame);
+                    style.flags = kind as u32;
+                    node.resource = s.resources;
+                }
+                _ => return None,
+            }
+            if !style
+                .frame
+                .iter()
+                .chain(&style.args)
+                .chain(&style.radii)
+                .chain(&style.color)
+                .all(|v| v.is_finite())
+            {
+                return None;
+            }
+            if style.kind == 9 {
+                style.args[5] = scale;
+            }
+            let ordinal = occurrences.entry((node.identity, style.kind)).or_insert(0);
+            let key = (node.identity, style.kind, *ordinal);
+            *ordinal += 1;
+            let id = if let Some(id) = self.previous.keys.get(&key) {
+                *id
+            } else {
+                self.next = self.next.checked_add(1)?;
+                self.next
+            };
+            tree.nodes.get_mut(parent)?.1.children.push(id);
+            if let Some(end) = end {
+                groups.push((end, tree.nodes.len()));
+            }
+            tree.keys.insert(key, id);
+            tree.nodes.push((id, node));
+        }
+        Some(tree)
+    }
+}
+
+fn present(handle: u64, page: u64, scale: f64, ctx: usize, sink: Sink) -> Option<u32> {
+    if !scale.is_finite() || scale <= 0. {
+        return None;
+    }
+    let state = find::<Mutex<Presenter>>(handle)?;
+    let mut state = state.try_lock().ok()?;
+    let (stamp, next) = with_page_snapshot(page, |s| {
+        let stamp = (s.session_id, s.revision, s.resources, scale.to_bits());
+        if Some(stamp) == state.stamp {
+            return Some((stamp, None));
+        }
+        Some((stamp, Some(state.collect(s, scale)?)))
+    })??;
+    let Some(next) = next else { return Some(0) };
+    let old: HashMap<_, _> = state
+        .previous
+        .nodes
+        .iter()
+        .map(|(id, n)| (*id, n))
+        .collect();
+    let mut changes = Vec::new();
+    let mut orders = Vec::new();
+    for (id, n) in &next.nodes {
+        let before = old.get(id);
+        if *id != 0
+            && before.is_none_or(|o| {
+                o.style != n.style
+                    || o.name != n.name
+                    || o.resource != n.resource
+                    || o.instance != n.instance
+            })
+        {
+            changes.push((*id, n));
+        }
+        if before.map_or(&[][..], |o| o.children.as_slice()) != n.children {
+            orders.push((*id, n));
+        }
+    }
+    let gone: Vec<_> = state
+        .previous
+        .keys
+        .iter()
+        .filter(|(k, _)| !next.keys.contains_key(k))
+        .map(|(_, id)| *id)
+        .collect();
+    let changed = !(changes.is_empty() && orders.is_empty() && gone.is_empty());
+    let empty = Node::default();
+    if changed {
+        for &(id, n) in &changes {
+            if !send(sink, ctx, 0, id, n) {
+                send(sink, ctx, 6, 0, &empty);
+                return None;
+            }
+        }
+        send(sink, ctx, 1, 0, &empty);
+        for (id, n) in changes {
+            send(sink, ctx, 2, id, n);
+        }
+        for (id, n) in orders {
+            send(sink, ctx, 3, id, n);
+        }
+        for id in gone {
+            send(sink, ctx, 4, id, &empty);
+        }
+        send(sink, ctx, 5, 0, &empty);
+    }
+    state.previous = next;
+    state.stamp = Some(stamp);
+    Some(changed.into())
+}

@@ -962,6 +962,7 @@ pub struct FieldEditor {
     pub edit: TextEdit,
     pub session: u64,
     pub commit_count: u64,
+    menu: Option<Snapshot>,
     batch_depth: usize,
     batch_committed: bool,
 }
@@ -972,14 +973,39 @@ impl FieldEditor {
             edit: TextEdit::new(text, limit, multiline),
             session,
             commit_count: 0,
+            menu: None,
             batch_depth: 0,
             batch_committed: false,
         }
     }
 
+    pub fn open_menu(&mut self) {
+        self.menu = Some(self.edit.state.clone());
+    }
+
+    pub fn menu_open(&self) -> bool {
+        self.menu.is_some()
+    }
+
+    pub fn close_menu(&mut self) {
+        self.menu = None;
+    }
+
+    pub(super) fn copy_from_menu(&mut self, exports: bool) -> Option<String> {
+        let snapshot = self.menu.take()?;
+        let range = snapshot.selection();
+        if !exports || range.is_empty() {
+            return None;
+        }
+        let start = position(&snapshot.text, range.start).0;
+        let end = position(&snapshot.text, range.end).0;
+        Some(snapshot.text[start..end].to_owned())
+    }
+
     pub fn begin_session(&mut self, rules: &impl Characters, id: u64) -> Result<(), FieldError> {
         self.edit.unmark(rules)?;
         self.edit.end_group();
+        self.menu = None;
         self.session = id;
         self.batch_depth = 0;
         self.batch_committed = false;
@@ -1057,6 +1083,18 @@ impl FieldEditor {
         }
         let old = self.edit.state.clone();
         let marked = self.edit.marked();
+        let keep_menu = self.menu.is_some()
+            && match &event {
+                FieldInput::BeginBatch
+                | FieldInput::EndBatch
+                | FieldInput::FinishComposition
+                | FieldInput::ComposeRegion { .. } => true,
+                FieldInput::Compose { text, .. } => {
+                    let target = marked.clone().unwrap_or_else(|| self.edit.selection());
+                    loom_strings::equal(&self.edit.text()[self.edit.bytes(target)], text)
+                }
+                _ => false,
+            };
         let mut committed = false;
         match event {
             FieldInput::BeginBatch => {
@@ -1265,6 +1303,9 @@ impl FieldEditor {
                     committed = self.record_commit();
                 }
             }
+        }
+        if !keep_menu || !loom_strings::equal(&old.text, self.edit.text()) {
+            self.menu = None;
         }
         Ok(EditResult {
             text_changed: old.text != self.edit.state.text,

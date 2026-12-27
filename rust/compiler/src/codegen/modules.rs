@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::{PRELUDE_BASE, Resolver, Result, error};
 use crate::syntax::{
-    Component, Expr as Ast, FileAst, FunctionTypes, Location, LoomType, PureBinding, PureFunction, TypeDeclaration,
-    TypeShape, View,
+    Expr as Ast, FileAst, FunctionTypes, Location, LoomType, PureBinding, PureFunction, TypeDeclaration, TypeShape,
+    View,
 };
 use crate::{CompileError, Lexer, Parser};
 
@@ -43,7 +43,6 @@ pub(crate) struct ModuleGraph {
     pub imports: HashMap<i32, BTreeSet<String>>,
     pub constants: HashMap<String, (Ast, Location)>,
     pub ordered_constants: Vec<String>,
-    pub prelude: BTreeMap<String, std::rc::Rc<Component>>,
 }
 
 impl ModuleGraph {

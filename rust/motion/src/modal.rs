@@ -34,7 +34,9 @@ impl Spring {
         let Self { omega: w, damping: d } = self;
         if d < 1. {
             let turn = self.turn();
-            -(-d * w * t).exp() * w * w / turn * (turn * t).sin()
+            let sine = (turn * t).sin();
+            let rate = -(-d * w * t).exp() * w * w / turn;
+            if cfg!(target_os = "linux") && sine.is_nan() { sine } else { rate * sine }
         } else {
             -w * w * t * (-w * t).exp()
         }
@@ -235,11 +237,21 @@ pub(crate) fn intersection(a: Rect, b: Rect) -> Option<Rect> {
     if a.is_null() || b.is_null() {
         return None;
     }
-    let x = max(a.min_x(), b.min_x());
-    let y = max(a.min_y(), b.min_y());
-    let w = min(a.max_x(), b.max_x()) - x;
-    let h = min(a.max_y(), b.max_y()) - y;
-    (w >= 0. && h >= 0.).then_some(Rect::new(x, y, w, h))
+    let span = |a0, a1, aw, b0, b1, bw| {
+        let lo = max(a0, b0);
+        let hi = min(a1, b1);
+        let length = if !cfg!(target_vendor = "apple") && lo == a0 && hi == a1 {
+            aw
+        } else if !cfg!(target_vendor = "apple") && lo == b0 && hi == b1 {
+            bw
+        } else {
+            hi - lo
+        };
+        (lo, length)
+    };
+    let (x, width) = span(a.min_x(), a.max_x(), a.width(), b.min_x(), b.max_x(), b.width());
+    let (y, height) = span(a.min_y(), a.max_y(), a.height(), b.min_y(), b.max_y(), b.height());
+    (width >= 0. && height >= 0.).then_some(Rect::new(x, y, width, height))
 }
 fn area(a: Rect, b: Rect) -> f64 {
     intersection(a, b).map_or(0., |r| r.width() * r.height())

@@ -123,3 +123,125 @@ fn control_bytes_preclude_suggesting_source_offsets() {
     assert_eq!(scans(&format!(r#"VStack {{ Text("\({search}) \(me)") }}"#), true).len(), 1);
     assert!(scans(&format!("VStack {{ Text(\"\u{1}{search}\u{2} \\(me)\") }}"), true).is_empty());
 }
+
+#[test]
+fn host_names_filter_eager_repeat_warnings() {
+    use loom_compiler::{ModuleSource, Prelude};
+    let prelude =
+        Prelude::parse("let growingLists = [\"members\", \"stickers\"]\ncomponent Card() { VStack { content } }")
+            .unwrap();
+    let state = "state data = [:]\nstate shown = 5\nlet first = 8\nfunc active() = filter(data.members, m => m.on)\n";
+    let libraries = Libraries::standard();
+    let resolve = |_: &str, _: Option<&str>| {
+        Ok(ModuleSource {
+            id: "/rows.loom".into(),
+            text: "component Rows(items) { for row in items { Text(row) } }".into(),
+        })
+    };
+    let options = Options {
+        trust: Trust::App,
+        prelude: Some(&prelude),
+        libraries: &libraries,
+        resolver: Some(&resolve),
+        source_id: None,
+        lints: true,
+        pixels: false,
+    };
+    let check = |body: &str, checks: bool| {
+        let source = format!("{state}{body}");
+        let result =
+            if checks { compile_with_performance_checks(&source, &options) } else { compile(&source, &options) }
+                .unwrap();
+        result
+            .warnings
+            .into_iter()
+            .filter(|w| w.message.starts_with("This for loop builds every row at once"))
+            .collect::<Vec<_>>()
+    };
+    for loud in [
+        "data.members",
+        "active()",
+        "sortBy(data.pack.stickers, s => s.date)",
+        "data.topStickers ?? []",
+        "slice(data.members, 0, shown)",
+        "slice(data.members, 5, count(data.members))",
+        "data.members + [data.me]",
+        "shown > 1 ? data.members : [1]",
+        "data.members.items",
+    ] {
+        assert_eq!(
+            check(&format!("VStack {{ Card {{ for row in {loud} {{ Text(row.name) }} }} }}"), true)
+                .iter()
+                .map(|w| w.line)
+                .collect::<Vec<_>>(),
+            [5],
+            "{loud}"
+        );
+        assert_eq!(
+            check(&format!("VStack {{ let list = {loud}\nfor row in list {{ Text(row.name) }} }}"), true)
+                .iter()
+                .map(|w| w.line)
+                .collect::<Vec<_>>(),
+            [6],
+            "{loud}"
+        );
+        assert_eq!(
+            check(&format!("ScrollView {{ List {{ for row in {loud} {{ Text(row.name) }} }} }}"), true).len(),
+            0,
+            "{loud}"
+        );
+        assert_eq!(check(&format!("VStack {{ for row in {loud} {{ Text(row.name) }} }}"), false).len(), 0, "{loud}");
+    }
+    for silent in [
+        "data.buttons",
+        "slice(data.members, 0, first)",
+        "slice(data.members, shown * 3, shown * 3 + 3)",
+        "slice(data.members, 0, min(shown, 40))",
+        "data.members[0].tags",
+        "range(shown)",
+        "keys(data.member)",
+    ] {
+        assert_eq!(check(&format!("VStack {{ for row in {silent} {{ Text(str(row)) }} }}"), true).len(), 0, "{silent}");
+    }
+    assert_eq!(check("component Panel() { slot body }\nVStack { Panel { slot body { for row in data.members { Text(row.name) } } } }", true).iter().map(|w| w.line).collect::<Vec<_>>(), [6]);
+    assert_eq!(check("component Tiles(members) { for m in members { Text(m) } }\nVStack { for i in range(3) { Tiles(members: slice(data.members, i * 3, i * 3 + 3)) } }", true).len(), 0);
+    assert_eq!(
+        check("VStack { for row in slice(data.members, 0, first) { for tag in row.tags { Text(tag) } } }", true).len(),
+        0
+    );
+    assert_eq!(
+        check("import \"./rows.loom\"\nVStack { Rows(items: data.members) }", true)
+            .iter()
+            .map(|w| w.file.as_deref())
+            .collect::<Vec<_>>(),
+        [Some("/rows.loom")]
+    );
+    assert_eq!(check("import \"./rows.loom\"\nVStack { Rows(items: data.buttons) }", true).len(), 0);
+}
+
+#[test]
+fn unused_prelude_components_do_not_consume_the_growing_list_analysis_budget() {
+    let source = format!("let growingLists = [\"members\"]\ncomponent Spare() {{ {} }}", "Text(\"a\")\n".repeat(7000));
+    let prelude = loom_compiler::Prelude::parse(&source).unwrap();
+    let libraries = Libraries::standard();
+    let options = Options {
+        trust: Trust::App,
+        prelude: Some(&prelude),
+        libraries: &libraries,
+        resolver: None,
+        source_id: None,
+        lints: true,
+        pixels: false,
+    };
+    let page = "state members = []\nVStack { for m in members { Text(m) } }";
+    let compiled = compile_with_performance_checks(page, &options).unwrap();
+    assert_eq!(
+        compiled
+            .warnings
+            .iter()
+            .filter(|w| w.message.starts_with("This for loop builds every row at once"))
+            .map(|w| w.line)
+            .collect::<Vec<_>>(),
+        [2]
+    );
+}

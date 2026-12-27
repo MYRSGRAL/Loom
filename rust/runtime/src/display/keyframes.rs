@@ -1,0 +1,337 @@
+use super::theme::{Ink, Rgba, Theme};
+use super::timing::{MOST_FRAMES, MotionLimits, field, fields, text, timing, truthy};
+use crate::layout::page::fingerprint;
+use crate::model::Value;
+use crate::values::Values;
+use loom_motion::{KeyframeClock, KeyframeOptions, Property, Segments, Timing, Track};
+use std::sync::Arc;
+
+const NAMES: [&str; 23] = [
+    "opacity",
+    "scale",
+    "rotation",
+    "x",
+    "y",
+    "width",
+    "height",
+    "scaleX",
+    "scaleY",
+    "shadowOpacity",
+    "blur",
+    "strokeStart",
+    "strokeEnd",
+    "lineDashPhase",
+    "reveal",
+    "lineWidth",
+    "startAngle",
+    "cornerRadius",
+    "maskWidth",
+    "maskHeight",
+    "maskRadius",
+    "maskX",
+    "maskY",
+];
+const LISTS: [&str; 7] = ["path", "gradientColors", "gradientStops", "text", "matrix", "maskRect", "fall"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Channel {
+    Opacity,
+    Scale,
+    Rotation,
+    X,
+    Y,
+    Width,
+    Height,
+    ScaleX,
+    ScaleY,
+    ShadowOpacity,
+    Blur,
+    StrokeStart,
+    StrokeEnd,
+    DashPhase,
+    LineWidth,
+    CornerRadius,
+}
+
+impl Channel {
+    fn named(name: &str) -> Option<Self> {
+        Some(match name {
+            "opacity" => Self::Opacity,
+            "scale" => Self::Scale,
+            "rotation" => Self::Rotation,
+            "x" => Self::X,
+            "y" => Self::Y,
+            "width" => Self::Width,
+            "height" => Self::Height,
+            "scaleX" => Self::ScaleX,
+            "scaleY" => Self::ScaleY,
+            "shadowOpacity" => Self::ShadowOpacity,
+            "blur" => Self::Blur,
+            "strokeStart" => Self::StrokeStart,
+            "strokeEnd" => Self::StrokeEnd,
+            "lineDashPhase" => Self::DashPhase,
+            "lineWidth" => Self::LineWidth,
+            "cornerRadius" => Self::CornerRadius,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn is_line(self) -> bool {
+        matches!(self, Self::StrokeStart | Self::StrokeEnd | Self::DashPhase | Self::LineWidth)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Numbers {
+    channel: Channel,
+    values: Vec<f64>,
+    segments: Segments,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Colors {
+    is_foreground: bool,
+    inks: Vec<Ink>,
+    segments: Segments,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Keyframes {
+    options: KeyframeOptions,
+    numbers: Vec<Numbers>,
+    colors: Vec<Colors>,
+    restart: u64,
+    settle: f64,
+    pub(crate) is_partial: bool,
+    only_numbers: bool,
+}
+
+impl Keyframes {
+    pub(crate) fn read(values: Values<'_>, theme: &mut Theme, value: Value, limits: &MotionLimits) -> Option<Self> {
+        let found = fields(values, value)?;
+        let list = |name: &str| match field(&found, name) {
+            Some(Value::List(range)) => values.list(range).ok(),
+            _ => None,
+        };
+        let alias = |name: &'static str| match name {
+            "lineDashPhase" => "dashPhase",
+            "foreground" => "color",
+            _ => name,
+        };
+        let frames = |name| field(&found, name).map_or_else(|| list(alias(name)), |_| list(name));
+        let mut count = 0;
+        let mut numbers = Vec::new();
+        let mut is_partial = LISTS.iter().any(|name| list(name).is_some_and(|list| list.len() >= 2));
+        is_partial |= field(&found, "fall").is_some();
+        for name in NAMES {
+            let Some(list) = frames(name) else { continue };
+            let played: Vec<f64> = list.iter().take(MOST_FRAMES).filter_map(|&v| values.double(v)).collect();
+            if played.len() < 2 {
+                continue;
+            }
+            count = count.max(played.len());
+            match Channel::named(name) {
+                Some(channel) => numbers.push((name, channel, played)),
+                None => is_partial = true,
+            }
+        }
+        let mut colors = Vec::new();
+        for name in ["background", "foreground"] {
+            let Some(list) = frames(name) else { continue };
+            let named = list.iter().take(MOST_FRAMES).filter_map(|&v| text(values, v));
+            let inks: Vec<Ink> = named.map(|name| theme.ink(name, true)).collect();
+            if inks.len() >= 2 {
+                count = count.max(inks.len());
+                colors.push((name, inks));
+            }
+        }
+        for name in LISTS {
+            count = count.max(list(name).map_or(0, |list| list.len().min(MOST_FRAMES)));
+        }
+        let has = |name: &str| field(&found, name).is_some_and(|value| value != Value::Null);
+        let rich = has("params") || has("events") || has("copies") || has("timeline");
+        if count == 0 && !rich {
+            return None;
+        }
+        let number = |name: &str| field(&found, name).and_then(|value| values.double(value));
+        let finite = |name: &str| number(name).filter(|v| v.is_finite() && *v > 0.0);
+        let curve = |name: &str| field(&found, name).and_then(|value| timing(values, value));
+        let times = list("times").map(|list| list.iter().filter_map(|&v| values.double(v)).collect::<Vec<_>>());
+        let since = finite("since");
+        let phase = field(&found, "phase").and_then(|value| text(values, value));
+        let bound = |v: f64, low: f64, high: f64| if v.is_nan() { high } else { v.clamp(low, high) };
+        let mut options = KeyframeOptions {
+            times: times
+                .filter(|times| times.len() == count)
+                .map(|times| times.iter().map(|&t| bound(t, 0.0, 1.0)).collect()),
+            duration: bound(number("duration").unwrap_or(1.0), 0.01, 60.0),
+            repeat_count: match field(&found, "repeat") {
+                Some(Value::Bool(true)) => f32::INFINITY,
+                Some(Value::Bool(false)) | None => 0.0,
+                Some(value) => values.double(value).unwrap_or(0.0).clamp(0.0, 1e6) as f32,
+            },
+            autoreverse: field(&found, "autoreverse").is_some_and(|value| truthy(values, value)),
+            delay: number("delay").filter(|delay| *delay > 0.0).unwrap_or(0.0),
+            timing: curve("curve").unwrap_or(Timing::LINEAR),
+            curves: list("curves").map_or(Vec::new(), |list| {
+                let each = list.iter().take(MOST_FRAMES);
+                each.map(|&value| timing(values, value).unwrap_or(Timing::LINEAR)).collect()
+            }),
+            since,
+            is_global: since.is_none() && phase == Some("global"),
+            offset: finite("offset").map_or(0.0, |offset| offset.min(3600.0)),
+        };
+        let sampled = field(&found, "sampled").is_some_and(|value| truthy(values, value));
+        limits.options(&mut options);
+        let segments = |name: &'static str, count: usize| {
+            let own = curve(&format!("{name}Curve")).or_else(|| match alias(name) {
+                other if other != name && !has(&format!("{name}Curve")) => curve(&format!("{other}Curve")),
+                _ => None,
+            });
+            Segments::new(count, &options, own)
+        };
+        let numbers: Vec<_> = numbers
+            .into_iter()
+            .map(|(name, channel, played)| {
+                let property = Property::named(name);
+                let values: Vec<_> = played.iter().map(|&v| property.played(v, limits.blur)).collect();
+                Numbers { channel, segments: segments(name, values.len()), values }
+            })
+            .collect();
+        let colors: Vec<_> = colors
+            .into_iter()
+            .map(|(name, inks)| Colors {
+                is_foreground: name == "foreground",
+                segments: segments(name, inks.len()),
+                inks,
+            })
+            .collect();
+        let restart = field(&found, "restart").map_or(0, |value| fingerprint(values, value).unwrap_or(1));
+        Some(Self {
+            only_numbers: !sampled && !rich && colors.is_empty() && !is_partial,
+            is_partial: is_partial || rich || sampled,
+            settle: finite("settle").map_or(0.0, |settle| settle.min(60.0).min(limits.duration)),
+            options,
+            numbers,
+            colors,
+            restart,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Playing {
+    pub source: Arc<Keyframes>,
+    clock: KeyframeClock,
+}
+
+impl Playing {
+    pub fn new(source: &Arc<Keyframes>, now: f64, media_offset: f64) -> Self {
+        let clock = KeyframeClock::new(&source.options, now, media_offset, |time| time);
+        Self { source: source.clone(), clock }
+    }
+
+    pub fn progress(&self, now: f64) -> Option<f64> {
+        self.clock.progress(now)
+    }
+
+    pub fn value(&self, channel: Channel, progress: f64) -> Option<f64> {
+        let numbers = self.source.numbers.iter().find(|numbers| numbers.channel == channel)?;
+        let value = Track { values: &numbers.values, segments: &numbers.segments }.value(progress);
+        value.is_finite().then_some(value)
+    }
+
+    pub fn has(&self, seen: impl Fn(Channel) -> bool) -> bool {
+        self.source.numbers.iter().any(|numbers| seen(numbers.channel))
+    }
+
+    pub fn color(&self, is_shape: bool, progress: f64, theme: &Theme) -> Option<Rgba> {
+        let find = |foreground| self.source.colors.iter().find(|colors| colors.is_foreground == foreground);
+        let colors = if is_shape { find(true).or_else(|| find(false)) } else { find(false) }?;
+        let part = colors.segments.sample(progress).filter(|part| part.fraction.is_finite())?;
+        let [from, to] = [part.from, part.to].map(|at| theme.color(colors.inks[at], "text"));
+        Some(if part.fraction <= 0.0 {
+            from
+        } else if part.fraction >= 1.0 {
+            to
+        } else {
+            mixed_premultiplied(from, to, part.fraction)
+        })
+    }
+
+    pub fn has_colors(&self, is_shape: bool) -> bool {
+        self.source.colors.iter().any(|colors| !colors.is_foreground || is_shape)
+    }
+
+    pub fn rest(&self, now: f64, seen: impl Fn(Channel) -> bool) -> Option<f64> {
+        if !self.source.only_numbers || !self.source.numbers.iter().all(|numbers| seen(numbers.channel)) {
+            return None;
+        }
+        let progress = self.progress(now)?;
+        let mut end = 1.0_f64;
+        for numbers in &self.source.numbers {
+            let track = Track { values: &numbers.values, segments: &numbers.segments };
+            end = end.min(track.rest(progress)?);
+        }
+        self.clock.wait(end, now)
+    }
+}
+
+pub(crate) fn mixed_premultiplied(from: Rgba, to: Rgba, by: f64) -> Rgba {
+    let alpha = from[3] + (to[3] - from[3]) * by;
+    if !(alpha > 0.0) {
+        return [0.0; 4];
+    }
+    let part = |at: usize| {
+        let (a, b) = (from[at] * from[3], to[at] * to[3]);
+        (a + (b - a) * by) / alpha
+    };
+    [part(0), part(1), part(2), alpha]
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Settling {
+    pub moved: u16,
+    pub duration: f64,
+    pub since: f64,
+    pub opacity: f64,
+    pub scale: [f64; 2],
+    pub angle: f64,
+    pub offset: [f64; 2],
+}
+
+impl Settling {
+    const CHANNELS: [Channel; 7] = [
+        Channel::Opacity,
+        Channel::Scale,
+        Channel::ScaleX,
+        Channel::ScaleY,
+        Channel::Rotation,
+        Channel::X,
+        Channel::Y,
+    ];
+
+    pub fn leaving(source: &Keyframes, now: f64) -> Option<Self> {
+        let moved = source.numbers.iter().filter(|numbers| Self::CHANNELS.contains(&numbers.channel));
+        let moved = moved.fold(0, |all, numbers| all | 1 << numbers.channel as u16);
+        (source.settle > 0.0 && moved != 0).then_some(Self {
+            moved,
+            duration: source.settle,
+            since: now,
+            opacity: 1.0,
+            scale: [1.0; 2],
+            angle: 0.0,
+            offset: [0.0; 2],
+        })
+    }
+
+    pub fn moves(&self, channel: Channel) -> bool {
+        self.moved & 1 << channel as u16 != 0
+    }
+
+    pub fn share(&self, now: f64) -> Option<f64> {
+        let elapsed = now - self.since;
+        (elapsed < self.duration).then(|| (elapsed / self.duration).max(0.0))
+    }
+}

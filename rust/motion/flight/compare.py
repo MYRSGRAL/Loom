@@ -88,8 +88,10 @@ def cases():
         raw = [-2**63, 2**63-1, i-2][min(i,2)]
         value = struct.unpack(">d", struct.pack(">q",raw))[0]
         yield [5, i, value, rng.random(), rng.random(), rng.uniform(-7,7)] + [0]*15
+    signed_nans = [struct.unpack(">d", n.to_bytes(8, "big"))[0] for n in
+                   (0xfff8000000000000, 0x7ff8000000001234, 0xfff8000000001234)]
     for i, v in enumerate([0, -0., -1, 1, 2**63-1, -2**63, 5e-324, sys.float_info.max, -sys.float_info.max,
-                           math.nan, math.inf, -math.inf]):
+                           math.nan, math.inf, -math.inf, *signed_nans]):
         for j in range(8):
             values = [10, 50, 20.5, 0.82, 0.2, -30, 0.1, 2]
             values[j] = v

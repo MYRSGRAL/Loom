@@ -1,6 +1,6 @@
 use super::{
     characters::Characters,
-    field::{EditKind, FieldError, TextEdit},
+    field::{EditKind, FieldEditor, FieldError, TextEdit},
 };
 use std::ops::Range;
 
@@ -65,14 +65,7 @@ impl Clipboard {
         if command == Command::Paste {
             field.unmark(rules)?;
         }
-        self.next = id;
-        self.pending = Some(Pending {
-            id,
-            session,
-            revision,
-            range: field.selection(),
-            command,
-        });
+        self.begin(id, session, revision, field.selection(), command);
         Ok(Some(if command == Command::Paste {
             ClipboardCall::Read { id }
         } else {
@@ -81,6 +74,42 @@ impl Clipboard {
                 text: field.selected().to_owned(),
             }
         }))
+    }
+
+    fn begin(
+        &mut self,
+        id: u64,
+        session: u64,
+        revision: u64,
+        range: Range<usize>,
+        command: Command,
+    ) {
+        self.next = id;
+        self.pending = Some(Pending {
+            id,
+            session,
+            revision,
+            range,
+            command,
+        });
+    }
+
+    pub fn copy_from_menu(
+        &mut self,
+        field: &mut FieldEditor,
+        permissions: Permissions,
+        revision: u64,
+    ) -> Option<ClipboardCall> {
+        let id = self.next.checked_add(1)?;
+        let text = field.copy_from_menu(permissions.exports)?;
+        self.begin(
+            id,
+            field.session,
+            revision,
+            field.edit.selection(),
+            Command::Copy,
+        );
+        Some(ClipboardCall::Write { id, text })
     }
 
     pub fn complete(

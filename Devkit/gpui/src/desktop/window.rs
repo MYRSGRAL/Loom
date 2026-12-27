@@ -90,6 +90,8 @@ thread_local! {
     static TEST_TIME: Cell<Option<f64>> = const { Cell::new(None) };
     static ACTIVE: Cell<bool> = const { Cell::new(false) };
     static START: Instant = Instant::now();
+    #[cfg(feature = "runtime-render")]
+    static RUST_PAGE: RefCell<stage::runtime_render::DesktopPage> = RefCell::default();
     static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
     static NEXT: RefCell<Option<Shown>> = const { RefCell::new(None) };
     static STAGING: Cell<bool> = const { Cell::new(false) };
@@ -123,6 +125,8 @@ struct Shown {
 
 #[derive(Default)]
 pub struct Kept {
+    #[cfg(feature = "runtime-render")]
+    rust_page: stage::runtime_render::DesktopPage,
     modifiers: u32,
     pending: Pending,
     glide_generation: u64,
@@ -167,6 +171,8 @@ pub fn asks() -> bool {
 pub fn swap(kept: &mut Kept) {
     use std::mem::swap;
     PENDING.with_borrow_mut(|v| swap(v, &mut kept.pending));
+    #[cfg(feature = "runtime-render")]
+    RUST_PAGE.with_borrow_mut(|v| swap(v, &mut kept.rust_page));
     SHOWN.with_borrow_mut(|v| swap(v, &mut kept.shown));
     NEXT.with_borrow_mut(|v| swap(v, &mut kept.next));
     kept.modifiers = SCROLL_MODIFIERS.replace(kept.modifiers);
@@ -217,7 +223,26 @@ fn stage_frame(bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) -> Opt
         stage::sweep(cx, window);
     }
     let scene = stage::end();
+    #[cfg(feature = "runtime-render")]
+    let scene = RUST_PAGE.with_borrow_mut(|page| page.take()).unwrap_or(scene);
     drawn.then_some(scene)
+}
+
+#[cfg(feature = "runtime-render")]
+#[ffi_export]
+pub fn loom_host_page_begin() { RUST_PAGE.with_borrow_mut(|page| page.begin()); }
+
+#[cfg(feature = "runtime-render")]
+#[ffi_export]
+pub fn loom_host_page_child(name: char_p::Ref<'_>, handle: u64) -> bool {
+    RUST_PAGE.with_borrow_mut(|page| page.child(name.to_str(),handle))
+}
+
+#[cfg(feature = "runtime-render")]
+#[ffi_export]
+pub fn loom_host_page_draw(handle:u64, width:f32, height:f32, scale:f32) -> bool {
+    let surface = stage::runtime_render::Surface { width, height, scale, effects:glass::loom_glass_supported() };
+    RUST_PAGE.with_borrow_mut(|page| page.draw(handle, surface).is_ok())
 }
 
 fn await_frame(window: &mut Window, cx: &App) {

@@ -10,6 +10,8 @@ let package = Package(
     dependencies: [.package(name: "Loom", path: loom)],
     targets: [
         .executableTarget(name: "LayoutReference", dependencies: [.product(name: "LoomCore", package: "Loom")]),
+        .target(name: "CLoomStubs", dependencies: [.product(name: "CLoomHost", package: "Loom")]),
+        .executableTarget(name: "MotionReference", dependencies: ["CLoomStubs", .product(name: "LoomRenderer", package: "Loom"), .product(name: "LoomCore", package: "Loom")]),
         .executableTarget(name: "ScrollReference", dependencies: [.product(name: "LoomCore", package: "Loom")]),
     ]
 )

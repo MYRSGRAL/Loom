@@ -38,18 +38,71 @@ pub struct Query<'a> {
     pub arguments: &'a [Value],
 }
 
+pub use crate::builtins::format_batch::FormatBatch;
+pub use crate::builtins::locale_integer::LocaleInteger;
+
 pub trait FactHost: Sync {
+    fn formats(&self, _: Values<'_>, _: &[Query<'_>]) -> Result<Option<FormatBatch>> {
+        Ok(None)
+    }
+
     fn resolve(&self, values: Values<'_>, queries: &[Query<'_>]) -> Result<Vec<Answer<'_>>>;
+}
+
+enum FactProvider<'a> {
+    Borrowed(&'a dyn FactHost),
+    Owned(std::sync::Arc<dyn FactHost + Send>),
+}
+
+impl FactProvider<'_> {
+    fn host(&self) -> &dyn FactHost {
+        match self {
+            Self::Borrowed(host) => *host,
+            Self::Owned(host) => host.as_ref(),
+        }
+    }
+}
+
+pub struct Translations(HashMap<Box<str>, Box<str>>);
+
+fn charge_string(key: &str, value: &str, budget: &mut usize) -> Result<()> {
+    if key.len() > STRING_BYTES || value.len() > STRING_BYTES {
+        return Err(Error::Limit("environment string"));
+    }
+    *budget = budget
+        .checked_sub(key.len() + value.len() + 32)
+        .ok_or(Error::Limit("environment bytes"))?;
+    Ok(())
+}
+
+impl Translations {
+    pub fn new<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>) -> Result<Self> {
+        let mut strings = HashMap::new();
+        let mut remaining = STATE_BYTES;
+        for (key, value) in pairs {
+            if strings.len() == COLLECTION_LIMIT {
+                return Err(Error::Limit("environment entries"));
+            }
+            charge_string(key, value, &mut remaining)?;
+            if strings.insert(key.into(), value.into()).is_some() {
+                return Err(Error::InvalidReference);
+            }
+        }
+        Ok(Self(strings))
+    }
 }
 
 #[derive(Default)]
 pub struct Environment<'a> {
+    integers: Option<&'a LocaleInteger>,
     pub(crate) synchronous_sources: bool,
+    pub(crate) library_host: Option<std::sync::Arc<dyn crate::host::LibraryHost>>,
     pub(crate) forms: Option<std::sync::Arc<Forms>>,
     pub(crate) pure: Option<&'a dyn crate::host::PureHost>,
-    provider: Option<(&'a dyn FactHost, [u64; 4])>,
+    provider: Option<(FactProvider<'a>, [u64; 4])>,
     libraries: HashMap<&'a str, Vec<LibraryFact<'a>>>,
     strings: HashMap<&'a str, &'a str>,
+    translations: Option<std::sync::Arc<Translations>>,
     facts: HashMap<u8, Vec<Fact<'a>>>,
 }
 
@@ -61,12 +114,7 @@ impl<'a> Environment<'a> {
             return Err(Error::Limit("environment entries"));
         }
         for &(key, value) in strings {
-            if key.len() > STRING_BYTES || value.len() > STRING_BYTES {
-                return Err(Error::Limit("environment string"));
-            }
-            budget = budget
-                .checked_sub(key.len() + value.len() + 32)
-                .ok_or(Error::Limit("environment bytes"))?;
+            charge_string(key, value, &mut budget)?;
             if env.strings.insert(key, value).is_some() {
                 return Err(Error::InvalidReference);
             }
@@ -78,6 +126,18 @@ impl<'a> Environment<'a> {
             env.facts.entry(fact.opcode).or_default().push(*fact);
         }
         Ok(env)
+    }
+
+    pub fn with_translations(mut self, translations: std::sync::Arc<Translations>) -> Self {
+        self.translations = Some(translations);
+        self
+    }
+
+    fn translation(&self, key: &str) -> Option<&str> {
+        self.strings
+            .get(key)
+            .copied()
+            .or_else(|| self.translations.as_ref()?.0.get(key).map(Box::as_ref))
     }
 
     pub fn with_canonical_forms(mut self, pairs: &[(&str, &str)]) -> Result<Self> {
@@ -93,12 +153,29 @@ impl<'a> Environment<'a> {
         Ok(self)
     }
 
-    pub fn with_fact_host(mut self, opcodes: &[u8], host: &'a dyn FactHost) -> Self {
+    pub fn with_fact_host(self, opcodes: &[u8], host: &'a dyn FactHost) -> Self {
+        self.with_provider(opcodes, FactProvider::Borrowed(host))
+    }
+
+    pub fn with_owned_fact_host(
+        self,
+        opcodes: &[u8],
+        host: std::sync::Arc<dyn FactHost + Send>,
+    ) -> Self {
+        self.with_provider(opcodes, FactProvider::Owned(host))
+    }
+
+    fn with_provider(mut self, opcodes: &[u8], host: FactProvider<'a>) -> Self {
         let mut mask = [0; 4];
         for &op in opcodes {
             mask[(op / 64) as usize] |= 1u64 << (op % 64);
         }
         self.provider = Some((host, mask));
+        self
+    }
+
+    pub fn with_integer_format(mut self, format: &'a LocaleInteger) -> Self {
+        self.integers = Some(format);
         self
     }
 
@@ -110,6 +187,11 @@ impl<'a> Environment<'a> {
 
     pub fn with_synchronous_sources(mut self) -> Self {
         self.synchronous_sources = true;
+        self
+    }
+
+    pub fn with_library_host(mut self, host: std::sync::Arc<dyn crate::host::LibraryHost>) -> Self {
+        self.library_host = Some(host);
         self
     }
 
@@ -199,7 +281,10 @@ impl<'a> Environment<'a> {
     }
 
     pub(crate) fn handles(&self, op: u8) -> bool {
-        matches!(op, 13 | 61) && !self.strings.is_empty()
+        op == 55 && self.integers.is_some()
+            || matches!(op, 13 | 61)
+                && (!self.strings.is_empty()
+                    || self.translations.as_ref().is_some_and(|t| !t.0.is_empty()))
             || self.facts.contains_key(&op)
             || self.supplied(op)
     }
@@ -223,10 +308,7 @@ impl<'a> Environment<'a> {
             let other = format!("{base}_other");
             args.push(Value::Int(n));
             let key = if n.unsigned_abs() == 1
-                && self
-                    .strings
-                    .get(singular.as_str())
-                    .is_some_and(|s| *s != singular)
+                && self.translation(&singular).is_some_and(|s| s != singular)
             {
                 singular
             } else {
@@ -236,7 +318,7 @@ impl<'a> Environment<'a> {
         } else {
             (v.text(first)?, 1)
         };
-        let template = self.strings.get(key.as_str()).copied().unwrap_or(&key);
+        let template = self.translation(&key).unwrap_or(&key);
         if template.len() > STRING_BYTES {
             return Ok(Value::Null);
         }
@@ -366,6 +448,10 @@ fn checked_answer(
 }
 
 impl Host for &Environment<'_> {
+    fn integer_format(&self) -> Option<&LocaleInteger> {
+        self.integers.filter(|_| !self.facts.contains_key(&55))
+    }
+
     fn provides_localization(&self) -> bool {
         self.handles(13) || self.handles(61)
     }
@@ -418,13 +504,15 @@ impl Host for &Environment<'_> {
         }
         if !missing.is_empty() {
             let (provider, _) = self.provider.as_ref().ok_or(Error::InvalidReference)?;
-            let answers = provider.resolve(
-                Values {
-                    constants: c,
-                    arena: a,
-                },
-                &missing,
-            )?;
+            let provider = provider.host();
+            let values = Values {
+                constants: c,
+                arena: a,
+            };
+            if let Some(formats) = provider.formats(values, &missing)? {
+                return formats.import(c, a, &missing, &positions, out, remaining);
+            }
+            let answers = provider.resolve(values, &missing)?;
             if answers.len() != missing.len() {
                 return Err(Error::InvalidReference);
             }

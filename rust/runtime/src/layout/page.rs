@@ -1,14 +1,15 @@
 use super::box_model::Size;
 use super::engine::{Layout, Measurer, TextAnswer};
 use super::flights::Flights;
-use super::geometry::Target;
+use super::geometry::{Report, Target};
 use super::legend::Legend;
 use super::shapes;
+use super::rows::NONE_ROW;
 use super::style::{Input, LayoutStyle, flag};
 use super::tree::{EMPTY_REVEAL, Kind, NIL, ParentChange, Tree, bit};
-use super::window::Margins;
+use super::window::{Asked, Margins, Pin, PinnedRow};
 use crate::hashing::{Map, WordHasher};
-use crate::display::{Paint, Pose, Theme};
+use crate::display::{EffectTable, Effects, MotionLimits, Movers, Paint, Pose, Theme};
 use crate::identity::InstanceId;
 use crate::model::Value;
 use crate::session::{Edit, EvaluatedProperty, Instance, RowFacts, RowInputs, Session};
@@ -20,6 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const TEXT: u16 = 0;
 const VALUE: u16 = 30;
 const ID: u16 = 48;
+const VERTICAL: u16 = 188;
 const LINE_LIMIT: u16 = 27;
 const IMAGE: u16 = 29;
 const ELASTIC: u16 = 225;
@@ -45,7 +47,7 @@ pub fn affects_layout(key: u16) -> bool {
         .is_none_or(|word| word >> (key % 64) & 1 == 0)
 }
 
-fn input<'a>(values: Values<'a>, value: Value) -> Result<Input<'a>> {
+pub(crate) fn input<'a>(values: Values<'a>, value: Value) -> Result<Input<'a>> {
     Ok(match value {
         Value::Null => Input::Null,
         Value::Bool(v) => Input::Bool(v),
@@ -71,6 +73,26 @@ pub(super) struct Rest {
     edits: [u64; 3],
     numbers: [u64; 6],
     flags: [bool; 5],
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct LayoutKey {
+    revision: u64,
+    numbers: [u64; 5],
+    flags: [bool; 5],
+}
+
+#[derive(Default)]
+pub(super) struct ScrollScratch {
+    pub(super) held: Vec<Pin>,
+    pub(super) pins: Vec<Pin>,
+    pub(super) pin_pool: Vec<Vec<PinnedRow>>,
+    pub(super) survivor_places: Vec<(usize, f64)>,
+    pub(super) survivor_starts: Vec<f64>,
+    pub(super) kept: Vec<u32>,
+    pub(super) built: Vec<u32>,
+    pub(super) asked: Vec<Asked>,
+    pub(super) reports: Vec<Report>,
 }
 
 #[derive(Default)]
@@ -108,9 +130,14 @@ pub struct PageLayout {
     worn: u64,
     pub(super) passes: u64,
     pub(super) rested: Option<Rest>,
+    pub(super) laid: Option<LayoutKey>,
+    pub(super) scratch: ScrollScratch,
     serial: u64,
     pub(crate) paints: Vec<Paint>,
     pub(crate) reaches: Vec<[f32; 4]>,
+    pub(crate) effects: EffectTable,
+    pub(crate) movers: Movers,
+    pub(crate) limits: MotionLimits,
     pub(crate) poses: Map<u32, Pose>,
     pub(crate) pictures: usize,
     pub(super) root: u32,
@@ -129,11 +156,11 @@ pub struct PageLayout {
     pub(super) targets: Vec<Target>,
     pub(super) facts: Map<InstanceId, Learned>,
     inputs: Map<u32, RowInputs>,
-    learned: u64,
+    pub(super) learned: u64,
     versions: u64,
     relearned: bool,
     dirty: Dirty,
-    revision: u64,
+    pub(super) revision: u64,
 }
 
 static PAGES: AtomicU64 = AtomicU64::new(1);
@@ -147,9 +174,14 @@ impl Default for PageLayout {
             worn: 0,
             passes: 0,
             rested: None,
+            laid: None,
+            scratch: ScrollScratch::default(),
             serial: PAGES.fetch_add(1, Ordering::Relaxed),
             paints: Vec::new(),
             reaches: Vec::new(),
+            effects: EffectTable::default(),
+            movers: Movers::default(),
+            limits: MotionLimits::TRUSTED,
             poses: Map::default(),
             pictures: 0,
             root: NIL,
@@ -178,6 +210,7 @@ impl Default for PageLayout {
 }
 
 struct Described {
+    effects: Option<Effects>,
     style: LayoutStyle,
     content: u64,
     value: f64,
@@ -212,6 +245,7 @@ fn describe(
     theme: &mut Theme,
     kind: Kind,
     props: &[EvaluatedProperty],
+    limits: &MotionLimits,
 ) -> Result<Described> {
     let values = session.values();
     let mut paint = Paint::default();
@@ -224,8 +258,12 @@ fn describe(
     let mut legend = None;
     let (mut name, mut target) = (NIL, EMPTY_REVEAL);
     let mut wave = Value::Null;
+    let mut has_effects = false;
+    let mut is_vertical = false;
     for prop in props.iter().filter(|p| p.action.is_none()) {
         let v = input(values, prop.value)?;
+        has_effects |= Effects::has(prop.key);
+        is_vertical |= prop.key == VERTICAL && v.truthy();
         if Pose::has(prop.key) {
             pose.apply(prop.key, v);
         } else {
@@ -268,6 +306,7 @@ fn describe(
             }
         }
     }
+    pose.flips |= matches!(kind, Kind::Toggle | Kind::StepSlider) || kind == Kind::Slider && !is_vertical;
     if kind == Kind::Svg {
         let picture = session.document().vectors().get(paint.vector as usize);
         style.leaf = picture.map_or_else(Size::default, |p| Size {
@@ -283,7 +322,13 @@ fn describe(
     if kind == Kind::ChartLegend && legend.is_none() {
         legend = Some(Legend::default());
     }
+    let effects = if has_effects {
+        Effects::read(values, theme, kind, props, limits)?
+    } else {
+        None
+    };
     Ok(Described {
+        effects,
         style: style.derived(),
         content: hasher.finish(),
         value,
@@ -472,9 +517,35 @@ impl PageLayout {
         Ok(())
     }
 
+    pub(crate) fn serial(&self) -> u64 {
+        self.serial
+    }
+
     pub(crate) fn stamp(&self) -> [u64; 5] {
         let edits = self.layout.tree.scroll_print();
         [self.serial, self.revision, self.worn, edits, self.passes]
+    }
+
+    pub(super) fn layout_key(&self, viewport: Size) -> LayoutKey {
+        let layout = &self.layout;
+        LayoutKey {
+            revision: self.revision,
+            numbers: [
+                layout.scale,
+                layout.interface_scale,
+                layout.resize_margin,
+                viewport.width,
+                viewport.height,
+            ]
+            .map(f64::to_bits),
+            flags: [
+                layout.fractional_frames,
+                layout.visible_resize_only,
+                layout.visible_reflow_only,
+                layout.right_to_left,
+                layout.holds_hidden_pages,
+            ],
+        }
     }
 
     pub(super) fn rest(&self, session: &Session<'_>, viewport: Size) -> Rest {
@@ -655,6 +726,7 @@ impl PageLayout {
     }
 
     pub fn sync(&mut self, session: &Session<'_>) -> Result<()> {
+        self.limits = MotionLimits::of(session.trust());
         self.note(session);
         if self.revision == session.revision() {
             return Ok(());
@@ -718,7 +790,7 @@ impl PageLayout {
 
     pub(super) fn create(&mut self, instance: &Instance) -> u32 {
         let kind = Kind::from_code(instance.kind).unwrap_or(Kind::Group);
-        let e = self.layout.tree.create(kind, LayoutStyle::default());
+        let e = self.layout.tree.create_default(kind);
         let bound = Bound {
             identity: instance.identity,
             node: instance.node.0,
@@ -747,6 +819,8 @@ impl PageLayout {
         for e in self.removed.drain(..) {
             self.keys.remove(&e);
             self.poses.remove(&e);
+            self.effects.remove(&e);
+            self.movers.forget(e);
             self.layout.legends.remove(&e);
             self.layout.tree.remove(e);
         }
@@ -786,13 +860,19 @@ impl PageLayout {
             .ok_or(Error::InvalidReference)?;
         let tree = &mut self.layout.tree;
         let kind = tree.n(e).kind;
-        let next = describe(session, &mut self.theme, kind, props)?;
+        let next = describe(session, &mut self.theme, kind, props, &self.limits)?;
         let clipped = std::mem::replace(&mut self.paints[e as usize], next.paint).clips;
-        if !next.pose.is_still() {
-            self.poses.insert(e, next.pose);
-        } else if !self.poses.is_empty() {
-            self.poses.remove(&e);
-        }
+        let still = next.pose.is_still();
+        let old = if still { self.poses.remove(&e) } else { self.poses.insert(e, next.pose) };
+        let mut spreads = old != (!still).then_some(next.pose);
+        spreads |= match next.effects {
+            Some(effects) if self.effects.get(&e).is_none_or(|old| **old != effects) => {
+                self.effects.insert(e, effects.into());
+                true
+            }
+            Some(_) => false,
+            None => self.effects.remove(&e).is_some(),
+        };
         if let Some(legend) = next.legend {
             self.layout.legends.insert(e, legend);
         } else if kind == Kind::Chart {
@@ -809,9 +889,17 @@ impl PageLayout {
         if restyled {
             let vertical = tree.host_kind(e) == Some(Kind::VStack);
             change = old.parent_change(&next.style, vertical);
+            let spaced = old.spacing.to_bits() != next.style.spacing.to_bits();
             tree.set_style(e, next.style);
+            if spaced && (kind == Kind::HList || kind == Kind::List && !tree.style(e).has(flag::GRID)) {
+                for &list in &self.lists {
+                    if tree.host(list) == Some(e) {
+                        tree.rows_mut(list).request_reflow(0, NONE_ROW, false);
+                    }
+                }
+            }
         }
-        if hides || clipped != next.paint.clips {
+        if hides || spreads || clipped != next.paint.clips {
             tree.forget_reach(e);
         }
         if kind == Kind::HScroll || kind == Kind::Scroll {
@@ -920,6 +1008,7 @@ impl PageLayout {
         host: &mut H,
         viewport: Size,
     ) -> Result<()> {
+        self.laid = None;
         self.sync(session)?;
         if self.root == NIL {
             return Err(Error::InvalidReference);
@@ -933,7 +1022,12 @@ impl PageLayout {
         self.layout.layout(&mut measure, self.root, viewport);
         match measure.failure {
             Some(error) => Err(error),
-            None => Ok(()),
+            None => {
+                if self.is_calm() {
+                    self.laid = Some(self.layout_key(viewport));
+                }
+                Ok(())
+            }
         }
     }
 }

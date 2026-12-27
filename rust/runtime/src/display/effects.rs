@@ -1,0 +1,764 @@
+use super::keyframes::Keyframes;
+use super::motion::{Motions, Shown};
+use super::mask::MaskOperand;
+use super::theme::{Ink, Theme};
+use super::timing::{self, MotionLimits};
+use crate::layout::page::input;
+use crate::layout::style::{Input, or};
+use crate::layout::tree::Kind;
+use crate::model::Value;
+use crate::session::EvaluatedProperty;
+use crate::values::{Result, Values};
+use loom_motion::Curve;
+use std::sync::Arc;
+
+pub(crate) mod key {
+    pub const CORNER_RADIUS: u16 = 19;
+    pub const SHADOW: u16 = 23;
+    pub const ANIMATION: u16 = 43;
+    pub const KEYFRAMES: u16 = 72;
+    pub const MATCHED_GEOMETRY: u16 = 73;
+    pub const GRADIENT: u16 = 75;
+    pub const SHADOW_STYLE: u16 = 76;
+    pub const BLUR: u16 = 77;
+    pub const ROTATION_3D: u16 = 78;
+    pub const MASK: u16 = 79;
+    pub const PATH_DATA: u16 = 80;
+    pub const PARTICLES: u16 = 82;
+    pub const TRANSFORM: u16 = 84;
+    pub const ANCHOR: u16 = 85;
+    pub const BLEND: u16 = 86;
+    pub const BACKDROP: u16 = 87;
+    pub const STROKE: u16 = 88;
+    pub const DASH: u16 = 89;
+    pub const LINE_CAP: u16 = 90;
+    pub const LINE_JOIN: u16 = 91;
+    pub const FILL_RULE: u16 = 92;
+    pub const SPEED: u16 = 93;
+    pub const TIME_OFFSET: u16 = 94;
+    pub const BEGIN_TIME: u16 = 95;
+    pub const SCRUB: u16 = 96;
+    pub const MASK_CONTENT: u16 = 97;
+    pub const CORNERS: u16 = 109;
+    pub const BORDER_SIDES: u16 = 110;
+    pub const CONTENT_MODE: u16 = 126;
+    pub const SHADER: u16 = 135;
+    pub const COLOR_ANIMATION: u16 = 148;
+    pub const PREVENTS_CAPTURE: u16 = 164;
+    pub const ALPHA_MORPHOLOGY: u16 = 249;
+}
+
+const MODES: [&str; 19] = [
+    "multiply",
+    "screen",
+    "overlay",
+    "darken",
+    "lighten",
+    "colorDodge",
+    "colorBurn",
+    "softLight",
+    "hardLight",
+    "difference",
+    "exclusion",
+    "hue",
+    "saturation",
+    "color",
+    "luminosity",
+    "linearBurn",
+    "linearDodge",
+    "subtract",
+    "divide",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shadow {
+    pub ink: Ink,
+    pub radius: f64,
+    pub opacity: f64,
+    pub offset: [f64; 2],
+    pub follows_content: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Shape {
+    Axial { start: [f64; 2], end: [f64; 2] },
+    Radial { start: [f64; 2], end: [f64; 2] },
+    Conic { center: [f64; 2], angle: f64 },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shades {
+    pub shape: Shape,
+    pub stops: Vec<(f64, Ink)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Corners {
+    pub radii: [f64; 4],
+    pub smooth: bool,
+    pub proportional: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mixing {
+    Mode { index: u32, linear: bool },
+    DestinationOut,
+    SourceOut,
+    Copy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MaskKind {
+    Content,
+    Circle,
+    Capsule,
+    Sweep,
+    Shimmer,
+    Path,
+    Image,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Cap {
+    #[default]
+    Butt,
+    Round,
+    Square,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Join {
+    #[default]
+    Miter,
+    Round,
+    Bevel,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Line {
+    pub trim: Option<[f64; 2]>,
+    pub dash: Vec<f64>,
+    pub phase: f64,
+    pub cap: Cap,
+    pub join: Join,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Effects {
+    pub shadow: Option<Shadow>,
+    pub gradient: Option<Shades>,
+    pub corners: Option<Corners>,
+    pub blur: f64,
+    pub mixing: Option<Mixing>,
+    pub mask: Option<MaskOperand>,
+    pub is_mask: bool,
+    pub line: Line,
+    pub sides: Option<[f64; 4]>,
+    pub path: Option<std::sync::Arc<str>>,
+    pub even_odd: bool,
+    pub original_size: bool,
+    pub anchor: Option<Anchor>,
+    pub backdrop: bool,
+    pub glass: Option<super::GlassStyle>,
+    pub guarded: bool,
+    pub missing: u16,
+    pub plain_shadow: f64,
+    pub motions: Option<Motions>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Anchor {
+    At([f64; 2]),
+    Edge { across: i8, down: i8 },
+}
+
+impl Anchor {
+    pub fn unit(self, right_to_left: bool) -> [f64; 2] {
+        match self {
+            Self::At(at) => at,
+            Self::Edge { across, down } => {
+                let across = if right_to_left { -across } else { across };
+                [across, down].map(|side| 0.5 + f64::from(side) / 2.0)
+            }
+        }
+    }
+}
+
+struct Fields<'a> {
+    values: Values<'a>,
+    record: Value,
+}
+
+impl<'a> Fields<'a> {
+    fn find(&self, name: &str) -> Result<Option<Value>> {
+        let Value::Record(id) = self.record else {
+            return Ok(None);
+        };
+        let (keys, fields) = self.values.record(id)?;
+        for (&key, &field) in keys.iter().zip(fields) {
+            if self.values.string(key)? == name {
+                return Ok(Some(field));
+            }
+        }
+        Ok(None)
+    }
+
+    fn input(&self, name: &str) -> Result<Input<'a>> {
+        self.find(name)?
+            .map_or(Ok(Input::Null), |field| input(self.values, field))
+    }
+
+    fn length(&self, name: &str) -> Result<Option<f64>> {
+        Ok(coordinate(self.input(name)?))
+    }
+
+    fn list(&self, name: &str) -> Result<Option<&'a [Value]>> {
+        match self.find(name)? {
+            Some(Value::List(range)) => self.values.list(range).map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    fn point(&self, name: &str) -> Result<Option<[f64; 2]>> {
+        let Some(&[x, y]) = self.list(name)? else {
+            return Ok(None);
+        };
+        let (Some(x), Some(y)) = (self.values.double(x), self.values.double(y)) else {
+            return Ok(None);
+        };
+        let fits = |v: f64| (v as f32).is_finite();
+        Ok((fits(x) && fits(y)).then_some([x, y]))
+    }
+}
+
+fn coordinate(value: Input<'_>) -> Option<f64> {
+    let limit = crate::layout::style::COORDINATE;
+    value.double().filter(|v| !v.is_nan()).map(|v| v.clamp(-limit, limit))
+}
+
+fn shadow(fields: &Fields<'_>, theme: &mut Theme) -> Result<Option<Shadow>> {
+    if !matches!(fields.record, Value::Record(_)) {
+        return Ok(None);
+    }
+    let radius = fields.length("radius")?.unwrap_or(6.0);
+    let whole = !matches!(fields.input("path")?, Input::Bool(false));
+    Ok(Some(Shadow {
+        ink: fields
+            .input("color")?
+            .text()
+            .map_or(Ink::NONE, |name| theme.ink(name, true)),
+        radius,
+        opacity: fields.length("opacity")?.unwrap_or(0.18),
+        offset: [
+            fields.length("x")?.unwrap_or(0.0),
+            fields.length("y")?.unwrap_or(radius / 3.0),
+        ],
+        follows_content: !whole,
+    }))
+}
+
+fn turned(angle: f64) -> f64 {
+    use std::f64::consts::TAU;
+    if angle.is_finite() && angle % TAU != 0.0 {
+        angle.sin().atan2(angle.cos())
+    } else {
+        0.0
+    }
+}
+
+fn gradient(fields: &Fields<'_>, theme: &mut Theme) -> Result<Option<Shades>> {
+    let Some(colors) = fields.list("colors")?.filter(|colors| !colors.is_empty()) else {
+        return Ok(None);
+    };
+    let places = match fields.find("stops")? {
+        Some(_) => fields.list("stops")?,
+        None => fields.list("locations")?,
+    };
+    let places = places.filter(|places| places.len() == colors.len()).and_then(|places| {
+        let places = places
+            .iter()
+            .map(|&v| fields.values.double(v).filter(|v| v.is_finite()));
+        places.collect::<Option<Vec<_>>>()
+    });
+    let shape = match fields.input("type")?.text() {
+        Some("radial") => Shape::Radial {
+            start: fields.point("start")?.unwrap_or([0.5; 2]),
+            end: fields.point("end")?.unwrap_or([1.0; 2]),
+        },
+        Some("conic") => {
+            let center = match fields.point("center")? {
+                Some(center) => center,
+                None => fields.point("start")?.unwrap_or([0.5; 2]),
+            };
+            let angle = match (fields.find("startAngle")?, fields.point("end")?) {
+                (None, Some(end)) => (end[1] - center[1]).atan2(end[0] - center[0]),
+                (angle, _) => turned(angle.and_then(|a| fields.values.double(a)).unwrap_or(0.0)),
+            };
+            Shape::Conic { center, angle }
+        }
+        _ => match (fields.point("start")?, fields.point("end")?) {
+            (Some(start), Some(end)) => Shape::Axial { start, end },
+            _ => {
+                let angle = fields.length("angle")?.unwrap_or(90.0).to_radians();
+                let (x, y) = (angle.cos() / 2.0, angle.sin() / 2.0);
+                Shape::Axial {
+                    start: [0.5 - x, 0.5 - y],
+                    end: [0.5 + x, 0.5 + y],
+                }
+            }
+        },
+    };
+    let mut inks = Vec::with_capacity(colors.len().max(2));
+    for &color in colors {
+        let ink = input(fields.values, color)?
+            .text()
+            .map_or(Ink::NONE, |name| theme.ink(name, true));
+        inks.push(ink);
+    }
+    let mut places = places.unwrap_or_default();
+    if inks.len() == 1 {
+        inks.push(inks[0]);
+    }
+    if places.len() != inks.len() {
+        let last = (inks.len() - 1) as f64;
+        places = (0..inks.len()).map(|at| at as f64 / last).collect();
+    }
+    let mut stops: Vec<_> = places.into_iter().zip(inks).collect();
+    stops.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    Ok(Some(Shades { shape, stops }))
+}
+
+fn corners(fields: &Fields<'_>, radius: f64) -> Result<Option<Corners>> {
+    if !matches!(fields.record, Value::Record(_)) {
+        return Ok(None);
+    }
+    let number = |name| -> Result<Option<f64>> {
+        Ok(fields
+            .find(name)?
+            .and_then(|v| fields.values.double(v))
+            .filter(|v| !v.is_nan()))
+    };
+    let all = number("all")?.unwrap_or(radius);
+    let mut radii = [0.0; 4];
+    let names = ["topLeading", "topTrailing", "bottomTrailing", "bottomLeading"];
+    for (radius, name) in radii.iter_mut().zip(names) {
+        *radius = number(name)?.unwrap_or(all).max(0.0);
+    }
+    let curve = fields.input("curve")?;
+    Ok(Some(Corners {
+        radii,
+        smooth: curve.text() == Some("continuous"),
+        proportional: curve.text() == Some("path"),
+    }))
+}
+
+impl Corners {
+    pub fn fitted(&self, width: f64, height: f64) -> [f64; 4] {
+        let limit = width.min(height) / 2.0;
+        let radii = self
+            .radii
+            .map(|r| if self.proportional { r } else { r.min(limit) }.max(0.0));
+        if !self.proportional {
+            return radii;
+        }
+        let [tl, tr, br, bl] = radii;
+        let fit = |side: f64, a: f64, b: f64| if a + b > side { side.max(0.0) / (a + b) } else { 1.0 };
+        let sides = [
+            fit(width, tl, tr),
+            fit(width, bl, br),
+            fit(height, tl, bl),
+            fit(height, tr, br),
+        ];
+        let factor = sides.into_iter().fold(1.0, f64::min);
+        radii.map(|r| r * factor)
+    }
+}
+
+fn mixing(name: &str) -> Option<Mixing> {
+    match name {
+        "destinationOut" => return Some(Mixing::DestinationOut),
+        "sourceOut" => return Some(Mixing::SourceOut),
+        "copy" => return Some(Mixing::Copy),
+        _ => {}
+    }
+    let mapped = match name {
+        "plusL" => Some("linearDodge"),
+        "plusD" => Some("linearBurn"),
+        _ => name.strip_suffix("BlendMode"),
+    };
+    let index = MODES.iter().position(|&mode| mode == mapped.unwrap_or(name))?;
+    Some(Mixing::Mode {
+        index: index as u32 + 1,
+        linear: mapped.is_none(),
+    })
+}
+
+fn glass(fields: &Fields<'_>, theme: &mut Theme) -> Result<super::GlassStyle> {
+    let number = |key| -> Result<Option<f64>> {
+        Ok(fields
+            .find(key)?
+            .and_then(|v| fields.values.double(v))
+            .filter(|v| !v.is_nan()))
+    };
+    let flag = |key, fallback| -> Result<bool> {
+        match fields.find(key)? {
+            None | Some(Value::Null) => Ok(fallback),
+            Some(v) => fields.values.truth(v),
+        }
+    };
+    let dark = match fields.input("appearance")?.text() {
+        Some("dark") => true,
+        Some("light") => false,
+        Some("chrome") => {
+            let [r, g, b, _] = theme.token("background");
+            0.2126 * r + 0.7152 * g + 0.0722 * b < 0.5
+        }
+        _ => theme.dark,
+    };
+    let strength = number("tintAlpha")?.map(|n| n.clamp(0., 1.));
+    let mut tint = match fields.find("tint")? {
+        None | Some(Value::Null) => None,
+        Some(Value::List(r)) if (3..=4).contains(&r.count) => {
+            let list = fields.values.list(r)?;
+            Some(std::array::from_fn(|i| {
+                list.get(i).map_or(1., |&v| {
+                    fields
+                        .values
+                        .double(v)
+                        .filter(|v| !v.is_nan())
+                        .unwrap_or(0.)
+                        .clamp(0., 1.)
+                })
+            }))
+        }
+        Some(v) => {
+            let name = input(fields.values, v)?;
+            let ink = name.text().map_or(Ink::NONE, |s| theme.ink(s, true));
+            Some(theme.color(ink, "card"))
+        }
+    };
+    let custom_tint = tint.is_some() && flag("customTint", false)?;
+    if !custom_tint && let (Some(color), Some(alpha)) = (&mut tint, strength) {
+        color[3] = alpha;
+    }
+    Ok(super::GlassStyle {
+        dark,
+        radius: number("radius")?.or(number("cornerRadius")?),
+        tint,
+        strength: strength.unwrap_or(0.3),
+        border: flag("border", true)?,
+        shadow: flag("shadow", true)?,
+        force_blur: flag("forceBlur", false)?,
+        custom_tint,
+        clip: flag("clip", false)?,
+        clear: fields.input("style")?.text() == Some("clear"),
+    })
+}
+
+fn mask(fields: &Fields<'_>) -> Result<Option<MaskOperand>> {
+    let value = input(fields.values, fields.record)?;
+    let field = fields.input("value")?;
+    let name = value.text().or(field.text());
+    let shape = match name {
+        Some("circle") => Some(MaskKind::Circle),
+        Some("capsule") => Some(MaskKind::Capsule),
+        Some("content") if value.text().is_some() => Some(MaskKind::Content),
+        _ => None,
+    };
+    let number = |key| -> Result<Option<f64>> {
+        Ok(fields
+            .find(key)?
+            .and_then(|v| fields.values.double(v))
+            .filter(|v| v.is_finite()))
+    };
+    Ok(Some(match name {
+        Some("pending" | "thinking") => {
+            let thinking = name == Some("thinking");
+            MaskOperand::Sweep {
+                thinking,
+                band: number("band")?.filter(|n| *n > 0.),
+                alpha: number("alpha")?
+                    .unwrap_or(if thinking { 0.6 } else { 0.3 })
+                    .clamp(0., 1.),
+                period: number("period")?.unwrap_or(1.).clamp(0.05, 60.),
+            }
+        }
+        Some("shimmer") => MaskOperand::Shimmer,
+        _ => {
+            if let Some(Value::String(id)) = fields.find("path")? {
+                let outline: Vec<f64> = if let Some(list) = fields.list("outline")? {
+                    list.iter()
+                        .filter_map(|v| fields.values.double(*v))
+                        .filter(|v| v.is_finite() && *v > 0.)
+                        .take(8)
+                        .collect()
+                } else {
+                    number("outline")?.filter(|v| *v > 0.).into_iter().collect()
+                };
+                MaskOperand::Path {
+                    data: fields.values.string(id)?.into(),
+                    stroke: if outline.is_empty() {
+                        number("stroke")?.unwrap_or(0.).max(0.)
+                    } else {
+                        0.
+                    },
+                    outline,
+                    cap: match fields.input("cap")?.text() {
+                        Some("round") => Cap::Round,
+                        Some("square") => Cap::Square,
+                        _ => Cap::Butt,
+                    },
+                    join: match fields.input("join")?.text() {
+                        Some("round") => Join::Round,
+                        Some("bevel") => Join::Bevel,
+                        _ => Join::Miter,
+                    },
+                    even_odd: fields.input("fillRule")?.text() == Some("evenOdd"),
+                }
+            } else if let Some(name) = fields.input("image")?.text() {
+                MaskOperand::Image {
+                    name: name.into(),
+                    slice: fields.input("slice")?.text().map(Into::into),
+                    asset_scale: number("assetScale")?.filter(|v| *v > 0.),
+                    fallback: shape,
+                }
+            } else if let Some(kind) = shape {
+                MaskOperand::Shape(kind)
+            } else {
+                return Ok(None);
+            }
+        }
+    }))
+}
+
+fn dash(line: &mut Line, fields: &Fields<'_>) -> Result<()> {
+    let list = match fields.record {
+        Value::List(range) => Some(fields.values.list(range)?),
+        _ => match fields.find("pattern")? {
+            Some(_) => fields.list("pattern")?,
+            None => fields.list("value")?,
+        },
+    };
+    let Some(list) = list.filter(|list| !list.is_empty()) else {
+        return Ok(());
+    };
+    line.phase = fields.length("phase")?.unwrap_or(0.0);
+    line.dash.clear();
+    for &length in list {
+        line.dash
+            .push(coordinate(input(fields.values, length)?).unwrap_or(0.0).max(0.0));
+    }
+    Ok(())
+}
+
+fn trim(fields: &Fields<'_>, value: Input<'_>) -> Result<[f64; 2]> {
+    let unit = |v: f64| if v > 0.0 { v.min(1.0) } else { 0.0 };
+    if !matches!(fields.record, Value::Record(_)) {
+        return Ok([0.0, unit(value.double().unwrap_or(1.0))]);
+    }
+    let end = match fields.input("end")?.double() {
+        Some(end) => end,
+        None => fields.input("value")?.double().unwrap_or(1.0),
+    };
+    Ok([unit(fields.input("start")?.double().unwrap_or(0.0)), unit(end)])
+}
+
+fn anchor(fields: &Fields<'_>, value: Input<'_>) -> Result<Anchor> {
+    if matches!(fields.record, Value::Record(_)) {
+        let unit = |name| Ok(fields.length(name)?.unwrap_or(0.5));
+        return Ok(Anchor::At([unit("x")?, unit("y")?]));
+    }
+    let (across, down) = match value.text().unwrap_or("") {
+        "leading" => (-1, 0),
+        "trailing" => (1, 0),
+        "top" => (0, -1),
+        "bottom" => (0, 1),
+        "topLeading" => (-1, -1),
+        "topTrailing" => (1, -1),
+        "bottomLeading" => (-1, 1),
+        "bottomTrailing" => (1, 1),
+        _ => (0, 0),
+    };
+    Ok(Anchor::Edge { across, down })
+}
+
+impl Effects {
+    pub(crate) fn has(key: u16) -> bool {
+        matches!(
+            key,
+            key::SHADOW
+                | key::ANIMATION
+                | key::KEYFRAMES..=key::MATCHED_GEOMETRY
+                | key::GRADIENT..=key::PATH_DATA
+                | key::PARTICLES
+                | key::TRANSFORM..=key::MASK_CONTENT
+                | key::CORNERS
+                | key::BORDER_SIDES
+                | key::CONTENT_MODE
+                | key::SHADER
+                | key::COLOR_ANIMATION
+                | key::PREVENTS_CAPTURE
+                | key::ALPHA_MORPHOLOGY
+        )
+    }
+
+    pub(crate) fn follow(&mut self, shown: &Shown) {
+        self.blur = shown.blur.unwrap_or(self.blur);
+        self.shadow = shown.shadow.map(|shadow| Shadow {
+            ink: shadow.ink,
+            radius: shadow.radius,
+            opacity: shown.shadow_opacity.unwrap_or(shadow.opacity),
+            offset: shadow.offset,
+            follows_content: shadow.follows_content,
+        });
+        self.line.trim = shown.trim.or(self.line.trim);
+        self.line.phase = shown.phase.unwrap_or(self.line.phase);
+    }
+
+    pub(crate) fn read(
+        values: Values<'_>,
+        theme: &mut Theme,
+        kind: Kind,
+        props: &[EvaluatedProperty],
+        limits: &MotionLimits,
+    ) -> Result<Option<Self>> {
+        let mut found = Self::default();
+        let (mut plain, mut radius) = (0.0, 0.0);
+        let mut bends = None;
+        let mut scrub = None;
+        for prop in props.iter().filter(|p| p.action.is_none()) {
+            let value = input(values, prop.value)?;
+            if prop.key == key::CORNER_RADIUS {
+                radius = or(value.finite(), 0.0);
+            }
+            if matches!(prop.key, key::ANIMATION | key::COLOR_ANIMATION | key::KEYFRAMES | key::MATCHED_GEOMETRY) {
+                found.motions.get_or_insert_default();
+            }
+            if !Self::has(prop.key) || value == Input::Null {
+                continue;
+            }
+            let fields = Fields {
+                values,
+                record: prop.value,
+            };
+            match prop.key {
+                key::ANIMATION => {
+                    let (duration, curve) = timing::curve(values, prop.value);
+                    let motions = found.motions.get_or_insert_default();
+                    (motions.duration, motions.curve) = (duration, curve.map(|curve| limits.curve(curve)));
+                }
+                key::COLOR_ANIMATION => {
+                    let (duration, curve) = timing::curve(values, prop.value);
+                    let plain = Curve::named("default", duration, 0.0);
+                    let color = (duration > 0.0).then(|| limits.curve(curve.unwrap_or(plain)));
+                    found.motions.get_or_insert_default().color = color;
+                }
+                key::KEYFRAMES => {
+                    let read = Keyframes::read(values, theme, prop.value, limits);
+                    if read.as_ref().is_some_and(|read| read.is_partial) {
+                        found.missing = key::KEYFRAMES;
+                    }
+                    found.motions.get_or_insert_default().keyframes = read.map(Arc::new);
+                }
+                key::SCRUB => scrub = Some(match prop.value {
+                    Value::Record(_) => match fields.input("by")? {
+                        Input::Null => fields.length("value")?.unwrap_or(0.0),
+                        by => coordinate(by).unwrap_or(0.0),
+                    },
+                    _ => coordinate(value).unwrap_or(0.0),
+                }),
+                key::SHADOW => plain = or(value.finite(), 0.0),
+                key::SHADOW_STYLE => found.shadow = shadow(&fields, theme)?,
+                key::GRADIENT => {
+                    let special = matches!(fields.input("type")?.text(), Some("wallpaper" | "shimmer"));
+                    let spaced = fields.input("space")?.text().is_some_and(|space| !space.is_empty());
+                    if special || spaced {
+                        found.missing = key::GRADIENT;
+                    } else {
+                        found.gradient = gradient(&fields, theme)?;
+                    }
+                }
+                key::BLUR => found.blur = or(value.finite(), 0.0).clamp(0.0, limits.blur),
+                key::MASK => {
+                    found.mask = mask(&fields)?;
+                    if matches!(found.mask, Some(MaskOperand::Sweep { .. } | MaskOperand::Shimmer)) {
+                        found.missing = key::MASK;
+                    }
+                }
+                key::MASK_CONTENT => found.is_mask = value.truthy(),
+                key::PATH_DATA => found.path = value.text().filter(|s| !s.is_empty()).map(Into::into),
+                key::BLEND => found.mixing = mixing(value.text().unwrap_or("")),
+                key::BACKDROP => {
+                    found.backdrop = prop.value != Value::Null;
+                    if fields.input("material")?.text() == Some("glass") || value.text() == Some("glass") {
+                        found.glass = Some(glass(&fields, theme)?);
+                    }
+                }
+                key::STROKE => found.line.trim = Some(trim(&fields, value)?),
+                key::DASH => dash(&mut found.line, &fields)?,
+                key::LINE_CAP => {
+                    found.line.cap = match value.text() {
+                        Some("round") => Cap::Round,
+                        Some("square") => Cap::Square,
+                        _ => Cap::Butt,
+                    }
+                }
+                key::LINE_JOIN => {
+                    found.line.join = match value.text() {
+                        Some("round") => Join::Round,
+                        Some("bevel") => Join::Bevel,
+                        _ => Join::Miter,
+                    }
+                }
+                key::FILL_RULE => found.even_odd = value.text() == Some("evenOdd"),
+                key::CORNERS => bends = Some(prop.value),
+                key::BORDER_SIDES if matches!(prop.value, Value::Record(_)) => {
+                    let mut sides = [0.0; 4];
+                    for (side, name) in sides.iter_mut().zip(["top", "trailing", "bottom", "leading"]) {
+                        *side = fields.length(name)?.unwrap_or(0.0).max(0.0);
+                    }
+                    found.sides = Some(sides);
+                }
+                key::CONTENT_MODE => found.original_size = value.text() == Some("original"),
+                key::ANCHOR if !matches!(kind, Kind::Scroll | Kind::HScroll) => {
+                    found.anchor = Some(anchor(&fields, value)?);
+                }
+                key::PREVENTS_CAPTURE => found.guarded = value.truthy(),
+                key::ROTATION_3D
+                | key::PARTICLES
+                | key::TRANSFORM
+                | key::SHADER
+                | key::MATCHED_GEOMETRY
+                | key::SPEED
+                | key::TIME_OFFSET
+                | key::BEGIN_TIME
+                | key::ALPHA_MORPHOLOGY => found.missing = prop.key,
+                _ => {}
+            }
+        }
+        if let Some(record) = bends {
+            found.corners = corners(&Fields { values, record }, radius)?;
+        }
+        found.plain_shadow = plain;
+        if found.shadow.is_none() && plain > 0.0 {
+            found.shadow = Some(Shadow {
+                ink: theme.ink("#000000ff", true),
+                radius: plain,
+                opacity: 0.18,
+                offset: [0.0, plain / 3.0],
+                follows_content: false,
+            });
+        }
+        if let Some(motions) = &mut found.motions {
+            motions.scrub = scrub;
+        }
+        if let Some(shadow) = &mut found.shadow {
+            shadow.follows_content |= found.path.is_some();
+        }
+        Ok((found != Self::default()).then_some(found))
+    }
+
+    pub(crate) fn spread(&self) -> f64 {
+        60.0 + 3.0 * self.blur
+    }
+}

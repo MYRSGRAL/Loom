@@ -144,6 +144,29 @@ impl Curve {
         Self::new(kind, settling(1.0, stiffness, damping), max(0.0, delay))
     }
 
+    pub fn stiff(mass: f64, stiffness: f64, damping: f64, delay: f64) -> Self {
+        let kind = CurveKind::Spring { mass, stiffness, damping, spring_duration: 0.0 };
+        Self::new(kind, settling(mass, stiffness, damping), delay)
+    }
+
+    pub fn playing_duration(&self) -> f64 {
+        let CurveKind::Spring { mass, stiffness, damping, spring_duration: 0.0 } = self.kind else {
+            return self.duration;
+        };
+        if !(self.duration > 0.0) {
+            return self.duration;
+        }
+        let natural = (stiffness / mass).sqrt();
+        let ratio = damping / (2.0 * (stiffness * mass).sqrt());
+        if !(ratio > 0.0) {
+            f64::from(f32::MAX)
+        } else if ratio < 1.0 {
+            ((1.0 + ratio / (1.0 - ratio * ratio).sqrt()) / 0.001).ln() / (ratio * natural)
+        } else {
+            (9.233413476451 / (natural * 0.1)).ceil() * 0.1
+        }
+    }
+
     pub fn progress(&self, elapsed: f64) -> f64 {
         let time = elapsed - self.delay;
         if time.is_nan() || time <= 0.0 {

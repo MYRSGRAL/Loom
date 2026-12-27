@@ -91,6 +91,7 @@ fn files(dir: &Path, extension: &str) -> io::Result<Vec<std::path::PathBuf>> {
 type ResultOf<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub struct Profile {
+    pub performance_checks: bool,
     pub(super) libraries: Libraries,
     pub(super) prelude: Option<Prelude>,
     host: HashMap<String, ModuleSource>,
@@ -98,6 +99,7 @@ pub struct Profile {
 
 #[derive(Default)]
 pub struct Output {
+    pub symbols: Option<crate::DebugSymbols>,
     pub document_functions: std::collections::BTreeMap<String, crate::DocumentFunction>,
     pub bytes: Option<Vec<u8>>,
     pub stdout: String,
@@ -144,7 +146,7 @@ impl Profile {
             let library = Library::from_json(&read(path, 1 << 20)?).map_err(|e| format!("{}: {e}", path.display()))?;
             libraries.declare_if_absent(library);
         }
-        Ok(Self { libraries, prelude, host })
+        Ok(Self { libraries, prelude, host, performance_checks: false })
     }
 
     pub fn document(
@@ -204,11 +206,12 @@ impl Profile {
             }
             read(&file, (8 << 20) + 1).ok()
         };
-        match crate::codegen::compile(&source, &options, false, None, Some(&resources), None, source_map) {
+        match crate::codegen::compile(&source, &options, self.performance_checks, None, Some(&resources), None, source_map) {
             Ok(mut result) => {
                 for warning in &result.warnings {
                     out.stderr += &format!("{}:{warning} (warning)\n", warning.file.as_deref().unwrap_or(input));
                 }
+                out.symbols = result.symbols;
                 out.document_functions = result.document_functions;
                 let doc = &mut result.document;
                 if embed

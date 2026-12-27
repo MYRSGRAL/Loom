@@ -238,6 +238,8 @@ fn element_text_follows_spans_and_duplicate_ids_across_state_changes() {
         &path,
         r#"state first = true
 VStack {
+    Text("empty").frame(width: 0, height: 0).id("same")
+    Text("numeric").id(42)
     if first { Text(spans: [["text":"First"]]).id("same") }
     HStack { Text(spans: [["text":"Sec"], ["text":"ond"]]) }.id("same")
     Text("Outside")
@@ -248,6 +250,8 @@ VStack {
     fs::write(
         path.with_extension("test.loom"),
         r#"test "lookup" {
+    expect(element("").exists)
+    expect(element("42").text == "numeric")
     expect(element("same").text == "First")
     set(first: false)
     expect(element("same").text == "Second")

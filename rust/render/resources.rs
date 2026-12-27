@@ -142,14 +142,61 @@ pub struct DecodedPicture {
 }
 
 impl DecodedPicture {
-    pub fn rgba(width: u32, height: u32, pixels: &[u8]) -> Result<Self, Error> {
-        let picture = Self {
+    fn create() -> Self {
+        Self {
             handle: media::loom_image_create(),
             session: media::loom_image_session(),
             owner: PhantomData,
-        };
+        }
+    }
+
+    pub fn rgba(width: u32, height: u32, pixels: &[u8]) -> Result<Self, Error> {
+        let picture = Self::create();
         picture.replace(width, height, pixels)?;
         Ok(picture)
+    }
+
+    pub fn from_bitmap(bitmap: &loom_render::picture::PictureBitmap) -> Result<Self, Error> {
+        let picture = Self::create();
+        picture.replace_bitmap(bitmap)?;
+        Ok(picture)
+    }
+
+    pub fn replace_bitmap(
+        &self,
+        bitmap: &loom_render::picture::PictureBitmap,
+    ) -> Result<(), Error> {
+        let [w, h] = bitmap.size();
+        self.replace_rows(w, h, bitmap.stride(), bitmap.bgra())
+    }
+
+    pub fn from_layer(layer: &loom_render::picture_layer::PictureLayer) -> Result<Self, Error> {
+        let picture = Self::create();
+        picture.replace_layer(layer)?;
+        Ok(picture)
+    }
+
+    pub fn replace_layer(
+        &self,
+        layer: &loom_render::picture_layer::PictureLayer,
+    ) -> Result<(), Error> {
+        let area = layer.area();
+        let width = (area.columns.end - area.columns.start) as usize;
+        let height = (area.rows.end - area.rows.start) as usize;
+        self.replace_rows(width, height, width * 4, layer.bgra())
+    }
+
+    fn replace_rows(&self, w: usize, h: usize, stride: usize, pixels: &[u8]) -> Result<(), Error> {
+        let dimension = |n| u32::try_from(n).map_err(|_| Error::Limit);
+        media::loom_image_push_rows(
+            self.handle()?,
+            dimension(w)?,
+            dimension(h)?,
+            dimension(stride)?,
+            Some(pixels.into()),
+        )
+        .then_some(())
+        .ok_or(Error::Resource)
     }
 
     pub fn replace(&self, width: u32, height: u32, pixels: &[u8]) -> Result<(), Error> {

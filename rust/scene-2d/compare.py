@@ -112,6 +112,13 @@ def cases():
     edge = [0., -0., 1., -1., float("nan"), float("inf"), -float("inf"), 1e-35, 1e35]
     integers = [0, -1, 1, 2**63-1, -2**63, 16, 8]
     yield "r", 8, 0, 8, 8, 16, 8
+    clock_rng = random.Random(8141)
+    for start in edge + [1.]:
+        for clock in edge + [start + t for t in (0.06, 0.12, 0.12000000001)]:
+            yield "n", bits(start), bits(clock)
+    for _ in range(1024):
+        start = clock_rng.uniform(-10, 20)
+        yield "n", bits(start), bits(start + clock_rng.uniform(-0.12, 0.12))
     for n in integers:
         for i in range(6):
             a = [0, 0, 1, 1, 8, 8]

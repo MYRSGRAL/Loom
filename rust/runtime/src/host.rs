@@ -33,6 +33,33 @@ pub trait PureHost: Sync {
     fn reply(&self, name: &str, values: Values<'_>, args: &[Value]) -> Result<Option<Input<'_>>>;
 }
 
+pub struct LibraryCall<'a, 'doc> {
+    constants: &'a crate::binary::Constants<'doc>,
+    arena: &'a mut Arena,
+    answer: Option<Value>,
+}
+
+impl LibraryCall<'_, '_> {
+    pub fn values(&self) -> Values<'_> {
+        Values {
+            constants: self.constants,
+            arena: self.arena,
+        }
+    }
+
+    pub fn answer(&mut self, input: Input<'_>) -> Result<()> {
+        if self.answer.is_some() {
+            return Err(Error::InvalidReference);
+        }
+        self.answer = Some(input.value(self.constants, self.arena)?);
+        Ok(())
+    }
+}
+
+pub trait LibraryHost: Send + Sync {
+    fn resolve(&self, name: &str, args: &[Value], call: &mut LibraryCall<'_, '_>) -> Result<()>;
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Resolved<'a> {
     kind: Kind,
@@ -201,7 +228,14 @@ impl<'a> Hosts<'a> {
             {
                 return Ok(value);
             }
-            return result;
+            if !matches!(result, Err(Error::Unsupported(_)))
+                || self
+                    .environment
+                    .as_ref()
+                    .is_none_or(|env| env.library_host.is_none())
+            {
+                return result;
+            }
         }
         for reply in b.replies {
             if arguments_match(&doc.constants, arena, reply.arguments, args)? {
@@ -219,6 +253,21 @@ impl<'a> Hosts<'a> {
             )?
         {
             return input.value(&doc.constants, arena);
+        }
+        if let Some(host) = self
+            .environment
+            .as_ref()
+            .and_then(|env| env.library_host.as_deref())
+        {
+            let mut call = LibraryCall {
+                constants: &doc.constants,
+                arena,
+                answer: None,
+            };
+            host.resolve(name, args, &mut call)?;
+            if let Some(value) = call.answer {
+                return Ok(value);
+            }
         }
         Err(Error::MissingReply(function))
     }

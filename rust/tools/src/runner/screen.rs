@@ -599,6 +599,93 @@ impl Screen<'_> {
         }
         Ok(handled)
     }
+    pub(super) fn pointer(
+        &mut self,
+        index: usize,
+        id: &str,
+        local: Option<loom_runtime::controls::Point>,
+        menu: bool,
+    ) -> Result<(), String> {
+        use loom_runtime::controls::{Point, batch::Change};
+        let (frame, _) = self.viewport.bounds(index);
+        let local = local.unwrap_or(Point {
+            x: frame.width / 2.,
+            y: frame.height / 2.,
+        });
+        let window = Point {
+            x: frame.x + local.x,
+            y: frame.y + local.y,
+        };
+        let change = if menu {
+            let owner = self.ancestors(index).find_map(|i| {
+                if self.flag(i, PropKey::Disabled) {
+                    return None;
+                }
+                Some((i, self.prop(i, PropKey::OnMenu)?.action?))
+            });
+            let Some((owner, action)) =
+                owner.filter(|(i, _)| !self.ancestors(*i).any(|p| self.flag(p, PropKey::Busy)))
+            else {
+                return Err(format!(
+                    "cannot open the menu of #{id}: neither it nor a view around it has .onMenu {{ … }}"
+                ));
+            };
+            let (owner_frame, _) = self.viewport.bounds(owner);
+            Change::ContextMenu {
+                instance: owner as u32,
+                action,
+                window,
+                local: Point {
+                    x: window.x - owner_frame.x,
+                    y: window.y - owner_frame.y,
+                },
+                segment: None,
+            }
+        } else {
+            Change::Activate {
+                instance: index as u32,
+                local: Some(local),
+            }
+        };
+        let controls = self.keyboard.get_or_insert_with(Default::default);
+        controls
+            .page
+            .sync(&self.runtime, &mut self.viewport.page)
+            .map_err(reason)?;
+        let scene = controls.page.scene().ok_or("control page unavailable")?;
+        let control = scene.targets[index].control;
+        if !menu && !control.interactive() {
+            return if control.disabled {
+                Ok(())
+            } else {
+                Err(format!(
+                    "cannot tap #{id}: it does not respond to taps; give it .onTap {{ … }}, or tap the Button, Toggle or other control itself{}",
+                    self.duplicates(id)
+                ))
+            };
+        }
+        let changed = controls
+            .actions
+            .dispatch(&mut self.runtime, scene.targets, &[change], |_, _, _| Tap {
+                local,
+                window,
+                modifiers: 0,
+            })
+            .map_err(|e| error(self.doc, e))?;
+        if changed {
+            self.record()?;
+            self.advance(0.)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn select(&mut self, i: usize, index: usize) -> Result<bool, String> {
+        self.controls(ControlInput::Pick {
+            instance: i as u32,
+            index,
+        })
+    }
+
     pub(super) fn focus(&mut self, i: usize) -> Result<(), String> {
         self.controls(ControlInput::Focus(Some(i as u32)))
             .map(|_| ())
@@ -671,7 +758,12 @@ impl Screen<'_> {
     pub fn index(&self, id: &str) -> Option<usize> {
         let mut lookup = self.lookup.borrow_mut();
         lookup.update(self);
-        lookup.named(id)
+        lookup.named(self, id)
+    }
+    pub(super) fn duplicates(&self, id: &str) -> String {
+        let mut lookup = self.lookup.borrow_mut();
+        lookup.update(self);
+        lookup.duplicates(self, id)
     }
     pub fn text(&self, index: usize) -> String {
         self.viewport

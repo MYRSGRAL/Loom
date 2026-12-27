@@ -32,6 +32,7 @@ impl Reads {
 
 #[derive(Default)]
 pub(super) struct Branches {
+    pub(super) view_names: Cell<usize>,
     reads: HashMap<Branch, Rc<Reads>>,
     seen: HashSet<Place>,
     names: HashSet<(Branch, Vec<String>)>,
@@ -152,14 +153,22 @@ impl Branches {
     }
 
     pub(super) fn note_modifier(&self, m: &Modifier, scope: &Scope) {
-        if !self.active.is_empty() && (m.name == "accessibility" || m.name == "id") {
+        if m.name == "accessibility" || m.name == "id" {
             for a in &m.args {
                 if (m.name == "id" || a.label.as_deref() == Some("role"))
                     && let ArgValue::Expr(e) = &a.value
                 {
-                    self.note_name(e, scope);
+                    self.view_names.set(self.view_names.get() + 1);
+                    if !self.active.is_empty() { self.note_name(e, scope); }
                 }
             }
+        }
+    }
+
+    pub(super) fn copied(&self, comp: &crate::syntax::Component, scope: &Scope) {
+        self.view_names.set(self.view_names.get() + comp.params.len());
+        if !self.active.is_empty() {
+            for (name, _) in &comp.params { self.note_name(&Ast::Ident(name.clone(), comp.loc),scope); }
         }
     }
 

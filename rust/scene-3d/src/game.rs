@@ -73,6 +73,64 @@ pub struct CameraOverride {
     pub fov: Option<f32>,
 }
 #[derive(Clone, Copy)]
+pub enum GameCommand {
+    Shake(f32),
+    SetCamera(Option<CameraOverride>),
+    Navigate { body: u32, target: V, speed: f32 },
+}
+
+impl GameCommand {
+    pub fn read(
+        name: &str,
+        args: &[loom_runtime::model::Value],
+        values: loom_runtime::values::Values<'_>,
+        character: impl FnOnce(&str) -> Option<u32>,
+    ) -> Option<Self> {
+        use loom_runtime::model::Value;
+        let number = |i: usize| {
+            args.get(i)
+                .and_then(|v| values.double(*v))
+                .filter(|n| n.is_finite())
+        };
+        let vector = |i: usize| {
+            let Value::List(range) = *args.get(i)? else {
+                return None;
+            };
+            let components = values.list(range).ok()?.get(..3)?;
+            let mut out = [0.; 3];
+            for (f, v) in out.iter_mut().zip(components) {
+                *f = values
+                    .double(*v)
+                    .filter(|n| n.is_finite())?
+                    .clamp(-1e7, 1e7) as f32;
+            }
+            Some(out)
+        };
+        match name {
+            "g3d.cameraShake" => Some(Self::Shake(number(0).unwrap_or(0.5).clamp(0., 1.) as f32)),
+            "g3d.setCamera" => Some(Self::SetCamera(vector(0).zip(vector(1)).map(
+                |(eye, target)| CameraOverride {
+                    eye,
+                    target,
+                    up: vector(2).unwrap_or([0., 1., 0.]),
+                    fov: number(3).map(|n| n.clamp(1., 170.) as f32),
+                },
+            ))),
+            "g3d.navigate" => {
+                let Value::String(id) = *args.first()? else {
+                    return None;
+                };
+                Some(Self::Navigate {
+                    body: character(values.string(id).ok()?)?,
+                    target: [number(1)?, number(2)?, number(3)?].map(|n| n.clamp(-1e6, 1e6) as f32),
+                    speed: number(4).unwrap_or(3.).clamp(0.01, 50.) as f32,
+                })
+            }
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy)]
 pub struct Follow {
     pub id: Id,
     pub offset: V,
@@ -202,13 +260,20 @@ struct Agent {
     index: usize,
     speed: f32,
 }
+pub(crate) struct WalkableFace(pub usize, pub [V; 4]);
+impl AsRef<[V]> for WalkableFace {
+    fn as_ref(&self) -> &[V] {
+        &self.1
+    }
+}
 #[derive(Default)]
 pub struct Navigation {
+    pub(crate) polygons: Vec<WalkableFace>,
     pub mesh: Option<NavMesh>,
     agents: Vec<Agent>,
     path: Vec<V>,
 }
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Walk {
     Move(u32, V),
     Arrive(u32),

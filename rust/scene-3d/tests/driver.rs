@@ -342,3 +342,78 @@ fn testTheFollowCameraLooksAheadAndComesBack() {
         assert!(c.settled);
     }
 }
+
+#[test]
+fn game_actions_reach_the_same_frame_and_fixed_navigation_uses_body_positions() {
+    struct Bodies {
+        characters: Vec<(u32, V)>,
+        commands: Vec<Walk>,
+    }
+    impl Physics for Bodies {
+        fn characters(&self) -> &[(u32, V)] {
+            &self.characters
+        }
+        fn walk(&mut self, commands: &[Walk]) {
+            self.commands.extend_from_slice(commands)
+        }
+        fn step(&mut self, _: f32, _: &[Command], _: &mut Vec<(Id, Pose)>) {}
+    }
+    let mut bodies = Bodies {
+        characters: vec![(19, [1., 0., 1.])],
+        commands: vec![],
+    };
+    let mut driver = Driver::new(Trust::App);
+    driver.camera.camera.position = [0., 5., 5.];
+    driver.navigation.mesh = Some(loom_game::NavMesh::new(
+        &[[[0., 0., 0.], [0., 0., 5.], [5., 0., 5.], [5., 0., 0.]]],
+        0.25,
+        0.01,
+    ));
+    let camera = CameraOverride {
+        eye: [4., 9., 3.],
+        target: [4., 0., 0.],
+        up: [1., 0., 0.],
+        fov: Some(90.),
+    };
+    let commands = [
+        Command::Game(GameCommand::SetCamera(Some(camera))),
+        Command::Game(GameCommand::Navigate {
+            body: 19,
+            target: [4., 0., 4.],
+            speed: 3.,
+        }),
+        Command::Game(GameCommand::Navigate {
+            body: 22,
+            target: [2., 0., 1.],
+            speed: 1.,
+        }),
+    ];
+    assert_eq!(
+        driver
+            .frame(0., [60.; 2], &commands, &mut bodies, &mut Rest)
+            .picture
+            .view
+            .eye,
+        camera.eye
+    );
+    assert_eq!(bodies.commands, [Walk::Wake(19)]);
+    driver.fixed_navigation(1. / 60., &mut bodies);
+    assert!(matches!(bodies.commands.last(),Some(Walk::Move(19,v)) if v[0]>0. && v[2]>0.));
+    bodies.characters[0].1 = [4., 0., 4.];
+    driver.fixed_navigation(1. / 60., &mut bodies);
+    assert!(matches!(bodies.commands.last(), Some(Walk::Arrive(19))));
+    assert_eq!(
+        driver
+            .frame(
+                0.,
+                [60.; 2],
+                &[Command::Game(GameCommand::SetCamera(None))],
+                &mut bodies,
+                &mut Rest
+            )
+            .picture
+            .view
+            .eye,
+        [0., 5., 5.]
+    );
+}

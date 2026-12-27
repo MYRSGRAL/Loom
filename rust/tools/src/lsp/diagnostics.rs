@@ -4,7 +4,7 @@ use super::{
     text::Text,
 };
 use crate::{Value, check::Environment, files, fixture, profile};
-use loom_compiler::{CompileError, Options, compile_with_performance_checks as compile};
+use loom_compiler::{CompileError, Options};
 use std::{collections::BTreeMap, path::Path, rc::Rc};
 
 pub(super) type Found = BTreeMap<String, Vec<Value>>;
@@ -129,7 +129,7 @@ pub(super) fn check(
             lints: true,
             pixels: false,
         };
-        match compile(source, &options) {
+        match crate::files::compile_checked(source, &options) {
             Err(e) if e.message == "no views" && e.file.is_none() && files::is_module(source) => {}
             Err(e) => {
                 stops = e.file.is_none() || e.file.as_deref() == options.source_id;

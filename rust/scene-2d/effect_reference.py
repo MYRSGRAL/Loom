@@ -5,7 +5,13 @@ def extend(code, source, portable):
     host += portable("Particles")
     host += "enum Confetti {\n" + portable("Confetti", "    static func burst(", "    static func palette") + "}\n"
     host += portable("Camera2D", "struct P2CameraView:", "extension LoomPhysicsSimulation")
+    host += "enum P2Letters {\n" + portable("Letters", "    static let snapSeconds", "    static let timeout") + portable("Letters", "    enum SnapStep", "    struct Motion") + portable("Letters", "    static func snapStep", "    static func snapPose") + "}\n"
     cases = r"""
+    case "n":
+        switch P2Letters.snapStep(started:d(0),clock:d(1)) {
+        case .active(let left): return String(Double(left).bitPattern)
+        case .finished: return "-"
+        }
     case "v":
         let q=CGPoint(x:d(5),y:d(6)), v=P2CameraView(center:CGPoint(x:d(0),y:d(1)),size:CGSize(width:d(2),height:d(3)),zoom:f(4))
         let shown=v.shown(V2(Float(q.x),Float(q.y)))

@@ -226,3 +226,34 @@ impl CameraState {
         self.shown
     }
 }
+
+#[derive(Clone, Copy)]
+pub enum SpatialSource {
+    Body([f32; 2]),
+    CameraChild { frame: Rect, offset: Point },
+    Outside,
+}
+impl SpatialSource {
+    pub fn contains(self) -> bool {
+        !matches!(self, Self::Outside)
+    }
+
+    pub fn position(
+        self,
+        camera: Option<CameraView>,
+        physics_scale: f32,
+        container_origin: Point,
+        shown_in_host: impl FnOnce(Point) -> Point,
+    ) -> Option<[f32; 3]> {
+        let local = match self {
+            Self::Body(position) => position.map(|v| v * physics_scale),
+            Self::CameraChild { frame, offset } => std::array::from_fn(|i| {
+                (frame[i] + frame[i + 2] / 2. + offset[i] - container_origin[i]) as f32
+            }),
+            Self::Outside => return None,
+        };
+        let seen = camera.map_or(local, |view| view.shown(local));
+        let [x, y] = shown_in_host(seen.map(f64::from));
+        Some([x as f32, y as f32, 0.])
+    }
+}

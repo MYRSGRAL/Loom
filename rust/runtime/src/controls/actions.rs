@@ -61,6 +61,14 @@ pub struct Tap {
 }
 
 enum Call {
+    SwipeDrag {
+        instance: u32,
+        report: usize,
+    },
+    Reveal {
+        instance: u32,
+        text: usize,
+    },
     Focus(SlotId, String),
     Write(SlotId, Input<'static>),
     Run {
@@ -73,6 +81,8 @@ enum Call {
 #[derive(Default)]
 pub struct Actions {
     calls: Vec<Call>,
+    reveal_ids: Vec<String>,
+    swipe_reports: Vec<[(&'static str, Input<'static>); 4]>,
     arguments: Vec<Input<'static>>,
 }
 
@@ -253,6 +263,8 @@ impl Actions {
     ) -> Result<()> {
         use Input::{Bool, Double};
         self.calls.clear();
+        self.reveal_ids.clear();
+        self.swipe_reports.clear();
         self.arguments.clear();
         let target = |id: u32| {
             targets
@@ -263,6 +275,26 @@ impl Actions {
         let mut previous_focus = None;
         for &change in changes {
             match change {
+                Change::SwipeDrag { instance, report } => {
+                    if action(properties(s, instance)?, 138).is_some() {
+                        let index = self.swipe_reports.len();
+                        self.swipe_reports.push(report.fields());
+                        self.calls.push(Call::SwipeDrag {
+                            instance,
+                            report: index,
+                        });
+                    }
+                }
+                Change::RevealOption(choice) => {
+                    if let Some(id) = choice.action_id(s)? {
+                        let text = self.reveal_ids.len();
+                        self.reveal_ids.push(id);
+                        self.calls.push(Call::Reveal {
+                            instance: choice.instance,
+                            text,
+                        });
+                    }
+                }
                 Change::Pick { instance, index } => {
                     let t = target(instance)?;
                     let props = properties(s, instance)?;
@@ -289,6 +321,19 @@ impl Actions {
                     } else if t.control.kind == Kind::StepSlider {
                         self.change(instance, props, value);
                     }
+                }
+                Change::Swipe {
+                    instance,
+                    action,
+                    direction,
+                } => {
+                    self.send(
+                        s,
+                        instance,
+                        157,
+                        action,
+                        &[Input::Int(i64::from(direction))],
+                    )?;
                 }
                 Change::ContextMenu {
                     instance,
@@ -492,8 +537,11 @@ impl Actions {
                         self.calls.push(Call::Focus(slot, value.into()));
                     }
                 }
-                Change::Finger(_)
+                Change::RowSwipe(_)
+                | Change::Finger(_)
                 | Change::Scroll { .. }
+                | Change::PressLook(_)
+                | Change::HoverContent(_)
                 | Change::HoverColor(_)
                 | Change::SearchHoverAgain
                 | Change::Consumed => (),
@@ -513,10 +561,26 @@ impl Actions {
         if self.calls.is_empty() {
             return Ok(false);
         }
+        let ids: Vec<_> = self.reveal_ids.iter().map(|id| [Input::Text(id)]).collect();
+        let reports: Vec<_> = self
+            .swipe_reports
+            .iter()
+            .map(|fields| [Input::Record(fields)])
+            .collect();
         let events: Vec<_> = self
             .calls
             .iter()
             .map(|c| match c {
+                Call::SwipeDrag { instance, report } => Event::ActivateWith {
+                    instance: *instance,
+                    property: 138,
+                    arguments: &reports[*report],
+                },
+                Call::Reveal { instance, text } => Event::ActivateWith {
+                    instance: *instance,
+                    property: 138,
+                    arguments: &ids[*text],
+                },
                 Call::Write(slot, value) => Event::Set(*slot, *value),
                 Call::Focus(slot, value) => Event::Set(*slot, Input::Text(value)),
                 Call::Run {

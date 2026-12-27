@@ -3243,6 +3243,7 @@ dependencies = [
 name = "loom-bridge"
 version = "0.1.0"
 dependencies = [
+ "loom-render",
  "loom-runtime",
  "loom-spelling",
  "loom-terrain-particles",
@@ -3307,6 +3308,10 @@ name = "loom-motion"
 version = "0.1.0"
 
 [[package]]
+name = "loom-pixels"
+version = "0.1.0"
+
+[[package]]
 name = "loom-regex"
 version = "0.1.0"
 
@@ -3314,6 +3319,7 @@ version = "0.1.0"
 name = "loom-render"
 version = "0.1.0"
 dependencies = [
+ "loom-pixels",
  "loom-runtime",
 ]
 

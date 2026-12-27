@@ -1,0 +1,109 @@
+use crate::{
+    geometry::Affine,
+    list::{DisplayList, Error, MAX_COMMANDS, Picture, Revision},
+    page_paint::{ImageRequest, PagePaint, visible_ops},
+    placement::ImageDrawing,
+    runtime::{DisplayLayer, Op, Size, layer_pose, transform},
+};
+use loom_runtime::page::Snapshot;
+
+pub struct ImageAsset {
+    pub handle: u32,
+    pub size: Size,
+    pub tint: Option<u32>,
+    pub time: f64,
+    pub grows: f32,
+    pub viewport: Option<Affine>,
+}
+
+#[derive(Default)]
+pub struct PageImages {
+    revision: Option<(Revision, Affine)>,
+    instances: Vec<(u32, Option<usize>)>,
+    drawings: Vec<ImageDrawing>,
+}
+
+impl PageImages {
+    pub fn prepare(
+        &mut self,
+        snapshot: &Snapshot<'_, '_>,
+        parent: Affine,
+        mut resolve: impl FnMut(&ImageRequest<'_>) -> Result<Option<ImageAsset>, Error>,
+    ) -> Result<bool, Error> {
+        let stamp = (Revision::from(snapshot), parent);
+        if self.revision == Some(stamp) {
+            return Ok(false);
+        }
+        self.revision = None;
+        if !parent.is_finite() {
+            return Err(Error::Geometry);
+        }
+        self.instances.clear();
+        let page = PagePaint::new(snapshot.session);
+        let mut total = 0;
+        let mut used = 0;
+        visible_ops(snapshot.display, |layer, op| {
+            if !matches!(op, Op::Picture { .. }) {
+                return Ok(());
+            }
+            let request = page.image(snapshot.layout, layer, op)?;
+            if let Some(asset) = resolve(&request)? {
+                let slot = used;
+                used += 1;
+                if slot == self.drawings.len() {
+                    self.drawings.push(ImageDrawing::default());
+                }
+                let place =
+                    transform(layer.frame, layer_pose(snapshot.layout, layer))?.then(parent);
+                let drawing = &mut self.drawings[slot];
+                drawing.prepare(
+                    Picture {
+                        handle: asset.handle,
+                        time: asset.time,
+                        shape: request.shape,
+                        image: request.shape.frame,
+                        tint: asset.tint,
+                        opacity: 1.,
+                        grows: asset.grows,
+                    },
+                    request.placement,
+                    asset.size,
+                    place,
+                    snapshot.layout.layout.scale,
+                    asset.viewport,
+                )?;
+                total += drawing.list().commands.len();
+                if total > MAX_COMMANDS {
+                    return Err(Error::Limit);
+                }
+                self.instances.push((layer.instance, Some(slot)));
+            } else {
+                self.instances.push((layer.instance, None));
+            }
+            Ok(())
+        })?;
+        self.drawings.truncate(used);
+        self.instances.sort_unstable_by_key(|i| i.0);
+        if self.instances.windows(2).any(|p| p[0].0 == p[1].0) {
+            return Err(Error::Index);
+        }
+        self.revision = Some(stamp);
+        Ok(true)
+    }
+    pub fn drawing(
+        &self,
+        layer: &DisplayLayer,
+        expected: Revision,
+    ) -> Result<DisplayList<'_>, Error> {
+        if self.revision.map(|stamp| stamp.0) != Some(expected) {
+            return Err(Error::Resource);
+        }
+        let index = self
+            .instances
+            .binary_search_by_key(&layer.instance, |i| i.0)
+            .map_err(|_| Error::Resource)?;
+        Ok(self.instances[index]
+            .1
+            .map_or_else(DisplayList::default, |slot| self.drawings[slot].list()))
+    }
+}
