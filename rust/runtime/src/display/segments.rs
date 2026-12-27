@@ -451,6 +451,16 @@ impl super::Scene {
         Some(!matches!(change, Change::None))
     }
 
+    pub(crate) fn strip_slot(&self, id: InstanceId, x: f64) -> Option<usize> {
+        let strip = self.strips.get(id).filter(|_| self.strips.is_drawn(id))?;
+        strip.state.layout.slots(strip.state.scroll_offset).position(|s| x >= s.x && x < s.x + s.width)
+    }
+
+    pub(crate) fn strip_slots(&self, id: InstanceId) -> Option<Vec<Frame>> {
+        let strip = self.strips.get(id).filter(|_| self.strips.is_drawn(id))?;
+        Some(strip.state.layout.slots(strip.state.scroll_offset).collect())
+    }
+
     pub fn segment_offset(&self, page: &PageLayout, element: u32) -> f64 {
         if page.segment_titles(element).is_none() {
             return 0.;

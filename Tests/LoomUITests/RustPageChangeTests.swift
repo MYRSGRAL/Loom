@@ -487,6 +487,43 @@ final class RustPageChangeTests: XCTestCase {
         }
     }
 
+    func testASwiftTreeBuiltAfterTheRustPageIsLaidOutWhole() throws {
+        try withRustUI {
+            let child = LoomView(document: try LoomCompiler.compile("Rect().fill(.accent).fillWidth().fillHeight()"), frame: .zero, trust: .app, rendersInitially: false)
+            let control = LoomViewSlot(child)
+            let (view, _) = try makeHostedView(Self.fixture("media-slot-late-size"), state: [:], size: CGSize(width: 200, height: 100), media: { e, _ in e.style.image == "history" ? control : nil })
+            view.nativesFollowPaintOrder = true
+            XCTAssertTrue(view.runtime.usesPlatformNodes)
+            view.setFrameSize(CGSize(width: 220, height: 110)); view.updateNow(); flush(view)
+            view.publish("size", .list([.int(180), .int(90)])); view.publish("member", .string("history")); view.updateNow(); flush(view)
+            XCTAssertEqual(child.frame, CGRect(x: 0, y: 0, width: 180, height: 90))
+            view.wakeSwiftLayout(); flush(view)
+            XCTAssertFalse(view.runtime.usesPlatformNodes)
+            XCTAssertEqual(child.frame, CGRect(x: 0, y: 0, width: 180, height: 90))
+            XCTAssertEqual(view.runtime.root.children.first?.frame.size, CGSize(width: 180, height: 90))
+        }
+    }
+
+    func testNamedMediaSlotsSurviveEveryTurnBetweenRustAndSwift() throws {
+        try withRustUI {
+            let child = LoomView(document: try LoomCompiler.compile("Rect().fill(.accent).fillWidth().fillHeight()"), frame: .zero, trust: .app, rendersInitially: false)
+            let aux = LoomView(document: child.runtime.document, frame: .zero, trust: .app, rendersInitially: false)
+            let control = LoomViewSlot(child), extra = LoomViewSlot(aux)
+            let (view, _) = try makeHostedView(Self.fixture("media-slot-placement"), state: [:], size: CGSize(width: 200, height: 100), media: { e, _ in e.style.image == "history" ? control : e.style.image == "aux" ? extra : nil })
+            view.nativesFollowPaintOrder = true
+            for width in [120, 130, 140, 150] {
+                view.publish("width", .int(width)); view.updateNow(); flush(view)
+                XCTAssertTrue(view.rustDeferredLayout)
+                XCTAssertEqual(child.frame, CGRect(x: 13, y: 11, width: CGFloat(width), height: 32))
+                view.wakeSwiftLayout(); flush(view)
+                XCTAssertFalse(view.rustDeferredLayout)
+                XCTAssertTrue(child.superview === view && aux.superview === view)
+                XCTAssertEqual(child.frame, CGRect(x: 13, y: 11, width: CGFloat(width), height: 32))
+                XCTAssertEqual(aux.frame, CGRect(x: 170, y: 50, width: 15, height: 12))
+            }
+        }
+    }
+
     func testTheLivePagePlacesAndRetiresItsNamedMediaSlot() throws {
         let source = try Self.fixture("media-slot-placement")
         for mode in [false, true] {
@@ -582,6 +619,31 @@ final class RustPageChangeTests: XCTestCase {
                 XCTAssertEqual(reference.runtime.value(of: "picked"), .int(menu ? 2 : 1))
                 XCTAssertEqual(page.runtime.value(of: "picked"), reference.runtime.value(of: "picked"))
             }
+        }
+    }
+
+    func testSegmentsContextMenuAndNaturalSizeStayOnTheRustPage() throws {
+        let wasTrial = LoomSwiftTrial.enabled; LoomSwiftTrial.enabled = true; defer { LoomSwiftTrial.enabled = wasTrial }
+        try comparePages(#"state picked = -1\#nVStack(spacing: 0) { Segments(titles: ["One", "Two", "Three"], selected: 0).frame(width: 240, height: 34).onMenu { picked = segment }.id("s"); Rect().frame(width: 240, height: 40) }"#) { reference, page in
+            let slots = reference.segmentFrames(id: "s"), frame = reference.rect(of: try XCTUnwrap(reference.element(id: "s")))
+            XCTAssertEqual(slots.count, 3)
+            XCTAssertEqual(page.segmentFrames(id: "s"), slots)
+            for index in [1, 2] {
+                let point = CGPoint(x: frame.minX + slots[index].midX, y: frame.midY)
+                for view in [reference, page] {
+                    LoomRustPage.isOn = view === page
+                    view.rightMouseDown(with: try pointer(.rightMouseDown, on: view, at: point))
+                }
+                XCTAssertEqual(reference.runtime.value(of: "picked"), .int(index))
+                XCTAssertEqual(page.runtime.value(of: "picked"), .int(index))
+                XCTAssertTrue(page.rustDeferredLayout)
+            }
+            LoomRustPage.isOn = true
+            page.rightMouseDown(with: try pointer(.rightMouseDown, on: page, at: CGPoint(x: frame.midX, y: frame.maxY + 20)))
+            XCTAssertTrue(page.rustDeferredLayout); XCTAssertNil(page.element(id: "s", within: page.runtime.root)?.renderObject)
+            LoomRustPage.isOn = false; let want = LoomMenuLayout.naturalSize(reference)
+            LoomRustPage.isOn = true; let got = LoomMenuLayout.naturalSize(page)
+            XCTAssertEqual(got.width, want.width, accuracy: 0.5); XCTAssertEqual(got.height, want.height, accuracy: 0.5)
         }
     }
 
