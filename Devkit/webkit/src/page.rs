@@ -271,6 +271,15 @@ impl Page {
         let tip = Tip::new(&view);
         window.add(&tip.over);
         window.realize();
+        if on_wayland()
+            && window
+                .window()
+                .is_some_and(|surface| surface.create_gl_context().is_err())
+            && let Some(settings) = WebViewExt::settings(&view)
+        {
+            settings
+                .set_hardware_acceleration_policy(webkit2gtk::HardwareAccelerationPolicy::Never);
+        }
         let page = Rc::new(Self {
             id,
             window,
