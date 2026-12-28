@@ -786,7 +786,7 @@ final class LoomRustPage: LoomSegmentsWheelTarget, LoomPageRows {
 
         func distance(deferred: Bool) -> CGFloat? {
             guard let element, element.rendered else { return nil }
-            if !deferred, let rows, let row, rows.offsetsLaidOut, let place = rows.verticalListPlace, place.scroll === element, row.index <= rows.rowOffsets.count {
+            if !deferred, shift == 0, let rows, let row, rows.offsetsLaidOut, let place = rows.verticalListPlace, place.scroll === element, row.index <= rows.rowOffsets.count {
                 let top = row.index < rows.rowOffsets.count ? rows.rowOffsets[row.index] : rows.totalHeight
                 if loomRustControls { return loom_slide_delta(element.scrollPosition, offset.x, offset.y, false, row.place, top, place.top) }
                 return row.place - (top + place.top - element.scrollPosition)
@@ -1455,7 +1455,7 @@ final class LoomRustPage: LoomSegmentsWheelTarget, LoomPageRows {
         if adoptOffset || view.rustDeferredLayout, lostScroll(from: places, to: scrolls) {
             view.wakeSwiftLayout(); elements = nil
         }
-        let shifted = adoptOffset || !view.rustDeferredLayout ? [] : places.filter { $0.shift != 0 }
+        let shifted = adoptOffset ? [] : places.filter { $0.shift != 0 }
         places.removeAll(keepingCapacity: true); guard !scrolls.isEmpty else { return [] }
         var known = elements ?? scrollElements(), counts: [Int32: Int] = [:]
         if !adoptOffset, view.rustDeferredLayout { known.merge(pageStrips.mapValues { [$0] }) { built, _ in built } }
@@ -1480,14 +1480,19 @@ final class LoomRustPage: LoomSegmentsWheelTarget, LoomPageRows {
             let isBuilt = pageStrips[scroll.node].map { $0 !== element } == true
             if isBuilt { pageStrips[scroll.node] = nil }
             if adoptOffset || isBuilt, case let (moved, resized) = element.adoptRustScroll(content: scroll.content, size: scroll.size, offset: scroll.offset) {
-                contentResized = contentResized || resized; if moved, !deferred, !view.natives.isEmpty { slipped.append(element) }
+                contentResized = contentResized || resized
+                if moved {
+                    let reportsRow = scroll.row != nil && (view.onScroll != nil || view.documentLiveScroll === element)
+                    if deferred ? reportsRow : !view.natives.isEmpty { slipped.append(element) }
+                }
             }
             let lists = adoptOffset || deferred ? [] : (scroll.row.map { row in view.runtime.lazyForEaches.filter { $0.node == row.node && $0.verticalListPlace?.scroll === element } } ?? [])
             var place = Place(element: element, rows: lists.count == 1 ? lists[0] : nil, instance: scroll.instance, offset: scroll.offset, row: scroll.row, count: lists.first?.rowCount ?? 0)
             place.shift = shifted.first { $0.instance == scroll.instance && $0.element === element }?.shift ?? 0
             (place.content, place.size) = (scroll.content, scroll.size)
             places.append(place)
-            if !adoptOffset, !isBuilt, let request = place.request(deferred: deferred) { result.append(request) }
+            let stretched = element.kind == .scroll && element.scrollPosition != scroll.offset.y
+            if !isBuilt, !adoptOffset || stretched, let request = place.request(deferred: deferred) { result.append(request) }
         }
         return result
     }
@@ -1519,6 +1524,11 @@ final class LoomRustPage: LoomSegmentsWheelTarget, LoomPageRows {
             }
         }
         return moved
+    }
+
+    func noteRowShift(_ scroll: Element, by delta: CGFloat) {
+        guard loomRustControls, let index = places.firstIndex(where: { $0.element === scroll && $0.row != nil }) else { return }
+        places[index].shift += delta
     }
 
     func holdSwiftScrolls() {
@@ -1950,15 +1960,19 @@ final class LoomRustPage: LoomSegmentsWheelTarget, LoomPageRows {
 
     private var spokenSurface: LoomSpokenSurface { .init(bounds: .init(view.visibleRect), shown: shown, slide: slid.map(UInt32.init) ?? .max) }
     func ownsSpoken(_ item: LoomSpokenItem) -> Bool { isLive && item.page == page?.id }
-    func spokenBounds(_ item: LoomSpokenItem, clipped: Bool) -> CGRect {
-        guard ownsSpoken(item), let window = view.window else { return .zero }
+    func spokenRect(_ item: LoomSpokenItem, clipped: Bool) -> CGRect? {
+        guard ownsSpoken(item) else { return nil }
         let r = loom_access_bounds(item, spokenSurface, clipped)
-        guard r.width > 0 && r.height > 0 else { return .zero }
-        return window.convertToScreen(view.convert(CGRect(x: r.x, y: r.y, width: r.width, height: r.height), to: nil))
+        return r.width > 0 && r.height > 0 ? CGRect(x: r.x, y: r.y, width: r.width, height: r.height) : nil
+    }
+    func spokenBounds(_ item: LoomSpokenItem, clipped: Bool) -> CGRect {
+        guard let window = view.window, let r = spokenRect(item, clipped: clipped) else { return .zero }
+        return window.convertToScreen(view.convert(r, to: nil))
     }
 
     typealias SpokenRow = (Element, Int, LoomAccessibilityInfo, LoomSpokenItem, [(String, Bool)])
     func spokenRows(at point: CGPoint?) -> (rows: [SpokenRow], hit: Int)? {
+        flushPendingSync()
         guard isLive, let page, let data = try? loom_access_tree(page.id, view.readsSensitive, spokenSurface, Double(point?.x ?? .nan), Double(point?.y ?? .nan)).bytes() else { return nil }
         var reader = LoomRustReader(data), elements: [UInt64: Element] = [:], rows: [SpokenRow] = []
         guard let count = reader.count(), let hit = reader.count() else { return nil }
@@ -2188,7 +2202,12 @@ final class LoomRustPage: LoomSegmentsWheelTarget, LoomPageRows {
                 }
             }
             if sceneTick > 0 { let dt = sceneTick; sceneTick = 0; view.handleTick(dt) }
-            if !slipped.isEmpty { let moved = slipped; slipped = []; for scroll in moved { view.applyScroll(scroll) } }
+            if !slipped.isEmpty {
+                let moved = slipped; slipped = []
+                for scroll in moved {
+                    if view.rustDeferredLayout { view.reportScroll(scroll, now: false) } else { view.applyScroll(scroll) }
+                }
+            }
             if isLive, view.pendingReveal != nil { view.schedulePendingReveal() }
             if contentResized { contentResized = false; if isLive, view.rustDeferredLayout, reason == .update { view.onUpdate?(view.metrics) } }
         }
@@ -2337,10 +2356,17 @@ final class LoomRustPage: LoomSegmentsWheelTarget, LoomPageRows {
         return (frame, slots)
     }
     func segmentFrames(id: String) -> [CGRect]? { readSegments([.string("segmentSlots"), .string(id)])?.slots }
-    func segmentSlots(_ e: Element, at point: CGPoint) -> (x: CGFloat, slots: [CGRect])? {
+    private func segmentInfo(_ e: Element) -> (frame: CGRect, slots: [CGRect])? {
         var found: UInt32?; forEachName(where: { $0 === e }) { _, name in found = name }
-        guard let found, let info = readSegments([.string("segmentSlots"), .int(Int(e.node)), .int(Int(found))]) else { return nil }
-        return (view.projectedPoint(fromView: point).x - info.frame.minX, info.slots)
+        return found.flatMap { readSegments([.string("segmentSlots"), .int(Int(e.node)), .int(Int($0))]) }
+    }
+    func segmentSlots(_ e: Element, at point: CGPoint) -> (x: CGFloat, slots: [CGRect])? {
+        segmentInfo(e).map { (view.projectedPoint(fromView: point).x - $0.frame.minX, $0.slots) }
+    }
+    func segmentCenter(_ e: Element, index: Int) -> (point: CGPoint, local: CGPoint)? {
+        guard let info = segmentInfo(e), info.slots.indices.contains(index) else { return nil }
+        let slot = info.slots[index], frame = view.viewRect(fromProjection: slot.offsetBy(dx: info.frame.minX, dy: info.frame.minY))
+        return (CGPoint(x: frame.midX, y: frame.midY), CGPoint(x: slot.midX, y: slot.midY))
     }
     func naturalSize(maxWidth: CGFloat) -> CGSize? {
         var reply = answer([.string("measure"), .double(maxWidth.isFinite ? maxWidth : -1)], geometry: true, allowsPending: changesFromRender)
@@ -2655,7 +2681,8 @@ final class LoomRustPage: LoomSegmentsWheelTarget, LoomPageRows {
             if loomRustControls || deferred || scrollingToRow {
                 let moves = places.compactMap { $0.request(deferred: deferred || scrollingToRow) }
                 guard let current = places.count > 1 && !moves.isEmpty ? distances(&elements) : moves, step(events, current) else { return fail("step", reason) }
-                guard distances(&elements, adoptOffset: true) != nil else { return fail("scroll", reason) }
+                guard let absorbed = distances(&elements, adoptOffset: true),
+                      absorbed.isEmpty || step([], absorbed) && distances(&elements, adoptOffset: true) != nil else { return fail("scroll", reason) }
             } else {
                 guard let moved = events.isEmpty ? distances(&elements) : places.filter(\.isSameList).compactMap({ $0.request(deferred: false) }), step(events, moved) else { return fail("step", reason) }
                 guard settleScrolls(&elements) else { return fail("scroll", reason) }
