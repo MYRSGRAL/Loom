@@ -1366,6 +1366,32 @@ mod tests {
     }
 
     #[test]
+    fn cyrillic_joined_text_backtracks_to_fit_ink() {
+        crate::desktop::text::tests::install_bundled();
+        let text = "ивет";
+        let face = Face { family: ".SystemUIFont", size: 22., weight: 400., flags: 0, color: 255 };
+        let spans = [Span { bytes: range(0, text.len() as u32), face, gap: 0., kern: 0., attachment: None }];
+        let cs = clusters(&mut Paragraphs::default(), text, &spans).unwrap();
+        let end = 3;
+        let prefix_end = cs[end - 1].end;
+        let block = resources::ShapedText::prepare(
+            text,
+            face,
+            &spans,
+            &[Row { bytes: range(0, prefix_end), cut: None }],
+        )
+        .unwrap();
+        let ink = block.measured_line(0, false).unwrap().width;
+        let advance = cs[..end].iter().map(|cluster| cluster.advance).sum::<f64>();
+        assert!(ink > advance, "the fixture must expose ink beyond cluster advances");
+        let width = (ink + advance) / 2.;
+        assert_eq!(next(&cs, 0, width), end);
+        assert_eq!(fit_joined(text, &spans, face, &cs, 0, end, width).unwrap(), end - 1);
+        let (lines, ..) = rows(&mut Paragraphs::default(), text, &spans, face, width, Inset::First(0.), usize::MAX, Cut::End).unwrap();
+        assert_eq!(lines[0].bytes.count, cs[end - 2].end);
+    }
+
+    #[test]
     fn a_text_without_letters_draws_one_empty_line() {
         crate::desktop::text::tests::install_bundled();
         let face = Face { family: ".SystemUIFont", size: 14., weight: 400., flags: 0, color: 255 };
