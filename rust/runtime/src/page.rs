@@ -719,7 +719,7 @@ impl<'doc> Page<'doc> {
             (host.range.end <= count && (range != host.range || retained != host.retained))
                 .then(|| Event::RowsWith(item.identity, host.range.clone(), &host.retained))
         }).collect::<Vec<_>>();
-        self.session.step(&windows)?;
+        self.session.project(|session| session.step(&windows))?;
         if self.layout.element(0).is_none() {
             self.layout.learn(&mut self.session)?;
             self.layout.sync(&self.session)?;
@@ -855,6 +855,18 @@ impl<'doc> Page<'doc> {
 
     pub fn held_swipe(&self) -> Option<crate::controls::swipe::Held> {
         self.interaction.as_ref()?.controls.held_swipe()
+    }
+
+    pub fn begin_host_list_moves(&mut self, lists: &[u32]) {
+        for &at in lists {
+            if let Some(list) = self.layout.element(at as usize) {
+                self.layout.row_moves.hosted.push(self.layout.view(list));
+            }
+        }
+    }
+
+    pub fn end_host_list_moves(&mut self) {
+        self.layout.row_moves.hosted.clear();
     }
 
     pub fn follow_row_moves(&mut self, fades: bool, backdrop: Option<&str>) {
@@ -1674,6 +1686,11 @@ impl<'doc> Page<'doc> {
             self.show_rows_again();
         }
         Ok(())
+    }
+
+    pub fn moves_itself(&mut self, id: InstanceId) -> bool {
+        self.layout.ensure_by_identity();
+        self.layout.live(id).is_some_and(|e| self.layout.movers.displaces(e))
     }
 
     pub fn slide_rows(&mut self, slides: impl IntoIterator<Item = (crate::identity::InstanceId, crate::display::RowSlide)>) {

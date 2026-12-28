@@ -242,6 +242,43 @@ fn a_shot_needs_no_pictures_and_views_of_the_app_and_a_comparison_refuses_the_pa
 }
 
 #[test]
+fn a_shot_needs_no_pictures_of_the_app_on_a_3d_panel_and_in_a_shader() {
+    use loom_render::{scene_drawing::SceneDrawing, software::paint_on_background};
+    let hex = include_str!("tests/fixtures/stand-ins.txt").trim_end();
+    let bytes: Vec<_> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+    let _guard = media::tests::exclusive();
+    for scale in [1f32, 2.] {
+        let size = Size { width: 40., height: 120. };
+        let mut surface = PageSurface { viewport: size, ..Default::default() };
+        surface.grid.backing = scale.into();
+        let mut host = DesktopMeasurer::new(scale.into());
+        host.proof(false);
+        let page = Page::open_bytes(&bytes, Trust::App, &[], &[], surface, &mut host).unwrap();
+        let snapshot = page.snapshot().unwrap();
+        let refused = NativePage::default().proof_scene(&snapshot).err().unwrap();
+        assert!(refused.starts_with("picture icon.") && refused.ends_with(": Resource"), "{refused}");
+        let image = with_glyphs(|glyphs| {
+            let mut native = NativePage::default();
+            let prepared = native.shot_scene(&snapshot).unwrap();
+            let runtime = prepared.frame();
+            let bounds = Frame { width: size.width, height: size.height, ..Default::default() };
+            let drawing = SceneDrawing::new(snapshot.display.drawing().unwrap(), bounds, runtime.resources, snapshot.display).unwrap();
+            let screen = Surface { width: 40., height: 120., scale, effects: true };
+            paint_on_background(screen, drawing.list(), drawing.frame(runtime), glyphs, &DesktopPictures, None).unwrap()
+        });
+        let pixels = image.bgra().as_chunks::<4>().0;
+        let side = |points: f32| (points * scale) as usize;
+        let pixel = |x: f32, y: f32| pixels[side(y) * side(40.) + side(x)];
+        for top in [0., 40., 80.] {
+            let dot = [(20., 20.), (10., 20.), (30., 20.), (20., 10.), (20., 30.)].map(|(x, y)| pixel(x, top + y));
+            assert!(dot.iter().all(|p| *p == dot[0] && p[3] == 255 && p[0] > p[2]), "{scale} {top} {dot:?}");
+            let around = [(4., 20.), (36., 20.), (20., 4.), (20., 36.), (10., 10.), (30., 30.)].map(|(x, y)| pixel(x, top + y));
+            assert_eq!(around, [[0; 4]; 6], "{scale} {top}");
+        }
+    }
+}
+
+#[test]
 fn a_page_of_particles_has_the_pixels_of_the_window() {
     use loom_render::{runtime::Grid, scene_drawing::SceneDrawing, software::paint_with_pictures};
     let sparks = concat!(
@@ -926,7 +963,54 @@ fn a_page_measures_text_itself_with_the_letters_of_its_layout() {
         let last = clusters.last().unwrap();
         assert_eq!((last.text.as_str(), last.index), ("…", None));
         assert!(last.edges[1] < width);
+        let TextFacts::Font(font) = ask("text.font", Value::Int(20), f64::INFINITY, 0) else { panic!() };
+        assert!(0. < font.x_height && font.x_height < font.cap_height && font.cap_height < font.ascent && font.descent > 0.);
+        let TextFacts::Font(base) = ask("text.font", Value::Null, f64::INFINITY, 0) else { panic!() };
+        let line = base.ascent + base.descent;
+        let TextFacts::Size(room, 2) = ask("text.containerSize", Value::Null, width - 1., 0) else { panic!() };
+        assert_eq!(room, [narrower, 2. * line.ceil()]);
+        let query = TextQuery { name: "text.containerSize", text: Value::Null, font: Value::Null, max_width: 90., line_limit: 0, values };
+        let Some(TextFacts::Size(empty, 1)) = host.text_queries().unwrap()(&query) else { panic!() };
+        assert_eq!(empty, [0., line.ceil()]);
+        let TextFacts::Frames(frames) = ask("text.frames", Value::Null, width - 1., 0) else { panic!() };
+        let widths: Vec<_> = frames.iter().map(|frame| frame.width).collect();
+        assert_eq!(widths, rows.iter().map(|row| row.width).collect::<Vec<_>>());
+        assert!(frames.iter().all(|frame| frame.height == line.floor() && !frame.is_right_to_left));
+        assert_eq!((frames[0].y, frames[1].y - frames[0].y), (rows[0].baseline, height));
     });
+}
+
+#[test]
+fn frames_of_a_page_text_tell_lines_that_read_from_right_to_left() {
+    use loom_render::text::{TextFacts, TextQuery, Value};
+    let cases = [
+        ("Hello there", vec![false], vec![false]),
+        ("ab שלום", vec![false], vec![true]),
+        ("שלום ab", vec![false], vec![true]),
+        ("שלום\nab", vec![true, false], vec![true]),
+        ("שלום\n\na", vec![true, false, false], vec![true]),
+        ("של ab\n123", vec![true, false], vec![true]),
+    ];
+    for (words, starts, first) in cases {
+        let mut bytes = greeting();
+        let place = bytes.windows(11).position(|part| part == b"Hello there").unwrap();
+        bytes[place..place + 11].copy_from_slice(words.as_bytes());
+        with_glyphs(|_| {
+            let mut host = DesktopMeasurer::new(1.);
+            let surface = PageSurface { viewport: Size { width: 400., height: 100. }, ..Default::default() };
+            let page = Page::open_bytes(&bytes, Trust::App, &[], &[], surface, &mut host).unwrap();
+            let snapshot = page.snapshot().unwrap();
+            let values = snapshot.session.values();
+            let mut texts = snapshot.session.properties().iter().map(|p| p.value);
+            let text = texts.find(|&value| matches!(value, Value::String(id) if values.string(id) == Ok(words))).unwrap();
+            let reads = |line_limit| {
+                let query = TextQuery { name: "text.frames", text, font: Value::Null, max_width: f64::INFINITY, line_limit, values };
+                let Some(TextFacts::Frames(frames)) = host.text_queries().unwrap()(&query) else { panic!() };
+                frames.iter().map(|frame| frame.is_right_to_left).collect::<Vec<_>>()
+            };
+            assert_eq!((reads(0), reads(1), reads(9)), (starts.clone(), first, starts), "{words:?}");
+        });
+    }
 }
 
 #[test]

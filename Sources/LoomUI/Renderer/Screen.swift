@@ -165,7 +165,7 @@ public final class Screen: LoomRuntimeDelegate, LoomFrameDriver {
         if embedded != nil || !inLayers.isEmpty || !nested.isEmpty {
             (nestedBefore, nested) = (nested, [:])
             runtime.root.forEachInSubtree { item in
-                guard item.kind == .media else { return }
+                guard item.kind == .media, reach(item).isVisible else { return }
                 let name = Painter.source(item)
                 guard let child = inLayers[name] ?? embedded?(name), nested[name] == nil,
                       child.frameRoot !== frameRoot || child.frameNumber != frameNumber else { return }
@@ -196,7 +196,7 @@ public final class Screen: LoomRuntimeDelegate, LoomFrameDriver {
     @discardableResult
     func hostedPointer(_ events: [[Value]], at p: CGPoint, modifiers: UInt32, keepsFocus: Bool = false) -> Bool {
         if rustHoldsRow || rustDragWindow != nil || events.first?.first == .int(6) && Self.rustTypist === self, runtime.hasPendingChanges { hostedPage?.follow(runtime) }
-        let tab = rustHoldsTab
+        let tab = rustHoldsTab, modifiers = modifiers | UInt32(Self.pointerModifiers(modifiers).rawValue)
         if tab || rustHoldsRow && reorder?.drag.isActive == true || picksChart && (events.first?.first == .int(1) || events.first?.first == .int(6)), let session = runtime.pageSession, let event = events.first, events.count == 1 {
             let command: [Value] = [.string("pointer"), .list(event), .double(p.x), .double(p.y), .int(Int(modifiers)), .double(tabEventTime), .bool(LoomView.buttonPointer), .double(dragThreshold), .double(0)]
             guard session.accept(command, reply: { _ in }) != nil else { return false }
@@ -234,7 +234,7 @@ public final class Screen: LoomRuntimeDelegate, LoomFrameDriver {
         if held {
             guard pressedChild == nil else { return false }
             let x = Value.double(p.x), y = Value.double(p.y)
-            hostedPointer(!rustHoldsRow && reorder?.drag.isActive == true ? [[.int(7)]] : [[.int(6), x, y, .double(Double(dragThreshold))]], at: p, modifiers: modifiers)
+            hostedPointer(!rustHoldsRow && reorder?.drag.isActive == true ? [[.int(7)]] : [[.int(6), x, y, .double(Double(pressSlop))]], at: p, modifiers: modifiers)
             return rustHoldsTab
         }
         guard drawsRustPage, hostedPage != nil, reorder == nil, !hearsSwiftPointer else { return false }
@@ -2235,7 +2235,7 @@ public final class Screen: LoomRuntimeDelegate, LoomFrameDriver {
     public func up(_ p: CGPoint, button: UInt32, clicks: Int, modifiers: UInt32) {
         if drawsRustPage { painter.scrollPaths?.follow(self) }
         if button == 0 {
-            let tap = pressedChild == nil && gestures.drag?.active != true && painter.menu == nil && !buttonPressCancelled && !clearing && pointerPress?.isHeld != true && pressedLink == nil && pressedTextAction == nil && pressedSpoiler == nil && (!selectingText || painter.selection?.element === painter.pressed) && !selectionGrew
+            let tap = pressedChild == nil && gestures.drag?.finishes(at: p, threshold: pressSlop) != true && painter.menu == nil && !buttonPressCancelled && !clearing && pointerPress?.isHeld != true && pressedLink == nil && pressedTextAction == nil && pressedSpoiler == nil && (!selectingText || painter.selection?.element === painter.pressed) && !selectionGrew
             let tab = rustHoldsTab, picks = tap || tab || (rustHoldsRow && reorder?.drag.isActive == true) || painter.tabs?.isHeld == true || drag?.kind == .stepSlider || painter.pressed?.kind == .segments || picksChart
             if hostedPointer(!rustHoldsRow && reorder?.drag.isActive == true ? [[.int(7)]] : [[.int(1), .double(Double(p.x)), .double(Double(p.y)), .null, .bool(!picks)]], at: p, modifiers: modifiers) || tab { return }
         }
@@ -2489,8 +2489,8 @@ public final class Screen: LoomRuntimeDelegate, LoomFrameDriver {
     }
 
     func currentValue(_ style: ElementStyle) -> Double {
-        guard let slot = style.binding, runtime.slots.indices.contains(Int(slot)) else { return style.value }
-        return runtime.slots[Int(slot)].asDouble ?? 0
+        guard let slot = style.binding, runtime.document.state.indices.contains(Int(slot)) else { return style.value }
+        return runtime.slotValue(Int(slot)).asDouble ?? 0
     }
 
     public func pick(_ e: Element, _ index: Int) {
@@ -3486,7 +3486,7 @@ public final class Screen: LoomRuntimeDelegate, LoomFrameDriver {
 
     private func takeBoundText(_ field: Field) {
         guard let e = field.element, FieldTexts.key(e) == nil, let slot = e.style.binding, field.edit.marked == nil, field.editor.batchDepth == 0 else { return }
-        _ = field.sync(text: runtime.slots[Int(slot)].text)
+        _ = field.sync(text: runtime.slotValue(Int(slot)).text)
     }
 
     func keep(_ e: Element, _ text: String, kind: String) {
@@ -3636,7 +3636,7 @@ public final class Screen: LoomRuntimeDelegate, LoomFrameDriver {
             let active = painter.field.flatMap { $0.element === e ? $0 : nil }
             let field = active ?? Field(e, texts: painter.texts, session: 0, since: clock.now)
             _ = active?.sync()
-            let newer = e.style.binding.map { runtime.slots[Int($0)].text != e.style.text } ?? false
+            let newer = e.style.binding.map { runtime.slotValue(Int($0)).text != e.style.text } ?? false
             if untouched, !newer, !field.edit.text.isEmpty {
                 _ = field.editor.reset(text: "")
                 save(field)

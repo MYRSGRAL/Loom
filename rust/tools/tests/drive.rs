@@ -47,6 +47,71 @@ fn drive_uses_the_nearest_desktop_strings_unless_overridden() {
     assert_eq!(read(false, &["--trust", "untrusted"]), "Modal.OK");
 }
 
+#[test]
+fn both_drivers_place_nested_rows_at_the_requested_scale() {
+    let dir = support::Folder::new();
+    let file = dir.join("rows.loom");
+    fs::write(
+        &file,
+        r#"meta width = 100
+meta height = 40
+HStack(spacing: 0, alignment: .center) {
+    HStack(spacing: 0, alignment: .center) {
+        Text("Hi").frame(width: 20, height: 20).id("label")
+    }.frame(width: 40, height: 29).pixelCenter()
+}.frame(height: 40).pixelCenter().fillWidth()"#,
+    )
+    .unwrap();
+    for desktop in [false, true] {
+        let run = |scale: Option<&str>| {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_loom-tools"));
+            if desktop {
+                cmd.arg(&file).arg("--drive");
+            } else {
+                cmd.arg("drive").arg(&file).args(["--frames", "--json"]);
+            }
+            if let Some(scale) = scale {
+                cmd.args(["--scale", scale]);
+            }
+            cmd.output().unwrap()
+        };
+        for (scale, y) in [
+            (None, 10),
+            (Some("0.5"), 9),
+            (Some("1"), 9),
+            (Some("1.25"), 8),
+            (Some("1.5"), 9),
+            (Some("2"), 10),
+            (Some("4"), 10),
+        ] {
+            let out = run(scale);
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let report = json::parse(std::str::from_utf8(&out.stdout).unwrap()).unwrap();
+            let rows = report.field(if desktop { "rows" } else { "elements" });
+            let label = rows
+                .as_list()
+                .unwrap()
+                .iter()
+                .find(|r| r.string("id") == Some("label"))
+                .unwrap();
+            assert_eq!(
+                label.field("frame").as_list().unwrap()[1],
+                Value::Int(y),
+                "{desktop} {scale:?}"
+            );
+        }
+        for scale in ["0.49", "4.01", "NaN", "inf", "bad"] {
+            let out = run(Some(scale));
+            assert!(!out.status.success());
+            assert!(String::from_utf8_lossy(&out.stderr).contains("--scale"));
+        }
+    }
+}
+
 fn drive(id: &str, source: &str, steps: &str) -> Result<Vec<Value>, String> {
     let file = std::env::temp_dir().join(format!("loom-drive-{id}-{}.loom", std::process::id()));
     fs::write(&file, source).unwrap();
@@ -717,4 +782,77 @@ VStack {
         replies[1].field("events").as_list().unwrap(),
         &[Value::string("armed")]
     );
+}
+
+#[test]
+fn desktop_drive_opens_the_telegram_prelude_folder() {
+    let dir = support::Folder::new();
+    let prelude = dir.join("prelude.loom");
+    let file = dir.join("screen.loom");
+    let run = |extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_loom-tools"))
+            .arg(&file)
+            .arg("--drive")
+            .arg("--prelude")
+            .arg(&prelude)
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    fs::create_dir(dir.join("modules")).unwrap();
+    fs::create_dir(dir.join("families")).unwrap();
+    fs::write(
+        dir.join("modules/titles.loom"),
+        r#"func title() = "Loaded""#,
+    )
+    .unwrap();
+    fs::write(dir.join("TelegramLibraries.json"), r#"[
+        {"name":"demo","summary":"Demo","functions":[{"name":"open","kind":"action","access":"app","summary":"Open"}]},
+        {"name":"internalOnly","scope":"host","summary":"Host","functions":[{"name":"open","kind":"action","access":"app","summary":"Open"}]}
+    ]"#).unwrap();
+    fs::write(
+        dir.join("contracts.json"),
+        r#"{"contracts":{
+        "Title":{"base":"Base","parameters":["label"],"map":{"label":"text"},"variant":"compact"},
+        "Base":{"component":"RowTitle"}
+    }}"#,
+    )
+    .unwrap();
+    let family = r#"component RowTitle(text, variant) { Text(text).id("label") }"#;
+    fs::write(dir.join("families/rows.loom"), family).unwrap();
+    fs::write(&prelude, "component Fade() { VStack {}.gradient(colors: {{barFadeColors}}, angle: 90, stops: {{barFadeStops}}) }").unwrap();
+    fs::write(
+        &file,
+        r#"import demo
+import titles from "telegram:titles"
+VStack {
+    Fade()
+    Title(label: titles.title()).onTap { demo.open() }
+}"#,
+    )
+    .unwrap();
+    let out = run(&[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Loaded"));
+    fs::write(&prelude, format!("//@family rows\n{family}")).unwrap();
+    fs::write(dir.join("families/rows.loom"), "broken {").unwrap();
+    fs::write(&file, r#"RowTitle(text: "Ready", variant: .compact)"#).unwrap();
+    assert!(run(&[]).status.success());
+    fs::write(
+        &file,
+        r#"import internalOnly
+Text("Demo").onTap { internalOnly.open() }"#,
+    )
+    .unwrap();
+    let hidden = run(&[]);
+    assert!(!hidden.status.success());
+    assert!(String::from_utf8_lossy(&hidden.stderr).contains("unknown library internalOnly"));
+    fs::write(dir.join("TelegramLibraries.json"), "invalid").unwrap();
+    fs::write(&file, r#"Text("Demo")"#).unwrap();
+    assert!(run(&["--trust", "untrusted"]).status.success());
+    assert!(!run(&[]).status.success());
 }

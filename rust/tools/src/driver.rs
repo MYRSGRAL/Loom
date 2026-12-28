@@ -1,3 +1,5 @@
+mod prelude;
+
 use crate::{check_command, runner::Fonts};
 
 use std::{
@@ -110,7 +112,7 @@ pub fn run_with_captures(
             options.extend(["--scale", "--scenario", "--strings", "--theme", "--icons"]);
             let parsed = Arguments::parse("drive", args, &options, &["--drive"])?;
             parsed.require("drive", 1..=1)?;
-            let mut setup = parsed.environment()?;
+            let mut setup = prelude::desktop(&parsed)?;
             let file = std::path::Path::new(parsed.words[0])
                 .canonicalize()
                 .map_err(|e| e.to_string())?;
@@ -119,7 +121,7 @@ pub fn run_with_captures(
             } else {
                 crate::runner::strings::load_nearby(&file, &mut setup.env)?;
             }
-            crate::runner::drive::serve(
+            crate::runner::drive::serve_at_scale(
                 &file,
                 &setup.env,
                 parsed
@@ -127,6 +129,7 @@ pub fn run_with_captures(
                     .get("--scenario")
                     .copied()
                     .unwrap_or("default"),
+                crate::runner::drive::scale(&parsed)?,
                 io::stdin().lock(),
                 io::stdout().lock(),
             )
