@@ -771,10 +771,16 @@ impl Host {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir(&folder).map_err(|error| error.to_string())?;
+        let cleanup = || {
+            let _ = fs::remove_dir_all(&folder);
+        };
         let id = "loom_agent_render";
         let source_path = folder.join(format!("{id}.loom"));
         let output = folder.join("render.png");
-        fs::write(&source_path, source).map_err(|error| error.to_string())?;
+        if let Err(error) = fs::write(&source_path, source) {
+            cleanup();
+            return Err(error.to_string());
+        }
         let mut scenario = Record::empty();
         scenario.set("width", Value::Int(width));
         scenario.set("height", Value::Int(height));
@@ -783,11 +789,13 @@ impl Host {
                 scenario.set(key, args.field(key).clone());
             }
         }
-        fs::write(
+        if let Err(error) = fs::write(
             folder.join(format!("{id}.mock.json")),
             crate::protocol::encode(&Value::Record(scenario)),
-        )
-        .map_err(|error| error.to_string())?;
+        ) {
+            cleanup();
+            return Err(error.to_string());
+        }
         let mut command = vec![
             id.to_owned(),
             output.to_string_lossy().into_owned(),
@@ -806,27 +814,33 @@ impl Host {
         let text = match render(&command) {
             Ok(text) => text,
             Err(error) => {
-                let _ = fs::remove_dir_all(&folder);
+                cleanup();
                 return Err(error);
             }
         };
         let parsed = json::parse(&text).ok_or_else(|| {
-            let _ = fs::remove_dir_all(&folder);
+            cleanup();
             "render returned invalid JSON".to_owned()
         })?;
         let png = parsed.field("png").as_str().map(PathBuf::from).ok_or_else(|| {
-            let _ = fs::remove_dir_all(&folder);
+            cleanup();
             "render returned no PNG".to_owned()
         })?;
-        let bytes = fs::read(&png).map_err(|error| error.to_string())?;
+        let bytes = match fs::read(&png) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                cleanup();
+                return Err(error.to_string());
+            }
+        };
         if bytes.len() > 8 << 20 {
-            let _ = fs::remove_dir_all(&folder);
+            cleanup();
             return Err("Reduce the render size".into());
         }
         let tree = fs::read_to_string(output.with_added_extension("json"))
             .ok()
             .and_then(|text| json::parse(&text));
-        let _ = fs::remove_dir_all(&folder);
+        cleanup();
         let mut result = Record::empty();
         result.set(
             "images",
