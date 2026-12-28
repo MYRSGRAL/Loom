@@ -883,6 +883,7 @@ mod tests {
 
     #[test]
     fn an_empty_source_keeps_its_original_color() {
+        crate::desktop::text::tests::install_bundled();
         let old = packed([0.1, 0.2, 0.3, 1.], 1.);
         let new = packed([0.8, 0.7, 0.6, 1.], 1.);
         let target = run("shown", new);
