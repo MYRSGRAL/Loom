@@ -16,6 +16,7 @@ use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 const CATALOG: &str = include_str!("../../resources/agent.json");
@@ -600,8 +601,12 @@ impl Host {
             return Err("loom_previews needs a non-empty variants array".into());
         }
 
-        let output =
-            std::env::temp_dir().join(format!("loom-agent-preview-{}.png", std::process::id()));
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let output = std::env::temp_dir().join(format!(
+            "loom-agent-preview-{}-{}.png",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
         let mut command = vec![
             target,
             crate::protocol::encode(args.field("variants")),
@@ -621,13 +626,35 @@ impl Host {
         {
             command.extend(["--profile".into(), profile.to_string_lossy().into_owned()]);
         }
-        let text = render(&command)?;
-        let mut result = json::parse(&text).ok_or("preview returned invalid JSON")?;
+        let cleanup = || {
+            let _ = fs::remove_file(&output);
+        };
+        let text = match render(&command) {
+            Ok(text) => text,
+            Err(error) => {
+                cleanup();
+                return Err(error);
+            }
+        };
+        let mut result = match json::parse(&text) {
+            Some(result) => result,
+            None => {
+                cleanup();
+                return Err("preview returned invalid JSON".into());
+            }
+        };
         if let Value::Record(fields) = &mut result
             && let Some(path) = fields.get("png").and_then(Value::as_str).map(str::to_owned)
         {
-            let bytes = fs::read(&path).map_err(|error| error.to_string())?;
+            let bytes = match fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    cleanup();
+                    return Err(error.to_string());
+                }
+            };
             if bytes.len() > 2 << 20 {
+                cleanup();
                 return Err("Reduce the preview size or number of variants".into());
             }
             let _ = fs::remove_file(path);
