@@ -610,7 +610,7 @@ impl Labels {
         };
         let mut last = self.previous.remove(&key);
         if last.is_none() && sample.is_some_and(|sample| sample.was_blank && sample.elapsed == 0.) {
-            let target = Run::blank(face, &target, sample.blank_color)?;
+            let target = Run::blank(face, &target, sample.as_ref().and_then(|sample| sample.blank_color))?;
             last = Some(Label { target, moving: None, fast: None });
         }
         let moving = match (last, sample) {
@@ -645,7 +645,7 @@ mod tests {
         bindings::PageResources,
         inline::Band,
         list::{Error, TextLine, Trust},
-        page_text::{QuoteBox, TextBackground},
+        page_text::{Decorations, QuoteBox, TextBackground},
         quote_bar::QuoteBar,
         runtime::{AccessHost, Page, PageSurface, Size, packed},
         text::{FirstLineIndent, LineGrid, TextAnswer, TextHost, TextItem},
