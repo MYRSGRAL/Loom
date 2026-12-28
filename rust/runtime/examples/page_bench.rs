@@ -265,6 +265,25 @@ mod tests {
     }
 
     #[test]
+    fn parses_boolean_and_double_list_values() {
+        let InputValue::List(values) = parsed_input("[true, 2.5]").unwrap() else {
+            panic!()
+        };
+        assert!(matches!(
+            values.as_slice(),
+            [Input::Bool(true), Input::Double(value)] if (*value - 2.5).abs() < f64::EPSILON
+        ));
+    }
+
+    #[test]
+    fn parses_empty_list_values() {
+        let InputValue::List(values) = parsed_input("[]").unwrap() else {
+            panic!()
+        };
+        assert!(values.is_empty());
+    }
+
+    #[test]
     fn rejects_text_list_values() {
         assert!(parsed_input("[oops]").is_err());
     }
