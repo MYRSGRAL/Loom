@@ -87,6 +87,58 @@ fn input(text: &str) -> Input<'_> {
     }
 }
 
+enum InputValue<'a> {
+    Scalar(Input<'a>),
+    List(Vec<Input<'a>>),
+}
+
+fn parsed_input(text: &str) -> Result<InputValue<'_>, String> {
+    let Some(items) = text
+        .strip_prefix('[')
+        .and_then(|text| text.strip_suffix(']'))
+    else {
+        if text.starts_with('[') || text.ends_with(']') {
+            return Err("invalid list syntax".to_owned());
+        }
+        return Ok(InputValue::Scalar(input(text)));
+    };
+    if !items.trim().is_empty() && items.split(',').any(|item| item.trim().is_empty()) {
+        return Err("invalid empty list item".to_owned());
+    }
+    let values = items
+        .split(',')
+        .filter(|item| !item.trim().is_empty())
+        .map(|item| {
+            let value = input(item.trim());
+            if matches!(value, Input::Text(_)) {
+                Err(format!("invalid list item: {item}"))
+            } else {
+                Ok(value)
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(InputValue::List(values))
+}
+
+impl<'a> InputValue<'a> {
+    fn apply<'b>(&'b self, run: impl FnOnce(Input<'b>))
+    where
+        'a: 'b,
+    {
+        match self {
+            Self::Scalar(Input::Null) => run(Input::Null),
+            Self::Scalar(Input::Bool(value)) => run(Input::Bool(*value)),
+            Self::Scalar(Input::Int(value)) => run(Input::Int(*value)),
+            Self::Scalar(Input::Double(value)) => run(Input::Double(*value)),
+            Self::Scalar(Input::Text(value)) => run(Input::Text(value)),
+            Self::Scalar(Input::List(values)) => run(Input::List(values)),
+            Self::Scalar(Input::Record(values)) => run(Input::Record(values)),
+            Self::Scalar(Input::Rows(values)) => run(Input::Rows(values)),
+            Self::List(values) => run(Input::List(values)),
+        }
+    }
+}
+
 fn report(name: &str, mut times: Vec<u128>) {
     if times.is_empty() {
         return;
@@ -139,6 +191,9 @@ fn main() {
     let core = std::fs::read(format!("{bundle}/core")).unwrap();
     let length = u32::from_le_bytes(core[..4].try_into().unwrap()) as usize;
     let mut held = None;
+    let first = parsed_input(first).unwrap_or_else(|error| panic!("invalid FIRST value: {error}"));
+    let second =
+        parsed_input(second).unwrap_or_else(|error| panic!("invalid SECOND value: {error}"));
     let mut run = |state: &[(SlotId, Input<'_>)]| {
         if mode == "time" {
             report("open", timed(15, |_| drop(black_box(Open::new(&bytes, state, viewport)))));
@@ -172,8 +227,8 @@ fn main() {
     let slot = SlotId(index.unwrap() as u32);
     let changes = [200, 200_000][usize::from(mode == "change")];
     staged("change", changes, &mut open, |open, at| {
-        let value = input(if at % 2 == 0 { second } else { first });
-        open.session.step(&[Event::Set(slot, value)]).unwrap();
+        let value = if at % 2 == 0 { &second } else { &first };
+        value.apply(|value| open.session.step(&[Event::Set(slot, value)]).unwrap());
         open.update();
     });
     if let Some(target) = open.scrollable(open.page.root()) {
@@ -195,4 +250,36 @@ fn main() {
         open.update();
     });
     println!("counts\t{}\t{}", open.session.instances().len(), open.display.ops.len());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parsed_input, Input, InputValue};
+
+    #[test]
+    fn parses_integer_list_values() {
+        let InputValue::List(values) = parsed_input("[1, 4]").unwrap() else {
+            panic!()
+        };
+        assert!(matches!(values.as_slice(), [Input::Int(1), Input::Int(4)]));
+    }
+
+    #[test]
+    fn rejects_text_list_values() {
+        assert!(parsed_input("[oops]").is_err());
+    }
+
+    #[test]
+    fn rejects_malformed_list_syntax() {
+        assert!(parsed_input("[1").is_err());
+        assert!(parsed_input("[1,,4]").is_err());
+    }
+
+    #[test]
+    fn keeps_scalar_values_unchanged() {
+        let InputValue::Scalar(value) = parsed_input("false").unwrap() else {
+            panic!()
+        };
+        assert!(matches!(value, Input::Bool(false)));
+    }
 }
