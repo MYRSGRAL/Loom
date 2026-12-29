@@ -85,7 +85,7 @@ fn replay_keeps_published_source_values_and_evaluates_pure_calls() {
         &file,
         r#"import api
 state label = "initial" from api.load()
-Text(api.title(label))"#,
+Text(api.title(label) + (env.rtl ? " RTL" : " LTR"))"#,
     )
     .unwrap();
     fs::write(
@@ -101,12 +101,20 @@ Text(api.title(label))"#,
         r#"{"libraries":{
             "api.load":{"value":"a","publish":[{"value":"b","delayMs":10}]},
             "api.title":{"byArgument":{"a":"First","b":"Second"}}
-        },"scenarios":{"wait":{"actions":[{"advance":100}]}}}"#,
+        },"scenarios":{
+            "wait":{"actions":[{"advance":100}]},
+            "rtl":{"direction":"rtl","actions":[{"advance":100}]}
+        }}"#,
     )
     .unwrap();
 
-    for (step, label, title) in [("0", "a", "First"), ("1", "b", "Second")] {
-        let frame = run(&file, &["--scenario", "wait", "--step", step]).unwrap();
+    for (scenario, step, label, title) in [
+        ("wait", "0", "a", "First LTR"),
+        ("wait", "1", "b", "Second LTR"),
+        ("rtl", "0", "a", "First RTL"),
+        ("rtl", "1", "b", "Second RTL"),
+    ] {
+        let frame = run(&file, &["--scenario", scenario, "--step", step]).unwrap();
         assert_eq!(frame.field("state").string("label"), Some(label));
         let rows = frame.field("tree").as_list().unwrap();
         assert_eq!(rows[0].string("text"), Some(title));
