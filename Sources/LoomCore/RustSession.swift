@@ -217,6 +217,7 @@ public final class LoomRustSession {
     package private(set) var pointerCensus: PointerCensus = []
     package var traceInput: ((String, String, [Value]) -> Void)?
     private var openingSlots: [Value]
+    private var suppliedSlots: Set<String> = []
     package var pageSession: LoomRustSession? { handle == nil ? nil : self }
     package var rustOnly: Bool { LoomSwiftTrial.rustOnly && pageSession != nil }
     public var slots: [Value] { pageSession?.snapshot() ?? openingSlots }
@@ -260,6 +261,7 @@ public final class LoomRustSession {
             let oldValue = storedTrust
             if oldValue != newValue, let session = pageSession {
                 openingSlots = session.snapshot()
+                suppliedSlots = session.carriedSlots() ?? suppliedSlots
                 retire()
                 handle = nil
             }
@@ -847,6 +849,7 @@ public final class LoomRustSession {
     private var treeRevision: UInt64?
     private var instances: [UInt64: Element] = [:]
     package func projectedElement(instance id: UInt64) -> Element? { instances[id] }
+    package private(set) var projectedMedia: [Element] = []
     private var needsTree = false
     package private(set) var usesPlatformNodes = false
     package private(set) var hasDeferredRust = false
@@ -964,13 +967,13 @@ public final class LoomRustSession {
     }
 
     @discardableResult
-    func readElements(projectingRows: Bool = false) -> Bool {
-        stats.treeReads &+= 1
-        let since = runtime === self ? treeRevision : nil
-        guard var reader = handle?.observe([.string("elements"), since.map { .int(Int(truncatingIfNeeded: $0)) } ?? .null]),
+    func readElements(projectingRows: Bool = false, frameRevision: LoomRustReader? = nil) -> Bool {
+        let hosting = runtime === self, since = hosting ? treeRevision : nil
+        if frameRevision == nil { stats.treeReads &+= 1 }
+        guard var reader = frameRevision ?? handle?.observe([.string(hosting ? "hostElements" : "elements"), since.map { .int(Int(truncatingIfNeeded: $0)) } ?? .null]),
               let evaluations = reader.integer(8), let updates = reader.integer(8), let revision = reader.integer(8) else { return false }
-        stats.evaluations = Int(clamping: evaluations)
-        stats.rowUpdates = Int(clamping: updates)
+        if frameRevision != nil, revision != since { return readElements(projectingRows: projectingRows) }
+        (stats.evaluations, stats.rowUpdates) = (Int(clamping: evaluations), Int(clamping: updates))
         if revision == since, reader.isAtEnd { needsTree = false; hasDeferredRust = false; return true }
         var previous: [UInt64: UInt64] = [:]
         guard let update = reader.byte(),
@@ -989,7 +992,6 @@ public final class LoomRustSession {
                   return (id, rows, key, flags, order)
               }) else { return false }
         let structural = update == 1, layout = update != 2
-        let hosting = runtime === self
         var pointers: PointerCensus = [], tooltips = 0
         var changed: [Element] = []
         let old = instances
@@ -1025,7 +1027,7 @@ public final class LoomRustSession {
                 }
             }
         }
-        var current: [UInt64: Element] = [:], lists: [Element] = []
+        var current: [UInt64: Element] = [:], lists: [Element] = [], media: [Element] = []
         var index = 0
         var recycled = false
         let recycle: ((Int, NodeKind) -> Element?)? = projectingRows && pendingAnimation == 0 ? { [self] node, kind in
@@ -1033,12 +1035,13 @@ public final class LoomRustSession {
             recycled = element != nil
             return element
         } : nil
-        guard let tree = reader.readTree(document, reusing: prior, keepingFrames: hosting, keepingChildren: !structural, recycling: recycle, visit: { element in
+        guard let tree = reader.readTree(document, reusing: prior, includesFrames: !hosting, keepingChildren: !structural, recycling: recycle, visit: { element in
             guard ids.indices.contains(index) else { return }
             let (id, rows, key, flags, order) = ids[index]
             if element !== prior[index], !recycled { self.stats.elements &+= 1 }
             recycled = false
             if element.kind == .forEach { element.displayOrder = order }
+            if structural && element.kind == .media { media.append(element) }
             if hosting {
                 pointers.formUnion(PointerCensus(of: element))
                 if !element.storedStyle.tooltip.isEmpty { tooltips += 1 }
@@ -1121,12 +1124,9 @@ public final class LoomRustSession {
                 pending.needsLayout = pending.needsLayout || layout && (structural || !changed.isEmpty)
             }
         }
-        treeRevision = revision
-        hasDeferredRust = false
-        usesPlatformNodes = false
-        root = tree
-        instances = current
-        liveElements = current.count
+        if structural { projectedMedia = media }
+        (treeRevision, hasDeferredRust, usesPlatformNodes) = (revision, false, false)
+        (root, instances, liveElements) = (tree, current, current.count)
         if lists.count > 1 { lists.sort { ($0.scrollInstance ?? 0) < ($1.scrollInstance ?? 0) } }
         if !lazyForEaches.elementsEqual(lists, by: { $0 === $1 }) { lazyListGeneration &+= 1 }
         lazyForEaches = lists
@@ -1210,6 +1210,7 @@ public final class LoomRustSession {
     package var gradientSpaces: (revision: (Int, Int), color: (String) -> ((CGFloat) -> LoomColor)?)?
     package private(set) var handle: LoomBridgeObject?
     package func setStructuralAnimation(_ seconds: Double) { _ = handle?.observe([.string("structuralAnimation"), .double(seconds)]) }
+    package func keepOffset(of scroll: Element) { _ = scroll.scrollInstance.map { handle?.observe([.string("keepOffset"), .int(Int(truncatingIfNeeded: $0))]) } }
     private var cancelWake: (() -> Void)?, due = Double.infinity
     package private(set) var clock = 0.0
     private var elapsed: Double { runtime?.keepsTimers == true ? ProcessInfo.processInfo.systemUptime : windowClock?.elapsed() ?? ProcessInfo.processInfo.systemUptime }
@@ -1290,6 +1291,7 @@ public final class LoomRustSession {
         self.imageSizes = imageSizes
         self.spanTextLayout = spanTextLayout
         openingSlots = mode == .borrowed ? [] : document.state.map { initialState[$0.name] ?? $0.initial }
+        suppliedSlots = Set(initialState.keys)
         guard mode != .borrowed else { return }
         (hoverHandlers, scrubHandlers, pressHandlers, dropTargets) = (scan.hover, scan.scrub, scan.press, scan.drops)
         (pinchHandlers, scrollHandlers, lookHandlers) = (scan.pinch, scan.scroll, scan.look)
@@ -1489,6 +1491,7 @@ public final class LoomRustSession {
             }
             if item.kind.isScroll || item.kind == .forEach { item.scrollInstance = id }
             if item.kind == .forEach { item.lazyRows = []; lists.append(item) }
+            if item.kind == .media { projectedMedia.append(item) }
             nodes[item.node] = item
             current[id] = item
         }
@@ -1506,6 +1509,12 @@ public final class LoomRustSession {
               let slots = reader.counts(), reader.isAtEnd, slots.allSatisfy(document.state.indices.contains) else { return nil }
         cursor = .list([.int(Int(truncatingIfNeeded: page)), .int(Int(truncatingIfNeeded: revision))])
         return slots.map { document.state[$0].name }
+    }
+    package func carriedSlots() -> Set<String>? {
+        guard let handle else { return nil }
+        var cursor = Value.list([.int(Int(truncatingIfNeeded: handle.id)), .int(1)])
+        guard let written = stateChanges(since: &cursor) else { return nil }
+        return suppliedSlots.union(written)
     }
     package func snapshot() -> [Value] {
         let count = document.state.count

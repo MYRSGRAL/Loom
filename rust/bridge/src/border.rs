@@ -2386,11 +2386,6 @@ extern "C" fn loom_ascii_3d_byte(value: f32) -> u8 {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn loom_ascii_3d_display(linear: f32) -> u8 {
-    guard(0, || loom_ascii_3d::display_byte(linear))
-}
-
-#[unsafe(no_mangle)]
 extern "C" fn loom_glyph_levels(alpha: *const u8, count: usize, output: *mut u8, length: usize) -> u32 {
     fill(alpha, count, output, length, loom_raster_3d::Glyph::atlas)
 }
@@ -5832,17 +5827,6 @@ extern "C" fn loom_sway_step(
 #[unsafe(no_mangle)]
 extern "C" fn loom_sway_matrix(x: f32, z: f32) -> LoomRigMatrix {
     guard(LoomRigMatrix::default(), || SwayState::matrix(x, z).into())
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn loom_rig_from_to(from: LoomRigVector, to: LoomRigVector) -> LoomRigQuaternion {
-    guard(
-        LoomRigQuaternion {
-            w: 1.0,
-            ..LoomRigQuaternion::default()
-        },
-        || rig_3d::from_to(from, to),
-    )
 }
 
 #[cfg(test)]
@@ -9756,8 +9740,6 @@ control_calls! {
 
 control_calls! {
     fn loom_trackpad_new(edges:ScrollEdges, origin:f64, scale:f64, event:WheelSample) -> LoomBridgeAnswer = FAILED_ANSWER, scroll::trackpad(edges,origin,scale,event);
-    fn loom_trackpad_origin(id:u64) -> f64 = 0., scroll::observe(id, |g| g.origin());
-    fn loom_trackpad_stretched(id:u64) -> bool = false, scroll::observe(id, |g| g.is_stretched());
     fn loom_trackpad_velocity(id:u64) -> f64 = 0., scroll::observe(id, |g| g.release_velocity());
     fn loom_trackpad_receive(id:u64, event:WheelSample, momentum:bool) -> () = (), scroll::receive(id,event,momentum);
     fn loom_trackpad_step(id:u64, edges:ScrollEdges, origin:f64, lift:bool) -> WheelStep = WheelStep::stationary(origin), scroll::step(id,edges,origin,lift).unwrap_or(WheelStep::stationary(origin));
@@ -11902,8 +11884,6 @@ control_calls! {
 
 
 control_calls! {
-    fn loom_scroll_identity(id:u64,instance:usize,node:u32) -> u64 = u64::MAX,
-        crate::with_page_snapshot(id, |page| page.session.instances().get(instance).filter(|item| item.node.0 == node).map(|item| item.identity.0)).flatten().unwrap_or(u64::MAX);
     fn loom_wheel_add(roll:scroll::WheelRoll,distance:f64,now:f64) -> scroll::RollStep = Default::default(), scroll::RollStep::add(roll,distance,now);
     fn loom_wheel_advance(roll:scroll::WheelRoll,view:scroll::Viewport,now:f64,scale:f64) -> scroll::RollStep = Default::default(), scroll::RollStep::advance(roll,view,now,scale);
 }

@@ -41,36 +41,6 @@ class PlainHostLayer: LoomHostLayer {
 
 class Picture {}
 
-func appKitRecording(_ name: String) throws -> Data {
-    let tests = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-    return try Data(contentsOf: tests.appendingPathComponent("Fixtures/\(name).json"))
-}
-
-struct RecordingComparison {
-    private var failures: [String] = []
-    private var comparisons = 0
-
-    mutating func exact(_ label: String, _ actual: Double, _ expected: Double) {
-        comparisons += 1
-        if actual.bitPattern != expected.bitPattern { failures.append("\(label) \(actual) expected \(expected)") }
-    }
-
-    mutating func exact(_ label: String, _ x: Double, _ y: Double, _ expected: [Double]) {
-        exact("\(label) x", x, expected[0])
-        exact("\(label) y", y, expected[1])
-    }
-
-    mutating func flag(_ label: String, _ actual: Bool, _ expected: Bool) {
-        comparisons += 1
-        if actual != expected { failures.append("\(label) \(actual) expected \(expected)") }
-    }
-
-    func report(file: StaticString = #filePath, line: UInt = #line) {
-        XCTAssertGreaterThan(comparisons, 0, file: file, line: line)
-        XCTAssertTrue(failures.isEmpty, "\(failures.count) of \(comparisons) differ, first: \(failures.prefix(10).joined(separator: "\n"))", file: file, line: line)
-    }
-}
-
 class PlainShaper: LoomTextShaper {
     func clusters(of text: String, style: LoomClusterStyle) -> [LoomGlyphCluster] {
         text.utf16.indices.enumerated().map { LoomGlyphCluster(range: NSRange(location: $0.offset, length: 1), advance: 10 + style.kern) }
@@ -207,7 +177,7 @@ final class TestModalContent: LoomDocumentModalContent {
 }
 
 final class TestWindowSystem: LoomWindowSystem {
-    var occluded: Bool?
+    var occluded: Bool?, occlusionReads = 0
     var visibleFrame: CGRect?
     var exclusionResult = true
     var fullScreen: Bool?
@@ -222,7 +192,7 @@ final class TestWindowSystem: LoomWindowSystem {
         (self.occluded, self.visibleFrame, self.open) = (occluded, visibleFrame, open)
     }
 
-    func isOccluded(_: LoomViewWindow) -> Bool? { occluded }
+    func isOccluded(_: LoomViewWindow) -> Bool? { occlusionReads += 1; return occluded }
     func visibleScreenFrame(of _: LoomViewWindow) -> CGRect? { visibleFrame }
     func setCaptureExclusion(_ rect: CGRect?, of _: LoomViewWindow) -> Bool { rects.append(rect); return exclusionResult }
     func isFullScreen(_: LoomViewWindow) -> Bool? { fullScreen }

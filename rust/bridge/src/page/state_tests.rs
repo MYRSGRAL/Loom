@@ -1365,10 +1365,10 @@ impl PointerPage {
     fn open(source: &str) -> Self { Self::with_text(source, 0) }
 
     fn with_text(source: &str, hit: u64) -> Self {
-        Self::at_size(source, hit, [100, 80], 1.)
+        Self::at_size(source, hit, [100, 80], 1., 0)
     }
 
-    fn at_size(source: &str, hit: u64, size: [usize; 2], time: f64) -> Self {
+    fn at_size(source: &str, hit: u64, size: [usize; 2], time: f64, flags: usize) -> Self {
         extern "C" fn measure(hit: u64, kind: u32, request: u64, _: usize) {
             let result = match kind {
                 host::TEXT | host::PICTURE => list(&[int(80), int(24)]),
@@ -1391,7 +1391,7 @@ impl PointerPage {
         let page = open_hosted(Some(&document), 2, Some(&config), host::Asker::new(hit, measure));
         assert_eq!(page.state, crate::DONE, "{source}");
         let [width, height] = size;
-        let surface = list(&[int(width), int(height), num(time), int(1), int(1), int(0), int(0), int(0)]);
+        let surface = list(&[int(width), int(height), num(time), int(1), int(1), int(flags), int(0), int(0)]);
         ask(page.id, &[text("render"), surface, list(&[])]).unwrap();
         let revision = crate::with_page_snapshot(page.id, |snapshot| snapshot.revision).unwrap();
         assert!(super::page_presented(page.id, revision));
@@ -1547,7 +1547,7 @@ fn modal_content_hits_its_transformed_frame() {
         meta presentation = "modal"
         state taps = 0
         ZStack { Rect().frame(width: 40, height: 20).transform(matrix: [0, 1, -1, 0, 100, 0]).onTap { taps = taps + 1 }.id("moved") }.fillWidth().frame(height: 80)
-    "##, 0, [340, 80], 0.0);
+    "##, 0, [340, 80], 0.0, 0);
     let place = motion_tests::rect(page.0, "moved");
     assert_eq!([place.width, place.height], [20.0, 40.0]);
     let center = [place.x + place.width / 2.0, place.y + place.height / 2.0];
@@ -1561,20 +1561,21 @@ fn modal_content_hits_its_transformed_frame() {
 #[test]
 fn modal_content_moves_after_tap() {
     use super::{Input, queries::query};
+    const RENDERS_FRAMES: usize = 4096;
 
     let page = PointerPage::at_size(r##"
         meta presentation = "modal"
         meta width = 300
         state on = false
         ZStack(alignment: .topLeading) { Rect().fill("#ff0000").frame(width: 40, height: 40).offset(x: on ? 100 : 0).id("box") }.fillWidth().frame(height: 100).onTap { withAnimation(1) { on = !on } }.id("area")
-    "##, 0, [300, 100], 0.0);
+    "##, 0, [300, 100], 0.0, RENDERS_FRAMES);
     page.send_at(0, [150.0, 50.0], &[int(1)], 0.0);
     page.send_at(1, [150.0, 50.0], &[vec![0], vec![1]], 0.0);
     let wake = |time| query(page.0, &[Input::Text("frameWake"), Input::Double(time)]).unwrap();
     assert_eq!(wake(0.0).len(), 8);
     let midpoint = 100.0 * loom_motion::Curve::named("easeOut", 1.0, 0.0).progress(0.5);
     for (time, expected) in [(0.0, 0.0), (0.5, midpoint), (1.0, 100.0), (1.0, 100.0)] {
-        let surface = list(&[int(300), int(100), num(time), int(1), int(1), int(0), int(0), int(0)]);
+        let surface = list(&[int(300), int(100), num(time), int(1), int(1), int(RENDERS_FRAMES), int(0), int(0)]);
         ask(page.0, &[text("render"), surface, list(&[])]).unwrap();
         let reply = query(page.0, &[Input::Text("presentation"), Input::Text("box"), Input::Int(0)]).unwrap();
         let offset = f64::from_le_bytes(reply[40..48].try_into().unwrap());
@@ -5056,4 +5057,188 @@ fn a_rejected_press_restores_the_hosted_hit_area() {
     assert!(rejected.is_none());
     let mut guard = handle.lock().unwrap();
     assert!(guard.as_mut().unwrap().page.declines_focus_at(point).unwrap());
+}
+
+#[test]
+fn a_reload_carries_the_slots_written_since_the_page_opened() {
+    let page = motion_tests::test_page("state kept = 10\nstate untouched = 10\nRect().frame(width: kept + untouched, height: 1)");
+    let carried = || ask(page, &[text("stateChanges"), list(&[int(page as usize), int(1)])]).unwrap();
+    assert_eq!(&carried()[16..], &0u32.to_le_bytes());
+    for value in [9, 10] {
+        ask(page, &[text("send"), int(1), list(&[int(0), int(0), int(value)])]).unwrap();
+    }
+    assert_eq!(&carried()[16..], &[1u32, 0].map(u32::to_le_bytes).concat());
+    assert!(crate::free(page));
+}
+
+#[test]
+fn element_updates_send_only_rows_with_new_locals() {
+    use super::Input;
+    let page = motion_tests::test_page(PAGE);
+    let send = |slot, value| ask(page, &[text("send"), int(1), list(&[int(0), int(slot), value])]).unwrap();
+    let elements = |since| super::queries::query(page, &[Input::Text("elements"), since]).unwrap();
+    let since = |packet: &[u8]| Input::Int(i64::from_le_bytes(packet[16..24].try_into().unwrap()));
+    let records = |packet: &[u8]| packet.windows(5).filter(|part| *part == b"first").count();
+    send(0, rows(40));
+    let opened = elements(Input::Null);
+    assert_eq!(records(&opened), 40);
+    send(1, text("b"));
+    let renamed = elements(since(&opened));
+    assert_eq!(records(&renamed), 0);
+    send(0, rows(41));
+    send(1, text("c"));
+    let added = elements(since(&renamed));
+    assert_eq!(records(&added), 1);
+    let fields = [vec![7, 1, 0, 0, 0], text("text")[1..].to_vec(), text("other")].concat();
+    ask(page, &[text("send"), int(1), list(&[int(7), int(0), vec![0], vec![0], list(&[list(&[int(2), int(8), fields, int(8)])])])]).unwrap();
+    let patched = elements(since(&added));
+    assert!(patched.windows(5).any(|part| part == b"other"));
+    assert_eq!(records(&patched), 0);
+    let moved = list(&[int(4), int(0), int(3), int(0)]);
+    ask(page, &[text("send"), int(1), list(&[int(7), int(0), vec![0], vec![0], list(&[moved])])]).unwrap();
+    let reordered = elements(since(&patched));
+    assert_eq!(records(&reordered), 4);
+    assert_eq!(records(&elements(since(&opened))), 40);
+    assert!(crate::free(page));
+}
+
+#[test]
+fn projected_rows_refresh_inherited_style_and_references_to_shared_locals() {
+    use super::Input;
+    let page = motion_tests::test_page(r#"
+        state items = []
+        state ink = "black"
+        state suffix = ""
+        VStack {
+            for row in items key row.id {
+                VStack { Text(row.text) Text(row.text + suffix) }
+            }
+        }.color(ink)
+    "#);
+    let send = |slot, value| ask(page, &[text("send"), int(1), list(&[int(0), int(slot), value])]).unwrap();
+    let elements = |since| super::queries::query(page, &[Input::Text("elements"), since]).unwrap();
+    let since = |packet: &[u8]| Input::Int(i64::from_le_bytes(packet[16..24].try_into().unwrap()));
+    send(0, rows(3));
+    let opened = elements(Input::Null);
+    send(2, text("!"));
+    let changed = elements(since(&opened));
+    assert_eq!(changed.windows(6).filter(|p| *p == b"first!").count(), 3);
+    assert_eq!(changed.windows(5).filter(|p| *p == b"first").count(), 6);
+    send(1, text("green"));
+    let tinted = elements(since(&changed));
+    let full = elements(Input::Null);
+    let colors = |packet: &[u8]| packet.windows(5).filter(|p| *p == b"green").count();
+    assert!(colors(&full) >= 7);
+    assert_eq!(colors(&tinted), colors(&full));
+    assert!(crate::free(page));
+}
+
+#[test]
+fn scrolling_across_a_list_edit_only_sends_records_entering_the_window() {
+    use super::Input;
+    let page = motion_tests::test_page(r#"
+        state rows = []
+        ScrollView { List(spacing: 0) {
+            for row in rows key row.id { ZStack { Rect() }.frame(height: 20) }
+        } }
+    "#);
+    let set = |count| ask(page, &[text("send"), int(1), list(&[int(0), int(0), rows(count)])]).unwrap();
+    let surface = list(&[100, 200, 1, 1, 1, 0, 0, 0].map(int));
+    let options = list(&[vec![1], vec![1], vec![1], int(250), int(16384), int(64), vec![1], list(&[])]);
+    let records = |packet: &[u8]| packet.windows(5).filter(|part| *part == b"first").count();
+    let window = || super::with_page_snapshot(page, |s| {
+        s.session.instances().iter().filter_map(|i| i.row_index).collect::<Vec<_>>()
+    }).unwrap();
+    set(200);
+    ask(page, &[text("render"), surface.clone(), list(&[])]).unwrap();
+    let scroll = super::with_page_snapshot(page, |s| {
+        s.session.instances().iter().find(|i| i.kind == loom_runtime::layout::tree::Kind::Scroll as u8).unwrap().node.0
+    }).unwrap();
+    let mut old = window();
+    let mut packet = super::queries::query(page, &[Input::Text("elements"), Input::Null]).unwrap();
+    assert_eq!(records(&packet), old.len());
+    for (offset, count) in [(100, Some(201)), (180, None), (260, None), (360, Some(202))] {
+        if let Some(n) = count { set(n); }
+        let change = list(&[int(scroll as usize), vec![0], int(0), int(offset), int(0), int(0), int(0), int(0), vec![1], vec![1]]);
+        ask(page, &[text("place"), surface.clone(), options.clone(), list(&[change]), list(&[]), vec![1], int(0), int(0)]).unwrap();
+        let next = window();
+        let revision = i64::from_le_bytes(packet[16..24].try_into().unwrap());
+        packet = super::queries::query(page, &[Input::Text("elements"), Input::Int(revision)]).unwrap();
+        let added = next.iter().filter(|i| !old.contains(i)).count();
+        assert!(added > 0 && added < next.len());
+        assert_eq!(records(&packet), added);
+        old = next;
+    }
+    assert!(crate::free(page));
+}
+
+#[test]
+fn the_host_tree_omits_placement_already_sent_in_the_frame_query() {
+    use super::Input;
+    let page = motion_tests::test_page(PAGE);
+    ask(page, &[text("send"), int(1), list(&[int(0), int(0), rows(40)])]).unwrap();
+    let count = super::with_page_snapshot(page, |s| s.session.instances().len()).unwrap();
+    let tree = |command| super::queries::query(page, &[Input::Text(command), Input::Null]).unwrap();
+    let full = tree("elements");
+    let hosted = tree("hostElements");
+    assert!(count >= 40);
+    assert_eq!(full.len() - hosted.len(), 37 * count);
+    assert_eq!(hosted.windows(5).filter(|p| *p == b"first").count(), 40);
+    assert!(crate::free(page));
+}
+
+#[test]
+fn scrolling_media_keeps_slot_content_and_resets_stale_cursors() {
+    use super::Input;
+    let page = motion_tests::test_page(r#"
+        state dim = false
+        ScrollView {
+            VStack(spacing: 0) {
+                for row in range(20) key row {
+                    Media("photo").frame(width: 16, height: 16).opacity(dim ? 0.5 : 1)
+                }
+            }
+        }
+    "#);
+    let surface = list(&[100, 200, 1, 1, 1, 0, 0, 0].map(int));
+    let options = list(&[vec![1], vec![1], vec![1], int(250), int(16384), int(64), vec![1], list(&[])]);
+    ask(page, &[text("render"), surface.clone(), list(&[])]).unwrap();
+    let scroll = super::with_page_snapshot(page, |s| {
+        s.session.instances().iter().find(|i| i.kind == loom_runtime::layout::tree::Kind::Scroll as u8).unwrap().node.0
+    }).unwrap();
+    let move_to = |y| {
+        let offset = list(&[int(scroll as usize), vec![0], int(0), int(y), int(0), int(0), int(0), int(0), vec![1], vec![1]]);
+        ask(page, &[text("place"), surface.clone(), options.clone(), list(&[offset]), list(&[]), vec![1], int(0), int(0)]).unwrap();
+    };
+    let changes = |cursor| super::queries::query(page, &[Input::Text("mediaUpdates"), Input::List(&[Input::Int(loom_runtime::layout::tree::Kind::Media as i64)]), Input::Int(cursor), Input::Bool(true)]).unwrap();
+    let cursor = |b: &[u8]| i64::from_le_bytes(b[..8].try_into().unwrap());
+    let read = |b: &[u8], i: usize| u32::from_le_bytes(b[i..i+4].try_into().unwrap()) as usize;
+    move_to(0);
+    let before = changes(0);
+    move_to(12);
+    let moved = changes(cursor(&before));
+    let count = read(&moved, 8);
+    assert!(count >= 10);
+    assert_eq!(changes(cursor(&moved)).len(), 16);
+    let full = changes(cursor(&before));
+    assert_eq!(read(&full, 12), u32::MAX as usize);
+    assert_eq!(read(&full, 8), count);
+    let mut at = 16;
+    for i in 0..count {
+        let size = read(&full, at);
+        let pos = 16 + i * 49;
+        assert_eq!(read(&moved, pos), 45);
+        assert_eq!(read(&moved, pos + 4), u32::MAX as usize);
+        assert_eq!(moved[pos+8..pos+17], full[at+8..at+17]);
+        assert_eq!(moved[pos+17..pos+49], full[at+29..at+61]);
+        at += size + 4;
+    }
+    assert_eq!(moved.len(), 16 + count * 49);
+    assert_eq!(at, full.len());
+    ask(page, &[text("send"), int(1), list(&[int(0), int(0), vec![2]])]).unwrap();
+    move_to(18);
+    let dimmed = changes(cursor(&full));
+    assert_eq!(read(&dimmed, 8), count);
+    assert!(read(&dimmed, 16) > 45);
+    assert!(crate::free(page));
 }

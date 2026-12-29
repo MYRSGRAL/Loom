@@ -129,10 +129,10 @@ public final class Images {
     private var session = loom_image_session()
 
     public init(icons: URL?, media: URL?) throws {
-        #if LOOM_PORTABLE && !os(Android)
+        #if LOOM_PORTABLE
         loom_host_page_font_source { name in
-            guard let (size, weight) = Screen.rustResourceOwner?.theme.fonts[String(cString: name)] else { return LoomPageFont() }
-            return LoomPageFont(size: Double(size), weight: Palette.weight(weight))
+            guard let theme = Screen.rustResourceOwner?.theme, case let name = String(cString: name), theme.nativeFonts[name] != nil || theme.fonts[name] != nil, case let face = theme.face(FontSpec(style: name)) else { return LoomPageFont() }
+            return LoomPageFont(size: face.size, weight: face.weight)
         }
         loom_host_page_family_source { weight, isHost in
             let spec = FontSpec(weight: LoomFontWeight(number: weight).name, design: isHost ? FontSpec.designCode(.string("app")) : 0)
@@ -160,7 +160,8 @@ public final class Images {
             Screen.rustResourceOwner?.images.sameContent(String(cString: old), String(cString: new)).map { $0 ? 2 : 1 } ?? 0
         }
         loom_host_page_inline_media { owner, tint, index, count, name, x, y, width, height, hidden in
-            guard let screen = Screen.rustResourceOwner, let element = screen.emojiOwners[Int(truncatingIfNeeded: owner)] else { return }
+            guard let screen = Screen.rustResourceOwner, screen.hostedPage != nil, screen.hostingView?.images != nil, screen.document.uses(.spans),
+                  let element = screen.runtime.projectedElement(instance: owner), element.kind == .text, !element.style.spans.isNull else { return }
             if index == 0 { screen.emojiItems.removeAll(keepingCapacity: true) }
             screen.emojiItems.append((CGRect(x: x, y: y, width: width, height: height), String(cString: name), hidden))
             guard index + 1 == count else { return }

@@ -35,7 +35,8 @@ extern "C" fn mouse(kind: u32, _: f32, _: f32, _: u32, _: u32, _: u32) {
 extern "C" fn scroll(_: f32, _: f32, _: f32, dy: f32, _: bool) {
     got(Scroll(dy));
 }
-extern "C" fn started() {
+extern "C" fn started(touch: bool) {
+    assert!(touch);
     got(Start);
 }
 extern "C" fn lifted() -> bool {
@@ -182,7 +183,6 @@ fn a_finger_turns_the_input_method_of_an_offered_field_off() {
     field::reset();
 }
 
-#[cfg(not(target_os = "linux"))]
 #[test]
 fn a_flick_of_a_finger_glides_once() {
     let _guard = media::tests::exclusive();
@@ -214,7 +214,6 @@ fn a_finger_that_rested_before_it_left_does_not_glide() {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
 #[test]
 fn a_finger_that_catches_a_glide_ends_it() {
     let _guard = media::tests::exclusive();
@@ -231,7 +230,7 @@ fn a_finger_that_catches_a_glide_ends_it() {
 fn a_flick_that_the_screen_carries_on_gets_no_glide_of_gpui() {
     let _guard = media::tests::exclusive();
     let mut screen = Screen::open();
-    LIFT_IS_TAKEN.set(cfg!(not(target_os = "linux")));
+    LIFT_IS_TAKEN.set(true);
     assert_eq!(screen.flick(0).last(), Some(&Lift));
     for _ in 0..600 {
         assert_eq!(screen.frame(), []);

@@ -1,0 +1,220 @@
+use super::{MOMENTUM, SHOWN, STAGING, NEXT, Shown, frame_time, input, page_size, stage, step};
+use gpui::{App, MouseMoveEvent, Pixels, Point, Window};
+use loom_render::presentation::Motion;
+use std::{cell::Cell, rc::Rc, time::{Duration, Instant}};
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Source {
+    Drag,
+    Glide,
+    Wheel,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Change {
+    at: Point<Pixels>,
+    dy: f32,
+    source: Source,
+    last: Instant,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Route {
+    at: Point<Pixels>,
+    started: f64,
+    initial: Option<f64>,
+}
+
+pub(super) fn begin(at: Point<Pixels>, vertical: bool) {
+    ROUTE.set(vertical.then(|| Route {
+        at, started: super::staged_at(),
+        initial: SHOWN.with_borrow(|shown| shown.as_ref()?.scene.indicator_offset()),
+    }));
+}
+
+fn follows(at: Point<Pixels>, band: &stage::ScrollBand) -> bool {
+    ROUTE.get().is_some_and(|route| route.at == at && route.started != super::staged_at()
+        && route.initial != Some(band.origin))
+}
+
+thread_local! {
+    pub(super) static ROUTE: Cell<Option<Route>> = const { Cell::new(None) };
+    pub(super) static HELD: Cell<Option<Change>> = const { Cell::new(None) };
+}
+
+pub(super) fn flush() {
+    let Some(Change { at, dy, source, .. }) = HELD.take() else { return };
+    if dy == 0. { return; }
+    if source == Source::Glide {
+        step(at.x.into(), at.y.into(), 0., dy);
+    } else {
+        input(|h| (h.scroll)(at.x.into(), at.y.into(), 0., dy, true));
+    }
+}
+
+pub(in crate::desktop) fn stationary(event: &MouseMoveEvent, window: &Window) -> bool {
+    event.pressed_button.is_none() && event.modifiers == Default::default()
+        && HELD.get().is_some_and(|change| change.at == event.position)
+        && SHOWN.with_borrow(|s| s.as_ref().is_some_and(|shown| eligible(shown, window)))
+}
+
+fn eligible(shown: &Shown, window: &Window) -> bool {
+    !shown.waits && !shown.private_scene && shown.private_page.is_none() && shown.window == window.window_handle()
+        && shown.viewport == page_size(window) && shown.scale == window.scale_factor()
+}
+
+const REST: Duration = Duration::from_millis(120);
+
+fn send_at_rest(window: &mut Window, cx: &mut App) {
+    window.spawn(cx, async move |cx| {
+        let mut wait = REST;
+        loop {
+            cx.background_executor().timer(wait).await;
+            let Ok(Some(delay)) = cx.update(|window, cx| {
+                super::panes::enter(window);
+                let change = HELD.get().filter(|change| change.source == Source::Wheel)?;
+                let rest = (change.last + REST).saturating_duration_since(cx.background_executor().now());
+                if !rest.is_zero() { return Some(rest); }
+                flush();
+                super::settle(window, cx);
+                None
+            }) else { break };
+            wait = delay;
+        }
+    }).detach();
+}
+
+pub(super) fn shift(at: Point<Pixels>, dx: f32, dy: f32, source: Source, window: &mut Window, cx: &mut App) -> bool {
+    let previous = HELD.get();
+    if dx != 0. || dy == 0. || STAGING.get() || previous.is_some_and(|h| h.at != at || h.source != source)
+        || previous.is_none() && NEXT.with_borrow(Option::is_some)
+    {
+        return false;
+    }
+    let Some(mut shown) = NEXT.with_borrow(Option::clone).or_else(|| SHOWN.with_borrow(Option::clone)).filter(|s| eligible(s, window)) else { return false };
+    let time = frame_time(cx);
+    if previous.is_some() {
+        if shown.scene.shift_by(at, time, f64::from(dy)).is_none() { return false; }
+    } else {
+        let Some(band) = shown.scene.strip(at, 0, |position| Motion::hold(time, position - f64::from(dy))) else { return false };
+        if source != Source::Wheel && !follows(at, &band) || shown.scene.hold(band, time).is_none() { return false; }
+        shown.steps = Some(Rc::new(stage::Steps::new(&shown.scene, shown.scale, cx)));
+    }
+    if source == Source::Wheel && previous.is_none() {
+        send_at_rest(window, cx);
+    }
+    cx.notify(shown.view);
+    HELD.set(Some(Change { at, dy: previous.map_or(dy, |p| p.dy + dy), source, last: cx.background_executor().now() }));
+    NEXT.set(Some(shown));
+    true
+}
+
+pub(in crate::desktop) fn finish() {
+    if let Some(held) = HELD.get() {
+        NEXT.with_borrow_mut(|next| { next.take_if(|s| s.scene.scroll_sample(0).is_some()); });
+        flush();
+        if held.source == Source::Glide {
+            MOMENTUM.take();
+            step(held.at.x.into(), held.at.y.into(), 0., 0.);
+        }
+    }
+}
+
+#[cfg(all(test, feature = "capture"))]
+pub(in crate::desktop) fn move_scene(scene: stage::Scene, at: Point<Pixels>) -> (gpui::TestAppContext, stage::Scene, stage::Scene) {
+    use super::{TEST_TIME, capture_context, forget, install_hooks, screen};
+    use gpui::{AnyWindowHandle, AppContext, PlatformInput, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, point, px, size};
+    extern "C" fn glided(_: f32, _: f32, _: f32, dy: f32) -> bool {
+        scroll(0., 0., 0., dy, true);
+        dy != 0.
+    }
+    thread_local! { static MOVES: Cell<(usize, f32)> = const { Cell::new((0, 0.)) }; }
+    thread_local! { static CALLS: Cell<usize> = const { Cell::new(0) }; }
+    extern "C" fn called() { CALLS.set(CALLS.get() + 1); }
+    extern "C" fn ignored() {}
+    extern "C" fn frame(_: f32, _: f32, _: f32, _: f64) { called(); }
+    extern "C" fn mouse(_: u32, _: f32, _: f32, _: u32, _: u32, _: u32) { called(); }
+    extern "C" fn scroll(_: f32, _: f32, _: f32, dy: f32, _: bool) {
+        called();
+        let (count, delta) = MOVES.get();
+        MOVES.set((count + 1, delta + dy));
+    }
+    extern "C" fn key(_: u32, _: u32, _: u32) { called(); }
+    forget();
+    TEST_TIME.set(Some(0.));
+    install_hooks(frame, mouse, scroll, key);
+    crate::desktop::idle::loom_input_observe(called);
+    let mut cx = capture_context();
+    let handle: AnyWindowHandle = cx.open_headless_window(size(px(360.), px(800.)), screen).unwrap().into();
+    cx.platform().window(handle).unwrap().simulate_scale_factor_change(2.);
+    let shifted = cx.update_window(handle, |_, window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+        SHOWN.with_borrow_mut(|s| s.as_mut().unwrap().scene = scene);
+        MOVES.set((0, 0.));
+        let original = SHOWN.with_borrow(Option::clone);
+        CALLS.set(0);
+        for delta in [ScrollDelta::Pixels(point(px(0.), px(-5.))), ScrollDelta::Lines(point(0., -0.25))] {
+            window.dispatch_event(PlatformInput::Scroll(ScrollEvent { position: at, delta, ..Default::default() }), cx);
+            window.draw(cx).clear(cx);
+            assert_eq!(CALLS.get(), 0, "covered wheel");
+        }
+        assert_eq!(SHOWN.with_borrow(|s| s.as_ref()?.scene.indicator_offset()), Some(899.));
+        flush();
+        flush();
+        assert_eq!(MOVES.get(), (1, -15.));
+        SHOWN.set(original);
+        MOVES.set((0, 0.));
+        begin(at, true);
+        assert!(!shift(at, 0., -5., Source::Drag, window, cx));
+        ROUTE.set(Some(Route { at, started: -1., initial: Some(876.) }));
+        CALLS.set(0);
+        for dy in [-5., -2.5] {
+            let event = ScrollEvent {
+                position: at, source: ScrollSource::Touch, touch_phase: TouchPhase::Moved,
+                delta: ScrollDelta::Pixels(point(px(0.), px(dy))), ..Default::default()
+            };
+            window.dispatch_event(PlatformInput::Scroll(event), cx);
+            let hover = MouseMoveEvent { position: at, pressed_button: None, modifiers: Default::default() };
+            window.dispatch_event(PlatformInput::MouseMove(hover), cx);
+            window.draw(cx).clear(cx);
+            assert_eq!(CALLS.get(), 0, "covered drag and stationary hover");
+        }
+        assert_eq!(MOVES.get(), (0, 0.));
+        assert!(!shift(at, 0., -70., Source::Drag, window, cx));
+        flush();
+        flush();
+        assert_eq!(MOVES.get(), (1, -7.5));
+        SHOWN.with_borrow(|s| s.as_ref().unwrap().scene.clone())
+    }).unwrap();
+    super::STEP.set(Some(glided));
+    MOMENTUM.set(super::Momentum::lifted(false, 0.));
+    MOVES.set((0, 0.));
+    CALLS.set(0);
+    let mut advance = |time: f64, dy: f32, touch_phase| {
+        TEST_TIME.set(Some(time));
+        cx.update_window(handle, |_, window, cx| {
+            let event = ScrollEvent {
+                position: at, source: ScrollSource::Touch, touch_phase,
+                delta: ScrollDelta::Pixels(point(px(0.), px(dy))), ..Default::default()
+            };
+            window.dispatch_event(PlatformInput::Scroll(event), cx);
+            window.draw(cx).clear(cx);
+            SHOWN.with_borrow(|s| s.as_ref().unwrap().clone())
+        }).unwrap()
+    };
+    let first = advance(0.01, -4., TouchPhase::Moved);
+    assert_eq!(CALLS.get(), 0, "first momentum frame");
+    let last = advance(0.02, -3.5, TouchPhase::Moved);
+    assert_eq!(MOVES.get(), (0, 0.));
+    assert_eq!(CALLS.get(), 0, "continuing momentum frame");
+    assert!(Rc::ptr_eq(first.steps.as_ref().unwrap(), last.steps.as_ref().unwrap()));
+    assert!(first.scene.shares_strip(&last.scene));
+    advance(0.03, 0., TouchPhase::Ended);
+    assert_eq!(MOVES.get(), (2, -7.5));
+    crate::desktop::idle::loom_input_observe(ignored);
+    super::STEP.set(None);
+    TEST_TIME.set(None);
+    forget();
+    (cx, shifted, last.scene)
+}

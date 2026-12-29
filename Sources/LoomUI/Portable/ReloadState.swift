@@ -25,7 +25,11 @@ import LoomCore
 
     static func slots(of runtime: LoomRustSession) -> [String: Value] {
         let secrets = runtime.secretSlotNames
-        return runtime.document.state.reduce(into: [:]) { if !secrets.contains($1.name) { $0[$1.name] = runtime.value(of: $1.name) } }
+        let carried = runtime.carriedSlots()
+        return runtime.document.state.reduce(into: [:]) { slots, state in
+            guard !secrets.contains(state.name), carried?.contains(state.name) != false else { return }
+            slots[state.name] = runtime.value(of: state.name)
+        }
     }
 
     public func rowOffset(in runtime: LoomRustSession) -> (scroll: Element, offset: CGFloat)? {

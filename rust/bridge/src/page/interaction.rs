@@ -1646,7 +1646,7 @@ mod tests {
         assert_eq!(answer.state, crate::DONE);
         let bytes = find::<Vec<u8>>(answer.id).unwrap();
         assert!(crate::free(answer.id));
-        let mut data = &bytes[9..];
+        let mut data = &bytes[17..];
         let mut scrolls = Vec::new();
         while !data.is_empty() {
             let instance = count(&mut data);
@@ -1656,6 +1656,7 @@ mod tests {
                 data = &data[12..];
                 continue;
             }
+            data = &data[8..];
             scrolls.push(std::array::from_fn(|_| f64::from_le_bytes(data.split_off(..8).unwrap().try_into().unwrap())));
         }
         scrolls
@@ -2320,6 +2321,45 @@ mod tests {
             assert_eq!(field_state(id).0, left, "{field}");
             assert!(crate::free(id));
         }
+    }
+
+    #[test]
+    fn a_click_in_an_open_search_moves_the_caret_and_its_cross_is_left_to_the_release() {
+        use Input::{Bool, Int, List, Null, Text};
+
+        install_field_host();
+        let surface = [Int(200), Int(100), Int(0), Int(1), Int(1), Int(8), Null, Int(1)];
+        let id = test_page(r#"
+            state query = "cats"
+            state log = ""
+            VStack(spacing: 0) {
+                SearchField("Search", text: $query).id("find").frame(width: 200, height: 30)
+                    .onFocus { log = "\(log)\(focused) \(responder), " }
+                Spacer()
+            }.frame(width: 200, height: 100)
+        "#);
+        let send = |x: i64, event: &[Input<'_>]| hosted_input(id, &surface, x as f64, 15., &[List(event)]).unwrap()[4];
+        let click = |x: i64| {
+            send(x, &[Int(0), Int(x), Int(15), Int(1)]);
+            let flags = send(x, &[Int(16), Null, Int(x), Int(15), Int(1), Bool(false)]);
+            send(x, &[Int(1), Int(x), Int(15), Null, Bool(false)]);
+            flags
+        };
+        let check = |query: &str, log: &str| crate::with_page_snapshot(id, |s| {
+            let text = |at: usize| s.session.values().text(s.session.state()[at]).unwrap();
+            assert_eq!((&*text(0), &*text(1)), (query, log));
+        }).unwrap();
+        assert_eq!(click(100), 8);
+        check("cats", "");
+        assert_eq!(send(0, &[Int(16), Text("find"), Int(0)]) & 1, 1);
+        assert_eq!(click(160), 1);
+        assert_eq!(send(0, &[Int(12), Text("!")]) & 1, 1);
+        check("cats!", "true true, ");
+        assert_eq!(click(183), 0);
+        check("", "true true, ");
+        assert_eq!(send(0, &[Int(12), Text("a")]) & 1, 1);
+        check("a", "true true, ");
+        assert!(crate::free(id));
     }
 
     #[test]

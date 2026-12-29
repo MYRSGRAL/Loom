@@ -715,6 +715,10 @@ impl<'doc> Page<'doc> {
         self.layout.movers.updates.rigid_rows = holds;
     }
 
+    pub fn keep_offset(&mut self, scroll: InstanceId) {
+        self.layout.free_scroll = Some(scroll);
+    }
+
     pub fn set_structural_animation(&mut self, duration: f64) {
         self.layout.structural_animation = duration;
     }
@@ -923,6 +927,7 @@ impl<'doc> Page<'doc> {
         self.layout.frames_only = true;
         let result = self.session.show(&mut self.layout, host, size).and_then(|_| self.follow_added_tokens(host, size));
         self.layout.host_kept.clear();
+        self.layout.free_scroll = None;
         self.layout.frames_only = false;
         self.host_changed |= self.layout.stamp() != laid;
         if let Some((state, held)) = self.interaction.as_mut().zip(held) {
@@ -2980,16 +2985,28 @@ impl<'doc> Page<'doc> {
     }
 
     pub fn transformed_hits_at(&mut self, point: Point, transforms: &[(u32, [f64; 9])]) -> Result<Vec<crate::controls::hit::Hit>> {
+        let mut hits = Vec::new();
+        self.visit_transformed_hits(point, transforms, |hit, _, _| {
+            hits.push(hit);
+            Some(())
+        })?;
+        Ok(hits)
+    }
+
+    pub fn visit_transformed_hits(
+        &mut self,
+        point: Point,
+        transforms: &[(u32, [f64; 9])],
+        mut visit: impl FnMut(crate::controls::hit::Hit, &Session<'doc>, &PageLayout) -> Option<()>,
+    ) -> Result<()> {
+        self.revision()?;
         self.sync_controls()?;
-        let view = &mut self.interaction.as_mut().ok_or(Error::PageFault)?.view;
-        view.with_hit_poses(&self.layout, transforms, |scene| {
-            let mut hits = Vec::new();
-            crate::controls::hit::HitWalk::default().first(&scene.tree, scene.root, point, |hit| {
-                hits.push(hit);
-                false
-            });
-            hits
-        }).ok_or(Error::PageFault)
+        let interaction = self.interaction.as_mut().ok_or(Error::PageFault)?;
+        let stopped = interaction.view.with_hit_poses(&self.layout, transforms, |scene| {
+            interaction.controls.walk.first(&scene.tree, scene.root, point, |hit| visit(hit, &self.session, &self.layout).is_none())
+        }).ok_or(Error::PageFault)?;
+        if stopped.is_some() { return Err(Error::PageFault); }
+        Ok(())
     }
 
     pub fn hit_target(
@@ -4217,7 +4234,8 @@ impl<'doc> Page<'doc> {
         let scene = state.view.scene().ok_or(Error::PageFault)?;
         let control = scene.control_under(point);
         let instances = self.session.instances();
-        if let Some(field) = control.filter(|&id| scene.opens_field(instances, id)) {
+        let is_open_search = |id: u32| focus == Some(id) && instances[id as usize].kind == Kind::SearchField as u8;
+        if let Some(field) = control.filter(|&id| is_open_search(id) || scene.opens_field(instances, id)) {
             return Ok((Some(field), true));
         }
         let is_time = control.is_some_and(|id| instances[id as usize].kind == crate::layout::tree::Kind::TimePicker as u8);
@@ -4304,6 +4322,9 @@ impl<'doc> Page<'doc> {
         let (mut committed, mut takes_press, mut part, mut cell) = (None, None, None, None);
         let was = self.focus();
         if let Typed::Focus(place, press) = input {
+            if let (None, Some(press)) = (place, press) && self.search_clear_press(press.point, surface.grid.factor)?.is_some() {
+                return Ok(Outcome { left: was.is_none(), ..Outcome::default() });
+            }
             let (next, is_under) = self.field_to_focus(place, press)?;
             takes_press = press.map(|_| is_under);
             if let Some(instance) = next.filter(|&instance| is_under && self.is_time(instance)) {

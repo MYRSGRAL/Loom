@@ -47,8 +47,6 @@ LoomBridgeAnswer loom_horizontal_open(bool segments);
 bool loom_horizontal_lookup(uint64_t id, uint64_t phase, uint64_t momentum, bool present);
 LoomTurnStep loom_horizontal_turn(uint64_t id, LoomTurnInput event);
 LoomBridgeAnswer loom_trackpad_new(LoomScrollEdges edges, double origin, double scale, LoomWheelSample event);
-double loom_trackpad_origin(uint64_t id);
-bool loom_trackpad_stretched(uint64_t id);
 double loom_trackpad_velocity(uint64_t id);
 void loom_trackpad_receive(uint64_t id, LoomWheelSample event, bool momentum);
 LoomWheelStep loom_trackpad_step(uint64_t id, LoomScrollEdges edges, double origin, bool lift);
@@ -253,7 +251,6 @@ uint8_t loom_glide_attached(bool rendered, bool live, bool layer, bool issued, b
 typedef struct { double value, remaining; bool active; } LoomLiveFlight;
 LoomLiveFlight loom_scroll_displayed(double old, double residual, double start, double duration, double now);
 double loom_scroll_jump_displacement(double old, double shown, double target, double viewport, double limit, bool replacing, double settled, double scale);
-uint64_t loom_scroll_identity(uint64_t page, size_t instance, uint32_t node);
 intptr_t loom_scroll_instance(uint64_t page, const uint8_t *_Nonnull id, size_t count, bool named);
 typedef struct { double edge; intptr_t scroll; uint64_t identity; double offset; bool sticks_to_bottom, taken; } LoomScrollJump;
 LoomScrollJump loom_scroll_enqueue(uint64_t page, const uint8_t *_Nonnull id, size_t count, uint8_t kind, const uint8_t *_Nonnull anchor, size_t length, double value, bool animated, bool queues);

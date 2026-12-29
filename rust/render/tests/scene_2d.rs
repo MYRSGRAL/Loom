@@ -935,6 +935,43 @@ Physics(bounds: false) {
 }
 
 #[test]
+fn sprites_follow_the_clock_of_their_own_container() {
+    let bytes = compile(
+        r##"
+pixels art(palette: ["r": "#ff0000", "b": "#0000ff"], size: [2,1], data: "rb")
+spritesheet hero(image: "art", frame: 1, clips: ["run": ["frames": [0, 1], "fps": 10]])
+state still = true
+on resume() { still = false }
+VStack {
+    Physics(bounds: false) { Sprite("hero", clip: "run") }.frame(width: 20, height: 20)
+    Physics(bounds: false, timeScale: 0.5) { Sprite("hero", clip: "run") }.frame(width: 20, height: 20)
+    Physics(bounds: false, paused: still) { Sprite("hero", clip: "run") }.frame(width: 20, height: 20)
+    Physics(bounds: false, paused: still) { Sprite("hero", clip: "run").body(.static) }.frame(width: 20, height: 20)
+}
+"##,
+    );
+    let mut s = surface(100., 100.);
+    s.app_active = true;
+    s.renders_frames = true;
+    let mut page = Page::open_bytes(&bytes, Trust::App, &[], &[], s, &mut Host).unwrap();
+    let mut frame = 0;
+    let mut shown = |events: &[Event<'_>], until: i32| {
+        page.step(events, &[], s, &mut Host).unwrap();
+        while frame < until {
+            frame += 1;
+            s.now = f64::from(frame) / 60.;
+            page.step(&[], &[], s, &mut Host).unwrap();
+        }
+        let reply = page.snapshot().unwrap();
+        let scene = reply.display.drawing().unwrap();
+        scene.pixels.iter().map(|p| if p.bgra[2] == 255 { 'r' } else { 'b' }).collect::<String>()
+    };
+    assert_eq!(shown(&[], 9), "brrr");
+    assert_eq!(shown(&[], 15), "rbrr");
+    assert_eq!(shown(&[Event::Handler("resume", &[])], 24), "rrbb");
+}
+
+#[test]
 fn soft_bodies_tell_the_page_when_they_fall_asleep_and_wake() {
     let source = r#"
 on physicsSleep(id) { told = told + ["\(id) sleeps"] }
@@ -1026,6 +1063,33 @@ Physics(gravity: [0, 0], bounds: false) {
             assert_eq!(read, vx, "{runner} after {change}");
         }
     }
+}
+
+#[test]
+fn the_platformer_of_every_container_answers_by_its_name() {
+    let bytes = compile(
+        r#"
+import p2d
+state heights = []
+on read() { heights = map(["one", "two", "three", "nobody"], id => p2d.controller(id)?.y ?? -1) }
+VStack {
+    Physics { Rect().frame(width: 20, height: 20).offset(y: 20).body(.platformer).id("one") }.frame(width: 80, height: 80)
+    Physics { Rect().frame(width: 20, height: 20).body(.static) }.frame(width: 80, height: 40)
+    Physics {
+        Rect().frame(width: 20, height: 20).offset(y: 30).body(.platformer).id("two")
+        Rect().frame(width: 20, height: 20).offset(x: 40, y: 40).body(.platformer).id("three")
+    }.frame(width: 80, height: 80)
+}
+"#,
+    );
+    let s = surface(200., 200.);
+    let mut page = Page::open_bytes(&bytes, Trust::App, &[], &[], s, &mut Host).unwrap();
+    page.step(&[], &[], s, &mut Host).unwrap();
+    let reply = page.step(&[Event::Handler("read", &[])], &[], s, &mut Host).unwrap();
+    let values = reply.session.values();
+    let loom_runtime::model::Value::List(list) = reply.session.state()[0] else { panic!() };
+    let heights: Vec<_> = values.list(list).unwrap().iter().map(|&y| values.double(y).unwrap()).collect();
+    assert_eq!(heights, [30., 40., 50., -1.]);
 }
 
 #[test]
@@ -1675,6 +1739,35 @@ Physics(gravity: [0,0], seed: 1, bounds: false) { Rect().frame(width: 1, height:
     assert_eq!(faded.len(), 1);
     assert_eq!(&faded[0][..3], [0., 0., 1.]);
     assert!(faded[0][3] > 0. && faded[0][3] < 1.);
+}
+
+#[test]
+fn two_of_three_pieces_of_confetti_are_ribbons_and_the_rest_is_round() {
+    use loom_runtime::display::{Effect, Step};
+    let bytes = compile(
+        r#"
+import p2d
+on party() { p2d.burst(100, 100, 300) }
+Physics { Rect().frame(width: 1, height: 1) }.frame(width: 200, height: 200)
+"#,
+    );
+    let s = surface(200., 200.);
+    let mut page = Page::open_bytes(&bytes, Trust::App, &[], &[], s, &mut Host).unwrap();
+    let reply = page.step(&[Event::Handler("party", &[])], &[], s, &mut Host).unwrap();
+    let scene = reply.display.drawing().unwrap();
+    let mut round = 0;
+    let mut long = 0;
+    for pair in scene.commands.windows(2) {
+        let [Step::Group { effect: Effect::Transform(t), .. }, Step::Fill { shell, .. }] = [pair[0].step, pair[1].step] else { continue };
+        if shell.frame.width != 2. { continue }
+        round += usize::from(shell.radii == [1.; 4]);
+        if t.c.hypot(t.d) > t.a.hypot(t.b) {
+            long += 1;
+            assert_eq!(shell.radii, [0.; 4], "a piece longer than wide is a ribbon");
+        }
+    }
+    assert!(long > 60, "{long}");
+    assert!((70..130).contains(&round), "{round}");
 }
 
 #[test]

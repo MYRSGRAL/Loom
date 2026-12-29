@@ -107,6 +107,14 @@ enum ClockKey {
 
 impl ClockKey {
     fn read(values: Values<'_>, value: Value) -> Result<Self> {
+        if matches!(value, Value::List(_) | Value::Record(_)) {
+            let mut remaining = crate::values::STATE_BYTES;
+            values.charge_state(value, &mut remaining, 0)?;
+        }
+        Self::copy(values, value)
+    }
+
+    fn copy(values: Values<'_>, value: Value) -> Result<Self> {
         Ok(match value {
             Value::Null => Self::Null,
             Value::Bool(v) => Self::Bool(v),
@@ -115,11 +123,11 @@ impl ClockKey {
             Value::String(id) => Self::Text(values.string(id)?.into()),
             Value::List(range) => {
                 let items = values.list(range)?;
-                Self::List(items.iter().map(|&item| Self::read(values, item)).collect::<Result<_>>()?)
+                Self::List(items.iter().map(|&item| Self::copy(values, item)).collect::<Result<_>>()?)
             }
             Value::Record(id) => {
                 let (names, fields) = values.record(id)?;
-                let field = |(&name, &field)| Ok((values.string(name)?.into(), Self::read(values, field)?));
+                let field = |(&name, &field)| Ok((values.string(name)?.into(), Self::copy(values, field)?));
                 Self::Record(names.iter().zip(fields).map(field).collect::<Result<_>>()?)
             }
             Value::Spans(_) => Self::Other,
@@ -283,7 +291,14 @@ pub struct Shader {
     mosaic: Option<(Arc<[f32]>, u32)>,
     textures: [Option<ShaderTexture>; 2],
     pub(super) instances: Option<Arc<[ShaderInstance]>>,
+    placed: Option<ShaderPlacement>,
     glyph_atlas: Option<ShaderGlyphAtlas>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShaderPlacement {
+    pub name: Arc<str>,
+    pub count: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -298,6 +313,7 @@ pub struct SceneShader {
     pub columns: u32,
     pub textures: [Option<ShaderTexture>; 2],
     pub instances: Option<Arc<[ShaderInstance]>>,
+    pub placed: Option<ShaderPlacement>,
     pub glyph_atlas: Option<ShaderGlyphAtlas>,
 }
 
@@ -1257,7 +1273,23 @@ impl Shader {
         if is_builtin_instanced && !has_instances {
             return Ok(None);
         }
-        let (passes, blurs, partial_passes) = if fills {
+        let max_items = if trusted { MAX_APP_INSTANCES } else { MAX_INSTANCES };
+        let placed = if has_instances
+            && let Some(Value::String(id)) = fields.find("place")?
+            && let name = fields.values.string(id)?
+            && !name.is_empty()
+        {
+            let count = fields.input("instances")?.double().filter(|count| count.is_finite()).unwrap_or(0.);
+            Some(ShaderPlacement {
+                name: name.into(),
+                count: count.clamp(0., max_items as f64) as usize,
+            })
+        } else {
+            None
+        };
+        let (passes, blurs, partial_passes) = if placed.is_some() {
+            (Vec::new(), Vec::new(), false)
+        } else if fills {
             read_fill_passes(fields, theme, limit, trusted)?
         } else {
             let Some(passes) = super::fill_blur::effect_passes(fields)? else {
@@ -1283,7 +1315,7 @@ impl Shader {
         } else {
             None
         };
-        let raw_textures = if fills {
+        let raw_textures = if fills && placed.is_none() {
             fields.find("textures")?.filter(|&v| v != Value::Null)
         } else {
             None
@@ -1320,10 +1352,8 @@ impl Shader {
                 }
             }
         }
-        let placed = given("place")?;
-        let instances = if fills && has_instances && !placed {
+        let instances = if fills && has_instances && placed.is_none() {
             let raw = fields.find("instances")?.unwrap_or(Value::Null);
-            let max_items = if trusted { MAX_APP_INSTANCES } else { MAX_INSTANCES };
             read_instances(fields.values, raw, max_items)?
         } else {
             None
@@ -1331,13 +1361,13 @@ impl Shader {
         if is_builtin_instanced && instances.is_none() {
             return Ok(None);
         }
-        let mut is_partial = placed;
-        if fills {
+        let mut is_partial = false;
+        if fills && placed.is_none() {
             is_partial |= (has_instances && instances.is_none())
                 || partial_passes
                 || (!passes.is_empty() && BUILTIN_FILLS.contains(&name))
                 || partial_textures;
-        } else if name != "mosaic" {
+        } else if !fills && name != "mosaic" {
             is_partial |= given("textures")?;
         }
         let clamped_limit = if (fills && (BUILTIN_FILLS.contains(&name) || is_builtin_instanced))
@@ -1363,6 +1393,7 @@ impl Shader {
             mosaic,
             textures,
             instances,
+            placed,
             glyph_atlas,
             is_partial,
         }))
@@ -1433,6 +1464,7 @@ impl Shader {
             columns: 0,
             textures: self.textures.clone(),
             instances: self.instances.clone(),
+            placed: self.placed.clone(),
             glyph_atlas: self.glyph_atlas.clone(),
         });
         pen.put(Step::Shader { shell, shader });
@@ -1509,6 +1541,7 @@ impl Shader {
             columns,
             textures: [None, None],
             instances: None,
+            placed: None,
             glyph_atlas: None,
         });
         pen.open(Effect::Shader { shell, shader });
@@ -1538,6 +1571,25 @@ mod tests {
         let capped = scatter_grid(100., 100., 1., 100., true).unwrap();
         assert_eq!(capped, [10., 10., 10., 0.]);
         assert!(scatter_grid(0., 10., 2., 0., true).is_none());
+    }
+
+    #[test]
+    fn nested_clock_keys_follow_the_value_limits() {
+        let constants = Constants::default();
+        let mut arena = Arena::default();
+        let mut key = Value::Int(1);
+        for _ in 0..crate::values::VALUE_DEPTH {
+            key = arena.list(&[key]).unwrap();
+        }
+        assert!(ClockKey::read(Values { constants: &constants, arena: &arena }, key).is_ok());
+        key = arena.list(&[key]).unwrap();
+        assert!(ClockKey::read(Values { constants: &constants, arena: &arena }, key).is_err());
+
+        let mut shared = Value::Int(1);
+        for _ in 0..4 {
+            shared = arena.list(&[shared; 32]).unwrap();
+        }
+        assert!(ClockKey::read(Values { constants: &constants, arena: &arena }, shared).is_err());
     }
 
     #[test]
@@ -1812,8 +1864,38 @@ mod tests {
             ],
             &timing::MotionLimits::TRUSTED,
         ).unwrap();
-        assert!(placed.is_partial);
+        assert!(!placed.is_partial);
         assert!(placed.instances.is_none());
+        assert_eq!(placed.placed, Some(ShaderPlacement { name: "spot".into(), count: 0 }));
+
+        let many = |count: f64, place: &str, limits: &timing::MotionLimits| {
+            read(
+                &[
+                    ("value", Input::Text("halves")),
+                    ("fill", Input::Bool(true)),
+                    ("instances", Input::Double(count)),
+                    ("place", Input::Text(place)),
+                    ("textures", Input::List(&[Input::Record(&[("element", Input::Text("base"))])])),
+                    ("passes", Input::List(&[Input::Record(&[("blur", Input::Double(2.0))])])),
+                ],
+                limits,
+            ).unwrap()
+        };
+        for (count, limits, most) in [
+            (2.9, &timing::MotionLimits::TRUSTED, 2),
+            (-1.0, &timing::MotionLimits::TRUSTED, 0),
+            (f64::NAN, &timing::MotionLimits::TRUSTED, 0),
+            (1e9, &timing::MotionLimits::TRUSTED, MAX_APP_INSTANCES),
+            (1e9, &timing::MotionLimits::UNTRUSTED, MAX_INSTANCES),
+        ] {
+            let shader = many(count, "spot", limits);
+            assert_eq!(shader.placed.unwrap().count, most);
+            assert_eq!(shader.textures, [None, None]);
+            assert!(!shader.is_partial && shader.passes.is_empty() && shader.blurs.is_empty());
+        }
+        let plain = many(2.0, "", &timing::MotionLimits::TRUSTED);
+        assert!(plain.placed.is_none());
+        assert!(plain.textures[0].is_some());
 
         let blurred_quad = read(
             &[
