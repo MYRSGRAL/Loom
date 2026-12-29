@@ -1673,14 +1673,38 @@ fn gradient_covers_the_entire_transformed_stroke() {
         geometry::Affine,
         list::{ColorStop, Gradient, Path, PathStyle::Stroke},
     };
-    let stops = [ColorStop { at: 0., color: 0xff0000ff }, ColorStop { at: 1., color: 0x0000ffff }];
+    let stops = [
+        ColorStop {
+            at: 0.,
+            color: 0xff0000ff,
+        },
+        ColorStop {
+            at: 1.,
+            color: 0x0000ffff,
+        },
+    ];
     let path = Path {
         verbs: TableRange { start: 0, count: 2 },
         coordinates: TableRange { start: 0, count: 6 },
-        transform: Affine { a: 4., d: 4., tx: -36., ty: -8., ..Affine::IDENTITY },
-        style: Stroke { width: 6., miter: 1., cap: 0, join: 0, dash: TableRange { start: 0, count: 0 } },
+        transform: Affine {
+            a: 4.,
+            d: 4.,
+            tx: -36.,
+            ty: -8.,
+            ..Affine::IDENTITY
+        },
+        style: Stroke {
+            width: 6.,
+            miter: 1.,
+            cap: 0,
+            join: 0,
+            dash: TableRange { start: 0, count: 0 },
+        },
         color: 0xff0000ff,
-        gradient: Some(Gradient { angle: 180., stops: TableRange { start: 0, count: 2 } }),
+        gradient: Some(Gradient {
+            angle: 180.,
+            stops: TableRange { start: 0, count: 2 },
+        }),
     };
     let list = DisplayList {
         commands: &[Command::Path(0)],
@@ -1697,12 +1721,31 @@ fn gradient_covers_the_entire_transformed_stroke() {
 #[test]
 fn gradient_on_a_quadratic_after_close_starts_at_the_subpath_origin() {
     use loom_render::list::{ColorStop, PathStyle::Fill};
-    let stops = [ColorStop { at: 0., color: 0xff0000ff }, ColorStop { at: 1., color: 0x0000ffff }];
+    let stops = [
+        ColorStop {
+            at: 0.,
+            color: 0xff0000ff,
+        },
+        ColorStop {
+            at: 1.,
+            color: 0x0000ffff,
+        },
+    ];
     let render = |verbs: &[u8], points: &[f32]| {
-        drawn_with(Fill { even_odd: false }, verbs, points, 2., Some((180., &stops))).unwrap()
+        drawn_with(
+            Fill { even_odd: false },
+            verbs,
+            points,
+            2.,
+            Some((180., &stops)),
+        )
+        .unwrap()
     };
     let implicit = render(&[0, 1, 4, 2, 4], &[0., 6., 0., 0., 4., 0., 8., 6.]);
-    let explicit = render(&[0, 1, 4, 0, 2, 4], &[0., 6., 0., 0., 0., 6., 4., 0., 8., 6.]);
+    let explicit = render(
+        &[0, 1, 4, 0, 2, 4],
+        &[0., 6., 0., 0., 0., 6., 4., 0., 8., 6.],
+    );
     assert!(explicit.bgra().iter().any(|&v| v != 0));
     assert_eq!(implicit.bgra(), explicit.bgra());
 }

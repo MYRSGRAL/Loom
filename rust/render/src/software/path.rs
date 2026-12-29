@@ -90,7 +90,9 @@ impl Painter<'_> {
                 layer.draw_path(&elements, device, fill, even_odd, stroke, &pen, 0.0..1.0, &lengths)?;
                 let stops = gradient.stops.slice(self.list.stops).ok_or(Error::Index)?;
                 let stroke_half = if is_fill { 0. } else { pen.width * zoom / 2. };
-                let Some(mut shown) = self.gradient(&layer, bounds, gradient.angle, stops, stroke_half)? else {
+                let Some(mut shown) =
+                    self.gradient(&layer, bounds, gradient.angle, stops, stroke_half)?
+                else {
                     return Ok(());
                 };
                 shown.keep_alpha(&layer)?;
@@ -199,7 +201,10 @@ impl Painter<'_> {
         // A whole-pixel box around the path, so the gradient adds no soft edge of its own.
         let area = target.area();
         let (l, t) = (area.columns.start as f64, area.rows.start as f64);
-        let (w, h) = ((area.columns.end - area.columns.start) as f64, (area.rows.end - area.rows.start) as f64);
+        let (w, h) = (
+            (area.columns.end - area.columns.start) as f64,
+            (area.rows.end - area.rows.start) as f64,
+        );
         let at = |v: f64| [(left + right) / 2. + sin * (v - 0.5) * length, (top + bottom) / 2. - cos * (v - 0.5) * length];
         let (start, end) = if flat { ([l, t], [l + 1., t]) } else { (at(f64::from(first.at)), at(f64::from(last.at))) };
         let (dx, dy) = (end[0] - start[0], end[1] - start[1]);
