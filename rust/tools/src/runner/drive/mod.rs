@@ -396,7 +396,9 @@ pub(super) fn inspected_rows(
         let active = screen.viewport.active(i);
         if !found && active && !place.closed {
             let name = string(screen, i, PropKey::Id);
-            found = query.element == Some(&*name) || query.element == Some(&*place.path);
+            found = query
+                .element
+                .is_some_and(|id| id == place.path || loom_strings::equal(id, &name));
             place.selected = found
         }
         let shown = active && place.selected && !place.closed && !is_transparent(kind);

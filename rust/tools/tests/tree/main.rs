@@ -26,6 +26,33 @@ fn every_answer_is_the_one_of_swift() {
 }
 
 #[test]
+fn element_selects_the_first_canonically_equal_id() {
+    let folder = std::env::temp_dir().join(format!("loom-tree-id-{}", std::process::id()));
+    fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("page.loom");
+    fs::write(
+        &file,
+        "VStack { Text(\"first\").id(\"Cafe\u{301}\")\nText(\"second\").id(\"Café\") }",
+    )
+    .unwrap();
+    let inspect = |element: &str| {
+        let args = [file.to_str().unwrap(), "--element", element, "--json"].map(str::to_owned);
+        tree(&args, Fonts::Fixed)
+    };
+    let first = inspect("@0.0").unwrap();
+    let second = inspect("@0.1").unwrap();
+    let composed = inspect("Café");
+    let decomposed = inspect("Cafe\u{301}");
+    let missing = inspect("Cafe");
+    fs::remove_dir_all(folder).unwrap();
+
+    assert_ne!(first, second);
+    assert_eq!(composed.unwrap(), first);
+    assert_eq!(decomposed.unwrap(), first);
+    assert_eq!(missing.unwrap_err(), "No element Cafe within the budget");
+}
+
+#[test]
 fn a_question_about_a_loop_returns_only_its_first_element() {
     let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/tree/inks.loom");
     let mut words = vec![
