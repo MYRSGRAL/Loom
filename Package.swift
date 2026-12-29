@@ -13,7 +13,7 @@ let portableOnly = ProcessInfo.processInfo.environment["LOOM_PORTABLE"] == "1"
 #else
 let portableOnly = true
 #endif
-let omitSwiftEngine = !onAndroid && !demoOnAndroid && (!portableOnly || Context.environment["LOOM_NO_SWIFT_ENGINE"] == "1")
+let omitSwiftEngine = !onAndroid && !demoOnAndroid
 let engineSettings: [SwiftSetting] = omitSwiftEngine ? [.define("LOOM_NO_SWIFT_ENGINE")] : []
 let programRust = Context.packageDirectory + "/../../rust/app"
 let rustLibrary = Context.environment["LOOM_RUST_LIBRARY"] ?? (FileManager.default.fileExists(atPath: programRust + "/Cargo.toml") ? programRust + "/build" : Context.packageDirectory + "/rust/target/release")
@@ -58,11 +58,9 @@ package.targets = [
         .target(name: "LoomAtomic"),
         .target(name: "LoomGame", dependencies: ["CLoomBridge", "LoomBridge", "LoomSIMD"]),
         .target(name: "LoomTiledImport", dependencies: ["CLoomBridge", "LoomBridge", "LoomGame", "LoomWireBytes"]),
-        .target(name: "LoomAsepriteImport", dependencies: ["CLoomBridge", "LoomBridge", "LoomGame"]),
-        .testTarget(name: "LoomAsepriteImportTests", dependencies: ["LoomAsepriteImport", "LoomGame", "LoomCore", "LoomCompiler"]),
         .target(name: "LoomCore", dependencies: ["CLoomBridge", "LoomBridge", "LoomCoreAnimation", "LoomGeometry", "LoomSIMD", "LoomGame", "LoomWireBytes"],
                 swiftSettings: engineSettings + (portableOnly ? [.define("LOOM_PORTABLE")] : [])),
-        .target(name: "LoomCompiler", dependencies: ["LoomGeometry", "LoomCore", "LoomGame", "LoomTiledImport", "LoomAsepriteImport", "LoomBridge"],
+        .target(name: "LoomCompiler", dependencies: ["LoomGeometry", "LoomCore", "LoomGame", "LoomTiledImport", "LoomBridge"],
                 resources: [.copy("Docs")],
                 swiftSettings: onAndroid ? [.define("LOOM_WITHOUT_METAL")] : []),
         .executableTarget(name: "loom-plans", dependencies: ["CLoomBridge", "LoomBridge"],
@@ -127,7 +125,7 @@ package.targets = [
         .testTarget(name: "LoomNavigationTests", dependencies: ["LoomNavigation", "LoomGeometry"]),
         .testTarget(name: "LoomLanguageServerTests", dependencies: ["LoomLanguageServer", "LoomWireBytes"]),
         .testTarget(name: "LoomToolsPortableTests", dependencies: ["LoomTools", "LoomCore", "LoomCompiler", "LoomUI", "LoomNavigation"]),
-        .testTarget(name: "LoomUIPortableTests", dependencies: ["LoomUI", "LoomCore", "LoomCompiler", "LoomNavigation", "LoomSpelling", "LoomTools"]),
+        .testTarget(name: "LoomUIPortableTests", dependencies: ["CLoomBridge", "LoomUI", "LoomCore", "LoomCompiler", "LoomNavigation", "LoomSpelling", "LoomTools"]),
         .testTarget(name: "LoomUITests", dependencies: ["LoomCoreAnimation", "LoomCoreAnimationCA", "LoomCore", "LoomCompiler", "LoomUI", "LoomNavigation", "LoomTools", "LoomWireBytes"]),
 ]
 
@@ -144,7 +142,7 @@ if portableOnly {
     let platformTargets = Set(["LoomAssetWire", "LoomAssetCore", "LoomAssetClient", "Loom3DPhysics"]).union(onAndroid ? [] : ["LoomBenchSupport"])
     #endif
     let toolCounters: [Target.Dependency] = platformTargets.contains("LoomBenchSupport") ? ["LoomBenchSupport"] : []
-    let portableTargets = platformTargets.union(["LoomDeformables", "LoomPortableSIMD", "LoomSIMD", "LoomGeometry", "LoomCoreAnimation", "LoomGame", "LoomGameTests", "LoomWireBytes", "LoomSpelling", "LoomSpellingTests", "CLoomBridge", "LoomRustLibrary", "LoomBridge", "LoomBridgeTests", "LoomAudioPayload", "LoomAudioPayloadTests", "LoomModelPayload", "LoomGLTF", "LoomGLTFTests", "LoomTiledImport", "LoomAsepriteImport", "LoomAsepriteImportTests", "LoomCore", "LoomCompiler", "LoomBenchScenes", "loom-plans", "LoomPlans", "LoomLayoutPlans"])
+    let portableTargets = platformTargets.union(["LoomDeformables", "LoomPortableSIMD", "LoomSIMD", "LoomGeometry", "LoomCoreAnimation", "LoomGame", "LoomGameTests", "LoomWireBytes", "LoomSpelling", "LoomSpellingTests", "CLoomBridge", "LoomRustLibrary", "LoomBridge", "LoomBridgeTests", "LoomAudioPayload", "LoomAudioPayloadTests", "LoomModelPayload", "LoomGLTF", "LoomGLTFTests", "LoomTiledImport", "LoomCore", "LoomCompiler", "LoomBenchScenes", "loom-plans", "LoomPlans", "LoomLayoutPlans"])
 package.targets = package.targets.filter { portableTargets.contains($0.name) || $0.name == "LoomUIPortableTests" || $0.name == "LoomToolsPortableTests" || $0.name == "LoomLanguageServer" || $0.name == "LoomLanguageServerTests" || $0.name == "LoomNavigationTests" || $0.name == "Loom3DPortableTests" }
     package.targets.first { $0.name == "LoomNavigationTests" }?.swiftSettings = [.define("LOOM_PORTABLE")]
     package.targets.first { $0.name == "LoomUIPortableTests" }?.swiftSettings = [.define("LOOM_PORTABLE")]

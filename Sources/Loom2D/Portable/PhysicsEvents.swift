@@ -83,7 +83,7 @@ extension LoomPhysicsSimulation {
             var impulses = world.jointImpulses(breakable.flatMap { records[$0].joints })[...]
             for i in breakable {
                 let record = records[i]
-                let impulse = impulses.prefix(record.joints.count).max() ?? record.coupling?.impulse ?? 0
+                let impulse = impulses.prefix(record.joints.count).max() ?? record.impulse
                 impulses.removeFirst(record.joints.count)
                 if impulse >= record.breakImpulse {
                     append("physicsBreak", [.string(eventID(record.owner)), .string("joint"), .double(Double(impulse))])
@@ -107,7 +107,7 @@ extension LoomPhysicsSimulation {
     }
 
     func stepControllers(_ h: Float) {
-        let held = P2Controller.input(held: game.heldKeys)
+        let held = game.heldInput
         for i in game.controllers.indices where world.isValid(game.controllers[i].body) {
             game.controllers[i].step(h, held: held, in: world)
             let c = game.controllers[i]

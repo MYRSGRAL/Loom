@@ -280,7 +280,7 @@ final class CompilerSymbolScanTests: XCTestCase {
         let symbols = DocumentSymbols.scan(source)
         let text = source as NSString
         func visible(at offset: Int) -> [String] {
-            symbols.localsInScope(at: offset).map { symbols.localDoc($0).signature }
+            symbols.localsInScope(at: offset).map(\.signature)
         }
         let expressionEnd = NSMaxRange(text.range(of: "inExpression)"))
         XCTAssertEqual(visible(at: expressionEnd), ["let width: int", "let height"])
@@ -574,9 +574,11 @@ final class CompilerSymbolScanTests: XCTestCase {
     }
 
     private func assertFresh(_ updated: CompletionTokenSnapshot, _ source: String) {
-        let fresh = DocumentSymbols.scan(source).tokens
-        XCTAssertEqual(updated.tokens.count, fresh.count, source)
-        for (token, expected) in zip(updated.tokens, fresh) {
+        var lexer = Lexer(source)
+        let fresh = (try? lexer.tokens()) ?? LoomSyntax.lexerPartial(source)
+        let tokens = updated.tokens
+        XCTAssertEqual(tokens.count, fresh.count, source)
+        for (token, expected) in zip(tokens, fresh) {
             XCTAssertEqual(token.kind, expected.kind, source)
             XCTAssertEqual(token.loc.offset, expected.loc.offset, source)
             XCTAssertEqual(token.loc.line, expected.loc.line, source)

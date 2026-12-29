@@ -55,7 +55,7 @@ private final class HostWebHistoryItem: PlatformWebHistoryItem {
 
 public final class HostWebPage: LinuxWebPage {
     private static let step = 40.0
-    private static let steps: [String: LinuxWebStage] = ["started": .started, "redirected": .redirected, "committed": .committed, "finished": .finished]
+    private static let steps: [LinuxWebStage?] = [.started, .redirected, .committed, .finished, nil]
 
     public private(set) var picture: UInt32?
     public private(set) var cursor: UInt32 = 0
@@ -77,6 +77,7 @@ public final class HostWebPage: LinuxWebPage {
     private var offering = false
     private var ending = false
     private var ended = false
+    private var awaitingNavigationStart = false
     private var loadAttempt: UInt64 = 0
     private let pasteText: () -> String
     private let releaseFocus: (UInt32) -> Void
@@ -106,9 +107,9 @@ public final class HostWebPage: LinuxWebPage {
         guard let pane, case let width = pane.bounds.width, width > 0 else { return }
         let next = (width: Int(area.width.rounded()), height: Int(area.height.rounded()), scale: Double(area.width / width), isDark: pane.isDark)
         guard place.map({ $0 != next }) ?? true, next.width > 0, next.height > 0 else { return }
+        guard send("size", ["width": next.width, "height": next.height, "scale": next.scale, "dark": next.isDark]) else { return }
         place = next
         scale = next.scale
-        send("size", ["width": next.width, "height": next.height, "scale": next.scale, "dark": next.isDark])
     }
 
     public func hide() {
@@ -148,9 +149,17 @@ public final class HostWebPage: LinuxWebPage {
         case "message" where keys.hears(values["body"] as? String ?? ""): break
         case "crashed": end()
         default:
-            if event == "started" { ended = false }
+            if event == "started" {
+                ended = false
+                awaitingNavigationStart = false
+            }
+            if awaitingNavigationStart, event == "progress" { return }
             if event == "history" { change(history: values) }
-            self.event(event, values).map { client?.receive($0) }
+            if pane == nil || pane?.page === self {
+                self.event(event, values).map { client?.receive($0) }
+            } else if let question = values["question"] as? Int {
+                send("answer", ["question": question, "value": false])
+            }
         }
     }
 
@@ -304,8 +313,17 @@ public final class HostWebPage: LinuxWebPage {
 
     public func load(_ url: URL, prefersCache: Bool) { load(PlatformWebRequest(url, prefersCache: prefersCache)) }
 
-    public func load(_ request: PlatformWebRequest) {
+    private func prepareNavigation() {
+        awaitingNavigationStart = true
+        if field != nil || !composed.isEmpty {
+            field = nil
+            compose("")
+        }
         dismissOptions()
+    }
+
+    public func load(_ request: PlatformWebRequest) {
+        prepareNavigation()
         loadAttempt &+= 1
         if !send("load", ["url": request.url.absoluteString, "cached": request.prefersCache, "referrer": request.referrer ?? ""]) {
             HostMainQueue.async { [weak self, loadAttempt] in
@@ -316,9 +334,9 @@ public final class HostWebPage: LinuxWebPage {
         }
     }
 
-    public func reload() { dismissOptions(); send("reload") }
+    public func reload() { prepareNavigation(); send("reload") }
     public func stop() { send("stop") }
-    public func go(to item: PlatformWebHistoryItem) { if let item = item as? HostWebHistoryItem { dismissOptions(); send("go", ["item": item.number]) } }
+    public func go(to item: PlatformWebHistoryItem) { if let item = item as? HostWebHistoryItem { prepareNavigation(); send("go", ["item": item.number]) } }
     public func run(_ script: String, completion: @escaping (Any?) -> Void) { ask("run", ["script": script]) { completion((try? $0.get()) ?? nil) } }
 
     public func call(_ function: String, arguments: [String: Any], isolated: Bool, completion: @escaping (Result<Any?, PlatformWebScriptError>) -> Void) {
@@ -369,7 +387,7 @@ public final class HostWebPage: LinuxWebPage {
 
     private func event(_ name: String, _ values: [String: Any]) -> LinuxWebEvent? {
         let text = values["text"] as? String ?? "", address = values["url"] as? String ?? ""
-        if let step = Self.steps[name] { return .load(step) }
+        if let step = Self.steps[Int(loom_webkit_stage(name))] { return .load(step) }
         switch name {
         case "address": return .address(address)
         case "decide": return .navigation(LinuxWebNavigation(url: address, isLink: values["link"] as? Bool ?? false, isNewWindow: values["window"] as? Bool ?? false), reply(values) { $0 })

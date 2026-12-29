@@ -1,7 +1,6 @@
 #![deny(unsafe_code)]
 
 mod ascii_3d;
-mod aseprite;
 mod asset_values;
 mod audio;
 mod border;
@@ -37,8 +36,10 @@ mod raster;
 mod regex;
 mod signatures;
 mod split;
+mod step_slider;
 mod shader;
 mod spelling;
+mod text_morph;
 mod text_tools;
 mod wire_bytes;
 mod svg;
@@ -153,6 +154,13 @@ pub fn find<T: Any + Send + Sync>(id: u64) -> Option<Arc<T>> {
 pub(crate) fn with<T: Any, R>(id: u64, work: impl FnOnce(&T) -> R) -> Option<R> {
     let kept = KEPT.read().unwrap_or_else(PoisonError::into_inner);
     kept.get(&id)?.downcast_ref().map(work)
+}
+
+pub(crate) fn with_pair<A: Any, B: Any, R>(a: u64, b: u64, work: impl FnOnce(&A, &B) -> R) -> Option<R> {
+    let kept = KEPT.read().unwrap_or_else(PoisonError::into_inner);
+    let first = kept.get(&a)?.downcast_ref()?;
+    let second = kept.get(&b)?.downcast_ref()?;
+    Some(work(first, second))
 }
 
 fn read(bytes: &[u8], buffer: &mut [u8]) -> bool {
