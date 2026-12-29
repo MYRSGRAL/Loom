@@ -1,6 +1,6 @@
 #![allow(unsafe_code)]
 
-use crate::audio::{self, LoomAudioBounds, LoomAudioHeader, LoomAudioProbe, LoomAudioResult};
+use crate::audio::{self, LoomAudioBounds, LoomAudioResult};
 use crate::mac_display::fits::{self, BitmapInfo, Placement};
 use crate::mixer::{self, LoomMixerPlacement, LoomMixerPoint, LoomMusicDecks};
 use crate::terrain_particles as scene;
@@ -502,60 +502,6 @@ extern "C" fn loom_wire_sha256_hmac(
         (output, length),
         |key, bytes, output| wire_bytes::write_digest(output, || sha256::hmac(key, bytes)),
     )
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn loom_audio_probe(input: *const u8, length: usize) -> LoomAudioProbe {
-    guard(LoomAudioProbe::FAILED, || {
-        lend(input, length, |bytes| {
-            bytes.map_or(LoomAudioProbe::FAILED, LoomAudioProbe::read)
-        })
-    })
-}
-
-#[unsafe(no_mangle)]
-pub(super) extern "C" fn loom_audio_payload_header(
-    magic: u32,
-    format: u32,
-    rate: u32,
-    frames: u32,
-    length: usize,
-    limits: LoomAudioBounds,
-) -> LoomAudioHeader {
-    guard(LoomAudioHeader::FAILED, || {
-        let words = [magic, format, rate, frames].map(u32::to_le_bytes);
-        LoomAudioHeader::read(words.as_flattened(), length, limits)
-    })
-}
-
-#[unsafe(no_mangle)]
-pub(super) extern "C" fn loom_audio_validate(
-    samples: *const f32,
-    count: usize,
-    rate: i64,
-    channels: i64,
-    frames: i64,
-    max_seconds: f64,
-    max_payload_bytes: i64,
-    min_sample_rate: i64,
-    max_sample_rate: i64,
-    max_channels: i64,
-) -> u32 {
-    guard(audio::BAD_FORMAT, || {
-        let limits = loom_audio_payload::Limits {
-            max_seconds,
-            max_payload_bytes,
-            min_sample_rate,
-            max_sample_rate,
-            max_channels,
-            ..loom_audio_payload::Limits::STANDARD
-        };
-        lend(samples, count, |input| {
-            input.map_or(audio::BAD_FORMAT, |values| {
-                audio::validate(values, rate, channels, frames, limits)
-            })
-        })
-    })
 }
 
 #[unsafe(no_mangle)]

@@ -1,4 +1,4 @@
-use loom_audio_payload::{Error, Limits, Pcm, PcmHeader, decode_wave};
+use loom_audio_payload::{Error, Limits, Pcm, decode_wave};
 
 const GOLDEN: [u8; 32] = [
     0x54, 0x47, 0x41, 0x31, 1, 0, 2, 0, 0x40, 0x1f, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0x80, 0, 0, 0x80,
@@ -78,82 +78,6 @@ fn pcm_preserves_error_order_and_budget_edges() {
             refuse(&bytes, Limits::STANDARD, Error::BadSamples);
         }
     }
-}
-
-#[test]
-fn pcm_header_uses_the_encoded_length_without_reading_samples() {
-    let limits = Limits {
-        max_seconds: 2.0 / 8000.0,
-        max_payload_bytes: 32,
-        ..Limits::UNTRUSTED
-    };
-    let expected = PcmHeader {
-        rate: 8000,
-        channels: 2,
-        frames: 2,
-    };
-    let pcm = Pcm::parse(&GOLDEN, limits).unwrap();
-    assert_eq!(
-        (pcm.sample_rate(), pcm.channels(), pcm.frames()),
-        (expected.rate, expected.channels, expected.frames)
-    );
-    let prefix = &GOLDEN[..16];
-    assert_eq!(PcmHeader::parse(prefix, GOLDEN.len(), limits), Ok(expected));
-    for len in 0..16 {
-        assert_eq!(
-            PcmHeader::parse(&prefix[..len], GOLDEN.len(), limits),
-            Err(Error::Truncated)
-        );
-    }
-    for (len, error) in [
-        (15, Error::Truncated),
-        (31, Error::Truncated),
-        (33, Error::TrailingBytes),
-        (usize::MAX, Error::TrailingBytes),
-    ] {
-        assert_eq!(PcmHeader::parse(prefix, len, limits), Err(error));
-    }
-    let mut invalid_samples = GOLDEN;
-    invalid_samples[16..20].copy_from_slice(&f32::NAN.to_le_bytes());
-    assert_eq!(
-        PcmHeader::parse(&invalid_samples, invalid_samples.len(), limits),
-        Ok(expected)
-    );
-    assert_eq!(
-        Pcm::parse(&invalid_samples, limits).unwrap_err(),
-        Error::BadSamples
-    );
-}
-
-#[test]
-fn pcm_header_matches_pcm_error_precedence() {
-    let limits = Limits {
-        max_payload_bytes: 31,
-        ..Limits::UNTRUSTED
-    };
-    let refuse = |bytes: &[u8], expected| {
-        let prefix = &bytes[..bytes.len().min(16)];
-        assert_eq!(PcmHeader::parse(prefix, bytes.len(), limits), Err(expected));
-        assert_eq!(Pcm::parse(bytes, limits).unwrap_err(), expected);
-    };
-    let mut invalid = GOLDEN;
-    invalid[0] = 0;
-    invalid[4] = 0;
-    invalid[7] = 1;
-    assert_eq!(
-        PcmHeader::parse(&invalid, 15, limits),
-        Err(Error::Truncated)
-    );
-    refuse(&invalid[..15], Error::Truncated);
-    for (index, error) in [
-        (0, Error::BadMagic),
-        (4, Error::UnsupportedVersion),
-        (7, Error::BadFormat),
-    ] {
-        refuse(&invalid[..31], error);
-        invalid[index] = GOLDEN[index];
-    }
-    refuse(&invalid[..31], Error::LimitExceeded);
 }
 
 fn chunk(id: &[u8; 4], body: &[u8]) -> Vec<u8> {

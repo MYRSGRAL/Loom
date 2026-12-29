@@ -69,12 +69,10 @@ impl Limits {
         ..Self::STANDARD
     };
 
-    #[inline]
     pub fn max_frames(self, rate: i64) -> i64 {
         ((self.max_seconds * rate as f64) as i64).max(0)
     }
 
-    #[inline]
     fn allows_format(&self, rate: i64, channels: usize) -> bool {
         rate > 0
             && rate >= self.min_sample_rate
@@ -83,7 +81,6 @@ impl Limits {
             && i64::try_from(channels).is_ok_and(|c| c <= self.max_channels)
     }
 
-    #[inline]
     fn payload_size(&self, rate: i64, channels: usize, frames: usize) -> Result<usize, Error> {
         let max_frames = self.max_frames(rate);
         let length = frames
@@ -128,33 +125,25 @@ impl Payload {
         &self.samples[start..start + frames]
     }
 
-    pub fn validate(&self, limits: Limits) -> Result<(), Error> {
-        Self::validate_samples(self.rate, self.channels, self.frames, &self.samples, limits)
-    }
-
-    #[inline]
-    pub fn validate_samples(
-        rate: i64,
-        channels: i64,
-        frames: i64,
-        samples: &[f32],
-        limits: Limits,
-    ) -> Result<(), Error> {
-        let frames = usize::try_from(frames).map_err(|_| Error::BadFormat)?;
-        let channels = usize::try_from(channels).map_err(|_| Error::BadFormat)?;
-        if !limits.allows_format(rate, channels)
+    fn validate_layout(&self, limits: Limits) -> Result<(), Error> {
+        let frames = usize::try_from(self.frames).map_err(|_| Error::BadFormat)?;
+        let channels = usize::try_from(self.channels).map_err(|_| Error::BadFormat)?;
+        if !limits.allows_format(self.rate, channels)
             || frames == 0
-            || frames.checked_mul(channels) != Some(samples.len())
+            || frames.checked_mul(channels) != Some(self.samples.len())
         {
             return Err(Error::BadFormat);
         }
-        limits.payload_size(rate, channels, frames)?;
-        let over_limit = |x: &f32| x.to_bits() & 0x7fff_ffff > 4.0f32.to_bits();
-        let (groups, tail) = samples.as_chunks::<4>();
-        if groups
+        limits.payload_size(self.rate, channels, frames)?;
+        Ok(())
+    }
+
+    pub fn validate(&self, limits: Limits) -> Result<(), Error> {
+        self.validate_layout(limits)?;
+        if self
+            .samples
             .iter()
-            .any(|group| group.iter().fold(false, |bad, x| bad | over_limit(x)))
-            || tail.iter().any(over_limit)
+            .any(|x| x.to_bits() & 0x7fff_ffff > 4.0f32.to_bits())
         {
             return Err(Error::BadSamples);
         }
@@ -182,20 +171,17 @@ impl Payload {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PcmHeader {
-    pub rate: u32,
-    pub channels: u8,
-    pub frames: u32,
+#[derive(Debug)]
+pub struct Pcm<'a> {
+    rate: u32,
+    channels: u8,
+    frames: u32,
+    samples: &'a [u8],
 }
 
-impl PcmHeader {
-    #[inline]
-    pub fn parse(prefix: &[u8], encoded_len: usize, limits: Limits) -> Result<Self, Error> {
-        if encoded_len < 16 {
-            return Err(Error::Truncated);
-        }
-        let header = prefix.first_chunk::<16>().ok_or(Error::Truncated)?;
+impl<'a> Pcm<'a> {
+    pub fn parse(bytes: &'a [u8], limits: Limits) -> Result<Self, Error> {
+        let header = bytes.first_chunk::<16>().ok_or(Error::Truncated)?;
         if &header[..4] != b"TGA1" {
             return Err(Error::BadMagic);
         }
@@ -209,34 +195,11 @@ impl PcmHeader {
             return Err(Error::BadFormat);
         }
         let size = limits.payload_size(rate.into(), channels.into(), frames as usize)?;
-        match encoded_len.cmp(&size) {
+        match bytes.len().cmp(&size) {
             std::cmp::Ordering::Less => return Err(Error::Truncated),
             std::cmp::Ordering::Greater => return Err(Error::TrailingBytes),
             _ => {}
         }
-        Ok(Self {
-            rate,
-            channels,
-            frames,
-        })
-    }
-}
-
-#[derive(Debug)]
-pub struct Pcm<'a> {
-    rate: u32,
-    channels: u8,
-    frames: u32,
-    samples: &'a [u8],
-}
-
-impl<'a> Pcm<'a> {
-    pub fn parse(bytes: &'a [u8], limits: Limits) -> Result<Self, Error> {
-        let PcmHeader {
-            rate,
-            channels,
-            frames,
-        } = PcmHeader::parse(bytes, bytes.len(), limits)?;
         let samples = &bytes[16..];
         let peak = samples.as_chunks::<4>().0.iter().fold(0u32, |peak, b| {
             peak.max(u32::from_le_bytes(*b) & 0x7fff_ffff)
@@ -313,7 +276,7 @@ fn copy_words(input: &[[u8; 4]], output: &mut [f32]) {
 }
 
 pub fn decode_file(input: &[u8], limits: Limits) -> Result<Payload, Error> {
-    open_file(input, limits)?.payload(input)
+    open_file(input, limits)?.checked_payload(input, limits)
 }
 
 pub fn open_file(input: &[u8], limits: Limits) -> Result<Sound, Error> {
