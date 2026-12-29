@@ -66,24 +66,30 @@ fn selectors_read_geometry_ancestry_style_and_state() {
 #[test]
 fn component_selectors_match_equivalent_names_at_call_sites() {
     let rows = json::parse(
-        r#"[{"depth":0,"components":["Café@page.loom:2:10"]},
+        r#"[{"depth":0,"id":"first","components":["Café@page.loom:2:10"]},
             {"depth":1,"id":"caption"},
-            {"depth":0,"components":["Cafe\u0301@page.loom:3:10"]},
-            {"depth":0,"components":["Caféteria@page.loom:4:10"]}]"#,
+            {"depth":0,"id":"second","components":["Cafe\u0301@page.loom:3:10"]},
+            {"depth":0,"id":"other","components":["Caféteria@page.loom:4:10"]}]"#,
     )
     .unwrap();
     let rows = rows.as_list().unwrap();
-    for (selector, count) in [
-        ("component=Cafe\u{301}", 2),
-        ("component=Café", 2),
-        ("component!=Cafe\u{301}", 2),
-        ("component=Cafe\u{301}@page.loom:2:10", 1),
-        ("component=Cafe", 0),
-        ("parent=Cafe\u{301} and id=caption", 1),
-        ("ancestor=Cafe\u{301} and id=caption", 1),
+    for (selector, expected) in [
+        ("component=Cafe\u{301}", &["first", "second"][..]),
+        ("component=Café", &["first", "second"]),
+        ("component!=Cafe\u{301}", &["caption", "other"]),
+        ("component=Cafe\u{301}@page.loom:2:10", &["first"]),
+        ("component=Cafe", &[]),
+        ("parent=Cafe\u{301}", &["caption"]),
+        ("ancestor=Cafe\u{301}", &["caption"]),
     ] {
         let result = Value::Record(find(rows, selector, 2000).unwrap());
-        assert_eq!(result.integer("count"), Some(count), "{selector}");
+        let matches = result.field("matches").as_list().unwrap();
+        let ids = matches
+            .iter()
+            .map(|row| row.string("id").unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, expected, "{selector}");
+        assert_eq!(result.integer("count"), Some(expected.len() as i64));
     }
 }
 
