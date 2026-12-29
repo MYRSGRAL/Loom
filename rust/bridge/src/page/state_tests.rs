@@ -2123,6 +2123,51 @@ fn pie_hover_only_invalidates_pointer_moves_touching_the_chart() {
     );
 }
 
+#[test]
+fn pie_hover_keeps_a_displaced_named_texture_current() {
+    use loom_runtime::display::{Display, TextureSource};
+
+    let page = PointerPage::open(r##"
+        shader readPie """
+        LOOM_FILL(readPie) { return inputs.sample0(position / u.size); }
+        """
+        HStack(spacing: 0) {
+            MetalView("readPie", textures: [["element": "target"]])
+                .frame(width: 40, height: 60)
+            PieChart([["id": "a", "count": 1, "color": "#FF0000"],
+                      ["id": "b", "count": 1, "color": "#0000FF"]])
+                .frame(width: 60, height: 60).id("target")
+        }
+    "##);
+    let surface = list(&[100, 80, 2, 1, 1, 4, 0, 0].map(int));
+    ask(page.0, &[text("render"), surface, list(&[])]).unwrap();
+    let has_texture = super::with_page_snapshot(page.0, |snapshot| {
+        let scene = snapshot.display.drawing().unwrap();
+        scene
+            .shaders
+            .iter()
+            .flat_map(|shader| shader.textures.iter().flatten())
+            .any(|texture| matches!(&texture.source, TextureSource::Element(id) if &**id == "target"))
+    }).unwrap();
+    assert!(has_texture);
+    let captured_hover = || super::with_page_snapshot(page.0, |snapshot| {
+        let (_, grid) = snapshot.display.surface().unwrap();
+        let source = snapshot.layout.texture_source(u32::MAX, "target").unwrap();
+        let mut capture = Display::default();
+        capture.show_texture(snapshot.layout, source, grid).unwrap();
+        let scene = capture.drawing().unwrap();
+        let pie = scene.commands.iter()
+            .find_map(|command| command.pie_labels(snapshot.layout, scene)).unwrap();
+        pie.hovered.is_some()
+    }).unwrap();
+    assert!(!captured_hover());
+    assert_eq!(static_pie_hover(&page, [12., 30.]), 1);
+    assert!(captured_hover());
+    assert_eq!(pie_hovered(&page), None);
+    assert_eq!(static_pie_hover(&page, [4., 30.]), 1);
+    assert!(!captured_hover());
+}
+
 fn static_pie_hover(page: &PointerPage, point: [f64; 2]) -> u8 {
     let reply = page.send(2, point, &[vec![0], vec![1]]);
     assert_eq!(&reply[12..20], &[0; 8], "no changed slots or effects");

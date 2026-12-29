@@ -292,6 +292,7 @@ pub struct Scene {
     pub(super) strips: Remembered<super::segments::Strip>,
     pub(super) pies: Remembered<super::pie::Motion>,
     pie_pointers: Vec<PiePointer>,
+    has_scene3d: bool,
     waves: Remembered<Box<super::glass_wave::Motion>>,
     voices: Remembered<Box<super::voice_blob::Motion>>,
     code_digits: Remembered<super::code_digits::CodeDigits>,
@@ -687,6 +688,9 @@ impl Scene {
                 .pie_pointers
                 .iter()
                 .any(|pie| pie.local(previous) != pie.local(point))
+            || self.has_scene3d
+            || self.shaders.iter().flat_map(|shader| shader.textures.iter().flatten())
+                .any(|texture| matches!(texture.source, super::TextureSource::Element(_)))
     }
 
     pub fn window_active(&self) -> Option<bool> {
@@ -827,6 +831,7 @@ impl Scene {
         self.front = 0;
         self.scrubbers.clear();
         self.pie_pointers.clear();
+        self.has_scene3d = false;
         self.icons.clear();
         self.specks.clear();
         self.paths.clear();
@@ -3833,8 +3838,11 @@ impl Traversal<'_> {
                 self.leave(outer);
             }
         }
-        if kind == Kind::Scene3D && shows && scope.stage().is_some() && !self.effects.is_empty() {
-            self.move_panels(e, scope, pen.into.depth + 1, &mut pen.into.wake);
+        if kind == Kind::Scene3D && shows {
+            pen.into.has_scene3d = true;
+            if scope.stage().is_some() && !self.effects.is_empty() {
+                self.move_panels(e, scope, pen.into.depth + 1, &mut pen.into.wake);
+            }
         }
         if kind != Kind::Scene3D && !leaf && !empty(next) {
             if !clips && matches!(kind, Kind::Scroll | Kind::HScroll) {
@@ -5411,7 +5419,9 @@ impl PageLayout {
                 let pointer = scope.transform().inverse().and_then(|inverse| {
                     let pie = PiePointer { frame, inverse };
                     let local = pie.local(self.tilts.point());
-                    pen.into.pie_pointers.push(pie);
+                    if pen.into.shown.is_some() {
+                        pen.into.pie_pointers.push(pie);
+                    }
                     local
                 });
                 let active = scope.stage().is_none_or(|stage| stage.active);
