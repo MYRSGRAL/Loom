@@ -24,12 +24,8 @@ final class LoomSurface {
     var variableBlur: LoomVariableBlur?
     var displacement: LoomBackdropDisplacement?
     var morphology: LoomAlphaMorphology?
-    var blend = ""
-    var sampling = ""
-    var beginTime: CGFloat = 0
     var hostChanged = false
     var childHost: CALayer? { replicator ?? scene }
-    var isEmpty: Bool { replicator == nil && scene == nil && emitter == nil && glass == nil && hostedGlass == nil && metalGlass == nil && metalGlassGroup == nil && baked == nil && glassGroup == nil && material == nil && variableBlur == nil && displacement == nil && beginTime == 0 && blend.isEmpty && sampling.isEmpty && morphology == nil }
 }
 
 extension LoomLayer {
@@ -42,19 +38,7 @@ extension LoomLayer {
 }
 
 extension LoomSurfaceValues {
-    static func dashPattern(_ v: Value) -> [NSNumber]? {
-        LoomSurfaceStyle.dashPattern(v)?.map { NSNumber(value: $0) }
-    }
-
     static func matrix(_ v: Value) -> CATransform3D? { CATransform3D(loom: v) }
-
-    static func applySampling(_ name: String, to layer: CALayer) {
-        let filters = LoomSurfaceStyle.samplingFilters(name)
-        let minify = CALayerContentsFilter(rawValue: filters.minify.rawValue)
-        let magnify = CALayerContentsFilter(rawValue: filters.magnify.rawValue)
-        if layer.minificationFilter != minify { layer.minificationFilter = minify }
-        if layer.magnificationFilter != magnify { layer.magnificationFilter = magnify }
-    }
 
     static func lineCap(_ s: String) -> CAShapeLayerLineCap { LoomStrokeCap(named: s).layerCap }
     static func lineJoin(_ s: String) -> CAShapeLayerLineJoin { LoomStrokeJoin(named: s).layerJoin }
@@ -66,7 +50,7 @@ extension LoomSurfaceValues {
     }
 }
 
-extension LoomLayerOrder {
+enum LoomLayerOrder {
     static func reaches(_ l: CALayer, _ top: CALayer) -> Bool { l === top || l.isDescendant(of: top) }
 
     static func topLayers(_ e: Element) -> [CALayer] {

@@ -117,6 +117,11 @@ fn unit(x: f64) -> f64 {
 fn pack(c: [f64; 4]) -> u32 {
     u32::from_be_bytes(c.map(|x| (unit(x) * 255.0).round() as u8))
 }
+#[inline]
+pub fn pack_components(c: [f64; 4]) -> u32 {
+    u32::from_be_bytes(c.map(|v| (v.min(1.).max(0.) * 255.).round() as u8))
+}
+
 fn nested_argument(s: &str) -> Option<(&str, &str)> {
     let mut depth = 0usize;
     for (i, b) in s.bytes().enumerate() {
@@ -469,7 +474,7 @@ fn triple(v: Values<'_>, a: Value) -> Result<Option<[f64; 3]>> {
         .map(|((a, b), c)| [a, b, c])
         .filter(|v| v.iter().all(|c| c.is_finite())))
 }
-fn lms(rgb: [f64; 3]) -> [f64; 3] {
+pub fn lms(rgb: [f64; 3]) -> [f64; 3] {
     let [r, g, b] = rgb.map(|c| {
         let c = unit(c);
         if c <= 0.04045 {

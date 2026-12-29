@@ -217,6 +217,7 @@ pub(super) struct Screen<'a> {
     pub runtime: Session<'a>,
     pub events: Vec<(String, Vec<Value>)>,
     pub calls: Vec<(String, Vec<Value>)>,
+    record_calls: bool,
     scenario: &'a Scenario,
     mocks: &'a Mocks<'a>,
     lookup: std::cell::RefCell<super::lookup::Lookup>,
@@ -435,6 +436,8 @@ impl Screen<'_> {
                 runtime,
                 events: vec![],
                 calls: vec![],
+                record_calls: p.journal.is_none()
+                    || scenario.actions.iter().any(|a| a.contains("expectCall")),
                 scenario,
                 mocks: &mocks,
                 lookup: Default::default(),
@@ -810,7 +813,7 @@ impl Screen<'_> {
                 }
                 Some(Target::Handler(_)) => unreachable!(),
             }
-            if self.journal.is_none() {
+            if self.record_calls {
                 self.calls.push((name.to_owned(), args))
             }
             if self.pending.count() > deliveries::LIMIT {

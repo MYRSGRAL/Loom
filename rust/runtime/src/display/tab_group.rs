@@ -685,6 +685,11 @@ impl PageLayout {
         Some((stretch, tabs.glow.as_ref().map(Press::is_pressed), tabs.bar.state.reordering().is_some()))
     }
 
+    pub fn tab_glow(&self) -> Option<(bool, [f64; 2])> {
+        let glow = self.tabs.group.as_ref()?.glow.as_ref()?;
+        Some((glow.is_pressed(), [glow.pointer().x, glow.pointer().y]))
+    }
+
     pub fn tab_stretch(&self) -> Option<[f64; 4]> {
         let tabs = self.tabs.group.as_ref()?;
         Some(tabs.stretch.value(tabs.now))
@@ -699,6 +704,13 @@ impl PageLayout {
         let (shown, moves) = tabs.lens.clone()?.look(time);
         let f = shown.frame;
         Some(([f.x, f.y, f.width, f.height, shown.size[0], shown.size[1], shown.optics, shown.lift], moves))
+    }
+
+    pub fn picked_tab_lens(&self, time: f64) -> Option<[f64; 7]> {
+        let tabs = self.tabs.group.as_ref()?;
+        let (shown, _) = tabs.picked_lens.clone()?.look(time);
+        let f = shown.frame;
+        Some([f.x, f.y, f.width, f.height, shown.optics, shown.lift, f64::from(*tabs.pill.target() > 0.)])
     }
 
     pub fn tab_marker(&self) -> Option<[f64; 13]> {
