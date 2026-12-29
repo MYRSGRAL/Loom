@@ -90,8 +90,7 @@ impl Painter<'_> {
                 layer.draw_path(&elements, device, fill, even_odd, stroke, &pen, 0.0..1.0, &lengths)?;
                 let stops = gradient.stops.slice(self.list.stops).ok_or(Error::Index)?;
                 let stroke_half = if is_fill { 0. } else { pen.width * zoom / 2. };
-                let reach = pen.width * zoom / 2. * pen.miter_limit.max(1.) + 1.;
-                let Some(mut shown) = self.gradient(&layer, bounds, gradient.angle, stops, stroke_half, reach)? else {
+                let Some(mut shown) = self.gradient(&layer, bounds, gradient.angle, stops, stroke_half)? else {
                     return Ok(());
                 };
                 shown.keep_alpha(&layer)?;
@@ -176,7 +175,6 @@ impl Painter<'_> {
         angle: f32,
         stops: &[ColorStop],
         stroke_half: f64,
-        reach: f64,
     ) -> Result<Option<PictureLayer>, PaintError> {
         let (Some(first), Some(last)) = (stops.first(), stops.last()) else { return Ok(None) };
         let [left, top, right, bottom] = [
@@ -199,11 +197,9 @@ impl Painter<'_> {
         let colors: Vec<[f32; 4]> = if flat { vec![bgra(last.color)] } else { stops.iter().map(|s| bgra(s.color)).collect() };
         let places: Vec<f64> = stops.iter().map(|s| (f64::from(s.at) - f64::from(first.at)) / span).collect();
         // A whole-pixel box around the path, so the gradient adds no soft edge of its own.
-        let (l, t) = ((left - reach).floor(), (top - reach).floor());
-        let (w, h) = ((right + reach).ceil() - l, (bottom + reach).ceil() - t);
-        if !(w > 0. && h > 0.) {
-            return Ok(None);
-        }
+        let area = target.area();
+        let (l, t) = (area.columns.start as f64, area.rows.start as f64);
+        let (w, h) = ((area.columns.end - area.columns.start) as f64, (area.rows.end - area.rows.start) as f64);
         let at = |v: f64| [(left + right) / 2. + sin * (v - 0.5) * length, (top + bottom) / 2. - cos * (v - 0.5) * length];
         let (start, end) = if flat { ([l, t], [l + 1., t]) } else { (at(f64::from(first.at)), at(f64::from(last.at))) };
         let (dx, dy) = (end[0] - start[0], end[1] - start[1]);
@@ -245,10 +241,12 @@ fn elements(verbs: &[u8], points: &[f32]) -> Option<Vec<Element>> {
     let mut next = || Some([at.next()?, at.next()?]);
     let mut out = Vec::with_capacity(verbs.len());
     let mut here = [0.; 2];
+    let mut start = here;
     for verb in verbs {
         out.push(match verb {
             0 => {
                 here = next()?;
+                start = here;
                 Element::Move(here)
             }
             1 => {
@@ -268,7 +266,10 @@ fn elements(verbs: &[u8], points: &[f32]) -> Option<Vec<Element>> {
                 here = p;
                 Element::Curve(one, two, p)
             }
-            4 => Element::Close,
+            4 => {
+                here = start;
+                Element::Close
+            }
             _ => return None,
         });
     }
