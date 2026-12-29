@@ -203,3 +203,66 @@ fn a_held_row_keeps_its_content_in_place_while_the_list_scrolls() {
     }
     assert!(crate::free(page));
 }
+
+#[test]
+fn an_empty_hit_target_scrolls_with_the_badge_it_covers() {
+    thread_local! { static WRITES: std::cell::RefCell<Vec<(u32, u64, u32)>> = const { std::cell::RefCell::new(Vec::new()) }; }
+    extern "C" fn record(_: usize, event: u32, id: u64, _: u64, _: u32, style: &Style, _: *const u8, _: usize, _: *const u64, _: usize) -> bool {
+        if matches!(event, 0 | 2 | 8 | 9) {
+            WRITES.with_borrow_mut(|writes| writes.push((event, id, style.kind)));
+        }
+        true
+    }
+    let page = motion_tests::hosted(motion_tests::test_page(r##"
+        ScrollView {
+            List(spacing: 0) {
+                for i in range(10) key i {
+                    ZStack(alignment: .topLeading) {
+                        Rect().background("#45779daa").frame(width: 112, height: 22).cornerRadius(11, curve: "continuous")
+                            .offset(x: 154, y: 4).animation(duration: 0.25, curve: "easeOut")
+                        Rect().fill("#ffffff").frame(width: 96, height: 17).offset(x: 162, y: 7)
+                        Rect().frame(width: 112, height: 22).offset(x: 154, y: 4)
+                            .accessibility("Today", role: "button").onAccessibilityPress { emit("choose", i) }
+                    }.frame(height: 144).fillWidth()
+                }.rowHeight(144)
+            }
+        }.fillWidth().fillHeight()
+    "##));
+    let scroll = crate::with_page_snapshot(page, |s| s.session.instances().iter().position(|one| one.kind == Kind::Scroll as u8)).flatten().unwrap() as u32;
+    let id = open().id;
+    let mut packet = motion_tests::packet(None, Some(scroll));
+    let last = packet.len() - 8;
+    packet[last..].copy_from_slice(&1i64.to_le_bytes());
+    let mut content = Vec::new();
+    for y in 1..=61 {
+        assert_eq!(step(page, Some(&packet), Output::Host).state, crate::DONE);
+        present(id, page, 2., 0, record).unwrap();
+        let writes = WRITES.take();
+        if y == 1 {
+            assert!(writes.iter().filter(|&&(event, _, kind)| event == 2 && kind == 6).count() >= 20, "{writes:?}");
+            content = slide::inside_layers(id, page, u32::MAX, scroll).unwrap();
+            assert_eq!(content.len(), 1);
+        } else {
+            assert_eq!(writes, [(8, content[0], 5)], "step {y}");
+        }
+    }
+    assert!(crate::free(id) && crate::free(page));
+}
+
+pub(crate) fn jump_rows(handle: u64, page: u64, scroll: u32) -> (HashMap<i64, u64>, Vec<u64>, usize) {
+    thread_local! { static WRITTEN: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) }; }
+    extern "C" fn record(_: usize, event: u32, id: u64, _: u64, _: u32, _: &Style, _: *const u8, _: usize, _: *const u64, _: usize) -> bool {
+        if matches!(event, 2 | 8 | 9) {
+            WRITTEN.with_borrow_mut(|ids| ids.push(id));
+        }
+        true
+    }
+    present(handle, page, 2., 0, record).unwrap();
+    let layers = slide::inside_layers(handle, page, u32::MAX, scroll).unwrap();
+    let state = crate::find::<Mutex<Presenter>>(handle).unwrap();
+    let state = state.lock().unwrap();
+    let rows = state.previous.nodes.iter().filter_map(|(id, n)| {
+        (n.style.frame[2..] == [300., 56.]).then_some((n.style.frame[1].round() as i64, *id))
+    }).collect();
+    (rows, WRITTEN.take(), layers.len())
+}
