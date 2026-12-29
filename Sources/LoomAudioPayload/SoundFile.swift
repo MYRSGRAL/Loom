@@ -13,10 +13,7 @@ extension LoomAudioPayload {
 
     private static func decodeFile(_ data: Data, limits: LoomAudioLimits, waveOnly: Bool) throws -> LoomAudioPayload {
         guard data.count <= limits.maxFileBytes else { throw LoomAudioPayloadError.limitExceeded }
-        let bounds = LoomAudioBounds(max_file_bytes: Int64(limits.maxFileBytes), max_seconds: limits.maxSeconds,
-                                     max_payload_bytes: Int64(limits.maxPayloadBytes), min_sample_rate: Int64(limits.minSampleRate),
-                                     max_sample_rate: Int64(limits.maxSampleRate), max_channels: Int64(limits.maxChannels))
-        let result = loom_audio_decode_file([UInt8](data), data.count, bounds, waveOnly)
+        let result = loom_audio_decode_file([UInt8](data), data.count, limits.bridged, waveOnly)
         guard result.error == 0, let kept = try? LoomBridgeObject(result.samples) else {
             throw LoomAudioPayloadError(rawValue: result.error) ?? .badFormat
         }

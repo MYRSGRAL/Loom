@@ -19,6 +19,20 @@ typedef struct {
     uint32_t error;
 } LoomAudioResult;
 
+typedef struct {
+    uint8_t kind;
+    bool executable;
+} LoomAudioProbe;
+
+typedef struct {
+    uint32_t rate;
+    uint32_t channels;
+    uint32_t frames;
+    uint32_t error;
+} LoomAudioHeader;
+
+LoomAudioHeader loom_audio_payload_header(uint32_t magic, uint32_t format, uint32_t rate, uint32_t frames, size_t length, LoomAudioBounds limits);
+LoomAudioProbe loom_audio_probe(const uint8_t *_Nonnull input, size_t length);
 LoomAudioResult loom_audio_decode_file(const uint8_t *_Nonnull input, size_t length, LoomAudioBounds limits, bool wave_only);
 bool loom_audio_copy_samples(uint64_t id, float *_Nonnull output, size_t count);
 
