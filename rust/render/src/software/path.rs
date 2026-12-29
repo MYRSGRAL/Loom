@@ -43,7 +43,13 @@ impl Painter<'_> {
         if !device.is_finite() {
             return Err(Error::Geometry.into());
         }
-        let Some(bounds) = path_bounds(&elements, device) else {
+        let bounds = if path.gradient.is_some() {
+            crate::extent::path_bounds(verbs, points, device, true)?
+                .map(|b| [b.x, b.y, b.x + b.width, b.y + b.height])
+        } else {
+            control_bounds(&elements, device)
+        };
+        let Some(bounds) = bounds else {
             return Ok(());
         };
         let is_fill = matches!(path.style, PathStyle::Fill { .. });
@@ -218,7 +224,7 @@ impl Painter<'_> {
     }
 }
 
-fn path_bounds(elements: &[Element], device: Affine) -> Option<[f64; 4]> {
+fn control_bounds(elements: &[Element], device: Affine) -> Option<[f64; 4]> {
     let mut bounds = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
     for element in elements {
         let points: &[[f64; 2]] = match element {

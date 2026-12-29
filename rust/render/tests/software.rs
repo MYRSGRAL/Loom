@@ -1630,6 +1630,43 @@ fn a_gradient_path_runs_along_the_angle_inside_the_shape() {
 }
 
 #[test]
+fn gradient_bounds_follow_curve_extrema_at_each_scale() {
+    use loom_render::list::{ColorStop, PathStyle::Fill};
+    let stops = [
+        ColorStop {
+            at: 0.,
+            color: 0xff0000ff,
+        },
+        ColorStop {
+            at: 1.,
+            color: 0x0000ffff,
+        },
+    ];
+    for scale in [1., 2.] {
+        let pixel = |verbs: &[u8], points: &[f32]| {
+            let image = drawn_with(
+                Fill { even_odd: false },
+                verbs,
+                points,
+                scale,
+                Some((180., &stops)),
+            )
+            .unwrap();
+            let stride = (8. * scale) as usize;
+            let index = (3. * scale) as usize * stride + (4. * scale) as usize;
+            image.bgra().as_chunks::<4>().0[index]
+        };
+        let reference = |bottom| pixel(&[0, 1, 1, 1, 4], &[0., 2., 8., 2., 8., bottom, 0., bottom]);
+        let quadratic = pixel(&[0, 2, 4], &[0., 4., 4., 0., 8., 4.]);
+        let cubic = pixel(&[0, 3, 4], &[0., 5., 0., 1., 8., 1., 8., 5.]);
+        assert_eq!(quadratic[3], 255);
+        assert_eq!(cubic[3], 255);
+        assert_eq!(quadratic, reference(4.), "quadratic at {scale}x");
+        assert_eq!(cubic, reference(5.), "cubic at {scale}x");
+    }
+}
+
+#[test]
 fn a_stroked_path_with_a_gradient_colours_only_the_stroke() {
     use loom_render::list::{ColorStop, PathStyle::Stroke};
     let stops = [ColorStop { at: 0., color: 0xff0000ff }, ColorStop { at: 1., color: 0x0000ffff }];
