@@ -1,3 +1,4 @@
+import CLoomBridge
 import Foundation
 import LoomWireBytes
 
@@ -13,33 +14,25 @@ public enum LoomAudioContainer: String, CaseIterable {
         self.init(rawValue: fileExtension.lowercased())
     }
 
-    public static func sniff(_ data: Data) -> LoomAudioContainer? {
-        guard data.count >= 12 else { return nil }
-        let b = [UInt8](data.prefix(12))
-        if b[0] == 0x52, b[1] == 0x49, b[2] == 0x46, b[3] == 0x46, b[8] == 0x57, b[9] == 0x41, b[10] == 0x56, b[11] == 0x45 { return .wav }
-        if b[0] == 0x63, b[1] == 0x61, b[2] == 0x66, b[3] == 0x66, b[4] == 0x00, b[5] == 0x01 { return .caf }
-        if b[4] == 0x66, b[5] == 0x74, b[6] == 0x79, b[7] == 0x70 {
-            let brand = String(bytes: b[8..<12], encoding: .ascii) ?? ""
-            return mp4Brands.contains(brand) ? .m4a : nil
-        }
-        if b[0] == 0xff, (b[1] & 0xf6) == 0xf0, ((b[2] >> 2) & 0x0f) < 13 { return .aac }
-        return nil
+    private static let formats: [Self?] = [nil, .wav, .caf, .m4a, .aac]
+
+    private static func probe(_ data: Data, count: Int = 12) -> (kind: Self?, executable: Bool) {
+        guard data.count >= count else { return (nil, false) }
+        let header = [UInt8](data.prefix(count))
+        let result = loom_audio_probe(header, header.count)
+        let index = Int(result.kind)
+        return (formats.indices.contains(index) ? formats[index] : nil, result.executable)
     }
 
-    static let mp4Brands: Set<String> = ["M4A ", "M4B ", "mp42", "mp41", "isom", "iso2", "dash", "M4V "]
+    public static func sniff(_ data: Data) -> LoomAudioContainer? { probe(data).kind }
 
     public static func matches(_ data: Data, fileExtension: String) -> Bool {
-        guard let declared = LoomAudioContainer(fileExtension: fileExtension) else { return false }
-        return sniff(data) == declared && !LoomAudioContainer.looksExecutable(data)
+        guard let declared = Self(fileExtension: fileExtension) else { return false }
+        let result = probe(data)
+        return result.kind == declared && !result.executable
     }
 
-    public static func looksExecutable(_ data: Data) -> Bool {
-        guard data.count >= 4 else { return false }
-        let b = [UInt8](data.prefix(4))
-        let magic = (UInt32(b[0]) << 24) | (UInt32(b[1]) << 16) | (UInt32(b[2]) << 8) | UInt32(b[3])
-        let forbidden: Set<UInt32> = [0xfeedface, 0xfeedfacf, 0xcefaedfe, 0xcffaedfe, 0xcafebabe, 0xbebafeca, 0x7f454c46, 0x4c4f4f4d, 0x4d544c42]
-        return forbidden.contains(magic) || (b[0] == 0x23 && b[1] == 0x21)
-    }
+    public static func looksExecutable(_ data: Data) -> Bool { probe(data, count: 4).executable }
 }
 
 public struct LoomAudioLimits: Equatable {

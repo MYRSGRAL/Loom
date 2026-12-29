@@ -1,5 +1,32 @@
 use crate::{FAILED_ANSWER, LoomBridgeAnswer, REFUSED_ANSWER, keep};
-use loom_audio_payload::{Error, Limits, decode_file, decode_wave};
+use loom_audio_payload::{Container, Error, Limits, decode_file, decode_wave};
+
+#[repr(C)]
+pub struct LoomAudioProbe {
+    kind: u8,
+    executable: bool,
+}
+
+impl LoomAudioProbe {
+    pub const FAILED: Self = Self {
+        kind: 0,
+        executable: true,
+    };
+
+    pub fn read(input: &[u8]) -> Self {
+        let kind = match Container::sniff(input) {
+            None => 0,
+            Some(Container::Wav) => 1,
+            Some(Container::Caf) => 2,
+            Some(Container::M4a) => 3,
+            Some(Container::Aac) => 4,
+        };
+        Self {
+            kind,
+            executable: Container::looks_executable(input),
+        }
+    }
+}
 
 #[repr(C)]
 pub struct LoomAudioBounds {
@@ -62,5 +89,32 @@ pub fn decode(input: &[u8], bounds: LoomAudioBounds, wave_only: bool) -> LoomAud
             error: 0,
         },
         Err(error) => LoomAudioResult::refused(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LoomAudioProbe;
+
+    #[test]
+    fn probe_keeps_container_tags_separate_from_executable_prefixes() {
+        let cases: &[(&[u8], u8, bool)] = &[
+            (b"RIFF\0\0\0\0WAVE", 1, false),
+            (b"caff\0\x01\0\0desc", 2, false),
+            (b"\0\0\0\x14ftypM4A ", 3, false),
+            (b"\xff\xf1\x50\x80\0\0\0\0\0\0\0\0", 4, false),
+            (b"RIFF\0\0\0\0WAV", 0, false),
+            (b"#!/", 0, false),
+            (b"#!sh", 0, true),
+            (b"\xfe\xed\xfa\xcfftypM4A ", 3, true),
+        ];
+        for &(header, kind, executable) in cases {
+            let result = LoomAudioProbe::read(header);
+            assert_eq!(
+                (result.kind, result.executable),
+                (kind, executable),
+                "{header:?}"
+            );
+        }
     }
 }

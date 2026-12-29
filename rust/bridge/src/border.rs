@@ -1,6 +1,6 @@
 #![allow(unsafe_code)]
 
-use crate::audio::{self, LoomAudioBounds, LoomAudioResult};
+use crate::audio::{self, LoomAudioBounds, LoomAudioProbe, LoomAudioResult};
 use crate::mac_display::fits::{self, BitmapInfo, Placement};
 use crate::mixer::{self, LoomMixerPlacement, LoomMixerPoint, LoomMusicDecks};
 use crate::terrain_particles as scene;
@@ -502,6 +502,15 @@ extern "C" fn loom_wire_sha256_hmac(
         (output, length),
         |key, bytes, output| wire_bytes::write_digest(output, || sha256::hmac(key, bytes)),
     )
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn loom_audio_probe(input: *const u8, length: usize) -> LoomAudioProbe {
+    guard(LoomAudioProbe::FAILED, || {
+        lend(input, length, |bytes| {
+            bytes.map_or(LoomAudioProbe::FAILED, LoomAudioProbe::read)
+        })
+    })
 }
 
 #[unsafe(no_mangle)]
