@@ -34,7 +34,7 @@ pub struct Snapshot<'a> {
 }
 
 pub fn query(text: &str) -> &str {
-    text.trim_matches(|c: char| c.is_whitespace() || c == '\u{200b}')
+    text.trim_matches(char::is_whitespace)
 }
 
 pub fn single_line(text: &str) -> &str {

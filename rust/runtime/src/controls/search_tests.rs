@@ -176,6 +176,8 @@ fn only_a_leading_blank_or_newline_is_rejected() {
     for text in ["\n", " ", "\u{a0}\t"] {
         assert!(!accepts(Some(text), 0..0, true));
     }
+    assert!(accepts(Some("\u{200b}"), 0..0, true));
+    assert!(accepts(Some("a\u{200b}"), 0..0, true));
     for text in ["\n", "\r\n", "\n\n", "\u{2028}"] {
         assert!(!accepts(Some(text), 2..5, false));
     }
@@ -209,6 +211,8 @@ fn snapshot_trims_the_query_and_drops_it_when_closed() {
             responder: false
         }
     );
+    assert_eq!(s.reported(" \u{200b} \n", true).query, "\u{200b}");
+    assert_eq!(s.reported("a\u{200b}", true).query, "a\u{200b}");
     assert_eq!(single_line("\r\n hi \n"), " hi ");
 }
 
