@@ -18,7 +18,6 @@ fn uses_runtime(args: &[String]) -> bool {
                     | "query"
                     | "profile"
                     | "task"
-                    | "budget"
                     | "bench"
             )
         )
@@ -97,6 +96,7 @@ mod tests {
             assert!(!uses_runtime(&args), "{ported}");
         }
         for command in [
+            "budget",
             "check",
             "fmt",
             "docs",
