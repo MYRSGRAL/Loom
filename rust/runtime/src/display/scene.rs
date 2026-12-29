@@ -262,6 +262,7 @@ pub struct Scene {
     pub row_labels: Vec<RowLabel>,
     pub letters: Vec<Arc<str>>,
     pub shaders: Vec<SceneShader>,
+    pub listed: usize,
     pub fill_draws: std::sync::atomic::AtomicU64,
     pub(super) turns: Map<InstanceId, Turns>,
     spinners: Remembered<super::spinner::Spinner>,
@@ -278,7 +279,7 @@ pub struct Scene {
     pub waves_leaving: Vec<super::LeavingWave>,
     timer_wall: Option<f64>,
     timer_wall_override: Option<f64>,
-    pub(crate) timer_roots: Option<Vec<InstanceId>>,
+    pub(crate) presented_roots: Option<Vec<InstanceId>>,
     pub(crate) timer_events: Vec<super::fire_timer::TimerEvent>,
     timers: Remembered<super::fire_timer::Motion>,
     meters: Remembered<super::radial::Motion>,
@@ -673,9 +674,19 @@ impl Scene {
         Some(self.turn_origins[index].1)
     }
 
+    pub fn presents(&self, page: &PageLayout, e: u32) -> bool {
+        let Some(roots) = &self.presented_roots else { return true };
+        let tree = &page.layout.tree;
+        let ancestors = std::iter::successors(Some(e), |at| {
+            let parent = tree.nodes.get(*at as usize)?.parent;
+            tree.nodes.get(parent as usize).map(|_| parent)
+        });
+        ancestors.take(MAX_DEPTH).any(|at| roots.contains(&page.identity(at)))
+    }
+
     pub fn set_timer_wall(&mut self, wall: Option<f64>) {
         self.timer_wall_override = wall;
-        self.timer_roots = None;
+        self.presented_roots = None;
         self.shown = None;
     }
 
@@ -798,7 +809,7 @@ impl Scene {
         self.seen.clear();
         self.guarded_before = self.guarded;
         (self.guarded, self.focused_field_seen, self.overflow, self.depth) = (false, false, false, 0);
-        (self.breaks, self.kept) = (0, 0);
+        (self.breaks, self.kept, self.listed) = (0, 0, 0);
         #[cfg(test)]
         self.visited.clear();
         self.kept_ranges.clear();
@@ -2517,7 +2528,7 @@ impl Traversal<'_> {
             && !(into.native_loops && paint.groups_transform)
             && scope.rare.is_none_or(|rare| !rare.shift.is_some_and(|shift| shift.is_uneven) && (rare.cube.is_none() || transparent))
             && !self.is_fractional(e)
-            && (leaf || !self.effects.has_cuts() && (transparent || !self.groups_depth(e)))
+            && (leaf || self.lists_children(e) && (transparent || !self.groups_depth(e)))
             && !self.movers.covers(e)
             && (!scope.answers().includes(e) || self.answers.look(e).is_none())
             && (!scope.signs() || self.signs.look(e).is_none())
@@ -2531,6 +2542,7 @@ impl Traversal<'_> {
             && !into.exits.dresses(e)
             && (leaf || transparent || !self.groups_moving_row(e))
         {
+            into.listed += usize::from(!leaf && !transparent);
             let ink = paint.foreground.or(scope.ink);
             let frame = Frame { x: own.x + scope.origin[0], y: own.y + scope.origin[1], ..own };
             if leaf {
@@ -2797,8 +2809,9 @@ impl Traversal<'_> {
             && !self.matching.named(e)
             && !into.exits.dresses(e)
             && (leaf || transparent || !self.groups_moving_row(e))
-            && (leaf || !self.effects.has_cuts() && (transparent || !self.groups_depth(e)))
+            && (leaf || self.lists_children(e) && (transparent || !self.groups_depth(e)))
         {
+            into.listed += usize::from(!leaf && !transparent);
             let frame = Frame { x: own.x + scope.origin[0], y: own.y + scope.origin[1], ..own };
             let next = if paint.clips { self.seen_through(e, clip, frame) } else { clip };
             if leaf || !empty(next) || scope.stage().is_none() || !touches_margin(frame, clip, CULL_MARGIN) {
@@ -3000,7 +3013,8 @@ impl Traversal<'_> {
         } else {
             None
         };
-        if let Some(tilt) = tilt {
+        if let Some(mut tilt) = tilt {
+            self.tilts.apply_roll(&mut tilt);
             let mut light_moves = false;
             if let Self::Layout(page) = self && page.tilts.follow(e, &tilt, scope.stage(), around(own), scope.transform()) {
                 into.wake = Some(into.wake.map_or(FRAME, |wake| wake.min(FRAME)));
@@ -5236,16 +5250,7 @@ impl PageLayout {
                 return sample.draw(frame, color, pen);
             }
             if kind == Kind::FireTimer && let Some(timer) = effects.timer().as_deref() {
-                if let Some(roots) = &pen.into.timer_roots {
-                    let tree = &self.layout.tree;
-                    let ancestors = std::iter::successors(Some(e), |at| {
-                        let parent = tree.nodes.get(*at as usize)?.parent;
-                        tree.nodes.get(parent as usize).map(|_| parent)
-                    });
-                    if !ancestors.take(MAX_DEPTH).any(|at| roots.contains(&self.identity(at))) {
-                        return;
-                    }
-                }
+                if !pen.into.presents(self, e) { return; }
                 let wall = *pen
                     .into
                     .timer_wall

@@ -104,6 +104,31 @@ fn placed_tree_applies_state_before_measuring_children() {
 }
 
 #[test]
+fn a_static_blur_clamps_its_radius_and_drops_the_group_at_zero() {
+    use loom_runtime::display::{Effect, Step};
+    let page = motion_tests::test_page(r##"state radius = 0.0
+        Rect().fill("#ff0000").frame(width: 40, height: 40).blur(radius)"##);
+    let surface = list(&[100, 80, 1, 1, 1, 0, 0, 0].map(int));
+    for (radius, expected) in [(-3., None), (8., Some(8.)), (250., Some(200.)), (0., None)] {
+        ask(page, &[text("send"), int(1), list(&[int(0), int(0), num(radius)])]).unwrap();
+        for _ in 0..2 {
+            ask(page, &[text("render"), surface.clone(), list(&[])]).unwrap();
+            super::with_page_snapshot(page, |s| {
+                let commands = &s.display.drawing().unwrap().commands;
+                assert!(!commands.is_empty());
+                let mut blurs = commands.iter().filter_map(|c| match c.step {
+                    Step::Group { effect: Effect::Blur(value), .. } => Some(value),
+                    _ => None,
+                });
+                assert_eq!(blurs.next(), expected);
+                assert_eq!(blurs.next(), None);
+            }).unwrap();
+        }
+    }
+    assert!(crate::free(page));
+}
+
+#[test]
 fn render_measures_only_unbounded_proposal_axes() {
     let page = motion_tests::test_page("Rect().frame(width: 30, height: 20)");
     let handle = crate::find::<super::PageHandle>(page).unwrap();
@@ -119,6 +144,47 @@ fn render_measures_only_unbounded_proposal_axes() {
         assert_eq!((viewport.width, viewport.height), expected);
     }
     assert!(crate::free(page));
+}
+
+#[test]
+fn a_late_child_registration_remeasures_only_its_slots() {
+    thread_local! {
+        static HEIGHT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static OFFERS: std::cell::RefCell<Vec<(u64, f64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    extern "C" fn measure(_: u64, kind: u32, request: u64, _: usize) {
+        if kind == host::MEDIA {
+            host::with_fast_request(request, |b| {
+                let id = u64::from_le_bytes(b[16..24].try_into().unwrap());
+                let height = f64::from_le_bytes(b[8..16].try_into().unwrap());
+                OFFERS.with_borrow_mut(|offers| offers.push((id, height)));
+            });
+            host::answer(request, Some(&[b"LPI1".to_vec(), list(&[int(60), int(HEIGHT.get())])].concat()));
+        }
+    }
+    let document = motion_tests::test_document(r#"ZStack { Media("card").frame(width: 60); Media("editor").frame(width: 60) }"#);
+    let config = commands(&[list(&[]), vec![7, 0, 0, 0, 0], vec![0], vec![2], text("rawInputs")]);
+    let page = open_hosted(Some(&document), 2, Some(&config), host::Asker::new(0, measure));
+    assert_eq!(page.state, crate::DONE);
+    let place = || {
+        let surface = list(&[int(200), int(160), int(0), int(1), int(1), int(0), int(0), int(1)]);
+        let options = list(&[vec![1], vec![1], vec![1], int(250), int(16384), int(64), vec![1], list(&[])]);
+        ask(page.id, &[text("place"), surface, options, list(&[]), list(&[]), vec![1], int(0), vec![0]]).unwrap();
+        super::with_page_snapshot(page.id, |s| [1, 2].map(|at| s.layout.shifted_frame(s.layout.element(at).unwrap()).height)).unwrap()
+    };
+    assert_eq!(place(), [0., 0.]);
+    let child = super::with_page_snapshot(page.id, |s| s.session.instances()[1].identity.0).unwrap();
+    OFFERS.with_borrow_mut(Vec::clear);
+    for height in [30, 70, 0] {
+        HEIGHT.set(height);
+        let result = ask(page.id, &[text("mediaChanged"), list(&[text("card")])]);
+        assert_eq!(place(), [height as f64, 0.]);
+        assert_eq!(result, Some(vec![1]));
+        assert_eq!(OFFERS.with_borrow_mut(std::mem::take), [(child, 160.), (child, height as f64)]);
+        assert_eq!(place(), [height as f64, 0.]);
+        assert!(OFFERS.with_borrow(Vec::is_empty));
+    }
+    assert!(crate::free(page.id));
 }
 
 #[test]
@@ -1712,6 +1778,23 @@ fn a_hosted_theme_replaces_the_palette_without_resizing_or_changing_dark_mode() 
         ask(page, &[text("render"), surface.clone(), list(&[])]).unwrap();
         assert_eq!(crate::with_page_snapshot(page, |s| s.layout.theme.token("accent")), Some(color));
     }
+    assert!(crate::free(page));
+}
+
+#[test]
+fn flight_knows_only_targets_present_when_the_event_was_emitted() {
+    use loom_runtime::session::Input;
+    let page = motion_tests::test_page(r#"
+        state rows = [1]
+        VStack { for row in rows key row { Rect().frame(width: 10, height: 10).flightTarget("send") } }
+        on append() { emit("launchFlight", "send"); rows.append(2) }
+    "#);
+    let known = |name| super::queries::query(page, &[Input::Text("flightKnown"), Input::Text(name)]).unwrap();
+    let old = known("send");
+    assert_eq!(old.len(), 8);
+    ask(page, &[text("send"), num(2.), list(&[int(1), text("append"), list(&[])])]).unwrap();
+    assert_eq!(known("send"), old);
+    assert!(known("other").is_empty());
     assert!(crate::free(page));
 }
 

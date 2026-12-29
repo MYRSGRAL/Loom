@@ -48,6 +48,7 @@ pub struct ButtonFeedback {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Surface {
     pub button_feedback: ButtonFeedback,
+    pub indicator: Option<crate::controls::scroll::Indicator>,
     pub viewport: Size,
     pub now: f64,
     pub reduces_motion: bool,
@@ -87,6 +88,7 @@ impl Surface {
         let density = self.grid.factor * self.grid.backing;
         if !self.now.is_finite()
             || self.row_keep.is_some_and(|n| !n.is_finite() || n < 0.)
+            || self.indicator.is_some_and(|style| !style.valid())
             || !self.fields.text_field_inset.is_finite()
             || ![self.viewport.width, self.viewport.height]
                 .into_iter()
@@ -99,6 +101,14 @@ impl Surface {
         }
         Ok(())
     }
+}
+
+pub enum PointerTransform<'a> {
+    Frame,
+    Roll(&'a str, f64),
+    Freeze(bool),
+    Suspend(bool),
+    Reset,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -908,6 +918,11 @@ impl<'doc> Page<'doc> {
         self.host_changed |= self.layout.set_host_rows(rows);
     }
 
+    pub fn begin_host_frame(&mut self) -> bool {
+        self.session.batches_activations = true;
+        self.session.has_pending_changes()
+    }
+
     pub fn session(&self) -> &Session<'doc> {
         &self.session
     }
@@ -1125,7 +1140,7 @@ impl<'doc> Page<'doc> {
     pub fn set_host_timer_wall(&mut self, wall: f64, roots: Option<Vec<crate::identity::InstanceId>>) {
         self.set_timer_wall(Some(wall));
         if let Some(scene) = self.display.drawing_mut() {
-            scene.timer_roots = roots;
+            scene.presented_roots = roots;
         }
     }
 
@@ -1432,7 +1447,7 @@ impl<'doc> Page<'doc> {
         let result = self.step_events(events, scrolls, surface, host);
         self.layout.draws_frame = false;
         let result = result.and_then(|()| self.look_again(surface, host));
-        self.layout.answers.is_paused = false;
+        self.layout.answers.is_paused = surface.renders_frames;
         result?;
         self.snapshot()
     }
@@ -1775,6 +1790,13 @@ impl<'doc> Page<'doc> {
         if self.layout.has_keyed_flight() {
             for input in inputs {
                 use crate::controls::batch::Input;
+                if let Input::Wheel { point, dx, dy, .. } = input.event
+                    && dy.abs() > dx.abs()
+                    && let Some(instance) = self.wheel_hit(Some(point), false, false, None)?
+                    && let Some(e) = self.layout.element(instance as usize)
+                {
+                    self.layout.catch_keyed(e);
+                }
                 if let Input::Press { point } | Input::ClickPress { point, .. } = input.event {
                     for hit in self.hits_at(point)? {
                         if let Some(e) = self.layout.element(hit.instance as usize) {
@@ -1812,7 +1834,7 @@ impl<'doc> Page<'doc> {
                 }
                 self.look_again(surface, host)
             });
-        self.layout.answers.is_paused = false;
+        self.layout.answers.is_paused = surface.renders_frames;
         stepped?;
         let state = self.interaction.as_mut().ok_or(Error::PageFault)?;
         if let Some((revision, _)) = &mut state.activation { *revision = self.revision; }
@@ -2030,6 +2052,11 @@ impl<'doc> Page<'doc> {
         Ok(is_uncovered)
     }
 
+    pub fn list_children(&mut self, enabled: bool) {
+        self.layout.lists_children = enabled;
+        self.show_rows_again();
+    }
+
     pub fn show_rows_again(&mut self) {
         self.layout.redraw();
         self.host_changed = true;
@@ -2059,6 +2086,22 @@ impl<'doc> Page<'doc> {
 
     pub fn hold_for_host(&mut self, id: Option<crate::identity::InstanceId>, time: f64) -> Result<()> {
         self.layout.hold_for_host(&self.session, id, time, self.surface.reduces_motion)
+    }
+
+    pub fn pointer_pose(&self, id: InstanceId) -> Option<[f64; 6]> {
+        let e = self.layout.live(id)?;
+        let instance = self.layout.instance(e)?;
+        if crate::controls::field_capture::protected_ancestor(&self.session, instance as usize) { return None; }
+        self.layout.tilts.pose(e, self.layout.effects.get(&e)?.tilt()?)
+    }
+
+    pub fn pointer_flags(&self) -> (bool, bool) { self.layout.tilts.flags() }
+
+    pub fn pointer_transform(&mut self, action: PointerTransform<'_>) -> (bool, bool) {
+        let frame = matches!(action, PointerTransform::Frame);
+        let flags = self.layout.tilts.control(action);
+        if !frame { self.show_rows_again(); }
+        flags
     }
 
     pub fn shown_opacity(&self, id: crate::identity::InstanceId, time: f64) -> Option<f64> {
@@ -2170,6 +2213,20 @@ impl<'doc> Page<'doc> {
         true
     }
 
+    pub fn invalidate_media_measurements(&mut self, matches: impl Fn(&Session<'_>, usize) -> bool) {
+        let mut changed = false;
+        for (at, item) in self.session.instances().iter().enumerate() {
+            if item.kind == Kind::Media as u8 && matches(&self.session, at) && let Some(e) = self.layout.element(at) {
+                self.layout.layout.tree.invalidate(e);
+                changed = true;
+            }
+        }
+        if changed {
+            self.layout.invalidate_layout();
+            self.host_changed = true;
+        }
+    }
+
     pub fn invalidate_text_measurements(&mut self, instances: &[u32]) {
         for &instance in instances {
             if let Some(e) = self.layout.element(instance as usize) && self.layout.layout.tree.n(e).kind == Kind::Text {
@@ -2229,6 +2286,10 @@ impl<'doc> Page<'doc> {
         if let Some(state) = &mut self.interaction {
             state.controls.check_press_target(window, topmost);
         }
+    }
+
+    pub fn indicator_strength(&self, id: InstanceId) -> Option<f64> {
+        Some(self.layout.indicator_strength(self.layout.live(id)?))
     }
 
     pub fn holds_scroll_thumb(&self) -> bool {
@@ -3916,6 +3977,10 @@ impl<'doc> Page<'doc> {
         Ok((scene.and_then(|scene| scene.field_near(self.session.instances(), point)), false))
     }
 
+    pub fn set_typing_system(&mut self, system: crate::controls::input_keys::System) {
+        self.interaction.get_or_insert_default().typing_system = Some(system);
+    }
+
     pub fn type_into<'t>(
         &mut self,
         input: crate::controls::typing::Typed<'t>,
@@ -3939,6 +4004,19 @@ impl<'doc> Page<'doc> {
         commit: bool,
     ) -> Result<crate::controls::typing::Outcome<'t>> {
         self.session.step(&[])?;
+        self.continue_edit(input, rules, rows, system, surface, host, commit)
+    }
+
+    pub fn continue_edit<'t>(
+        &mut self,
+        input: crate::controls::typing::Typed<'t>,
+        rules: &impl crate::controls::characters::Characters,
+        rows: &crate::controls::typing::Rows,
+        system: crate::controls::input_keys::System,
+        surface: Surface,
+        host: &mut (impl TextHost + AccessHost),
+        commit: bool,
+    ) -> Result<crate::controls::typing::Outcome<'t>> {
         let reports = self.reports_edits;
         self.reports_edits &= !commit;
         let result = Session::project_with(self, |page| &mut page.session, |page| {
@@ -4058,6 +4136,11 @@ impl<'doc> Page<'doc> {
         typing.keep_side();
         outcome.stored = committed;
         if outcome.left {
+            let end = typing.editor.edit.length();
+            if node.kind == Kind::SearchField as u8 && end > 0 {
+                let clear = Typed::Replace { range: [0, end], text: "", marked: None };
+                outcome.stored = self.type_in(clear, rules, rows, system, surface, host)?.stored;
+            }
             self.move_focus(None, surface, host)?;
             if let Some(state) = &mut self.interaction {
                 state.typing = None;
@@ -4169,7 +4252,6 @@ impl<'doc> Page<'doc> {
             let inputs = if stays { &[] } else { inputs };
             let before = self.session.revision();
             let bars = interaction.controls.bars;
-            let previous_focus = interaction.controls.focus;
             let changed = self.session.project(|session| {
                 interaction.view.reduces_motion = surface.reduces_motion;
                 interaction.controls.reduces_motion = surface.reduces_motion;
@@ -4192,8 +4274,11 @@ impl<'doc> Page<'doc> {
                 self.follows_pointer = changes.iter().any(|change| matches!(change, Change::Drag { report, .. } if !report.ended));
                 let mut changed = interaction.view.row_dirty || before != session.revision();
                 for input in inputs {
-                    if let crate::controls::batch::Input::Hover { point, .. } = input.event {
-                        changed |= self.layout.point_at(Some([point.x, point.y]));
+                    use crate::controls::batch::Input;
+                    match input.event {
+                        Input::Hover { point, .. } => changed |= self.layout.point_at(Some([point.x, point.y])),
+                        Input::LeaveLook => changed |= self.layout.point_at(None),
+                        _ => {}
                     }
                 }
                 let mut redraws = stays;
@@ -4367,11 +4452,9 @@ impl<'doc> Page<'doc> {
             } else if let Some(Input::Traverse { .. }) = pending
                 && let Some(instance) = interaction.controls.focus
                 && let Some(system) = interaction.typing_system
-                && interaction.typing.as_ref().is_none_or(|typing| {
-                    typing.can_select_on_tab(previous_focus.and_then(|from| self.layout.active_field(from)))
-                })
+                && interaction.typing.as_ref().is_none_or(|typing| typing.editor.edit.marked().is_none())
                 && let Some(node) = self.session.instances().get(instance as usize)
-                && node.kind == Kind::TextField as u8
+                && matches!(Kind::from_code(node.kind), Some(Kind::TextField | Kind::SearchField | Kind::TokenField))
                 && let Some(props) = node.properties.slice(self.session.properties())
                 && !props.iter().any(|p| p.key == crate::controls::field_label::SECRET_FIELD)
             {
@@ -4382,7 +4465,7 @@ impl<'doc> Page<'doc> {
                 });
                 typing.tab_to(node.identity, &text, multiline, secure);
                 selected = typing.editor.edit.for_display();
-                Some(FieldUpdate { identity: node.identity, edit: &selected, key_window: true })
+                Some(FieldUpdate { identity: node.identity, edit: &selected, key_window: !surface.inactive })
             } else {
                 None
             };
@@ -4550,6 +4633,28 @@ impl<'doc> Page<'doc> {
         field: Option<crate::controls::field_display::FieldUpdate<'_>>,
         captured: Option<CapturedInstances>,
     ) -> Result<()> {
+        let mut focus_events = self.present_pass(surface, host, environment_changed, field, captured)?;
+        for _ in 0..8 {
+            if focus_events.is_empty() {
+                break;
+            }
+            self.leave_unseen_focus(host)?;
+            self.failed = true;
+            let captured = self.interaction.as_ref().map(|state| state.controls.capture(&mut self.session));
+            self.session.step(&focus_events)?;
+            focus_events = self.present_pass(surface, host, false, None, captured)?;
+        }
+        Ok(())
+    }
+
+    fn present_pass(
+        &mut self,
+        surface: Surface,
+        host: &mut (impl TextHost + AccessHost),
+        environment_changed: bool,
+        field: Option<crate::controls::field_display::FieldUpdate<'_>>,
+        captured: Option<CapturedInstances>,
+    ) -> Result<Vec<Event<'static>>> {
         self.failed = true;
         if let Some(media) = &mut self.media {
             // An overlay can be laid out on its own clock before it joins the window.
@@ -4566,6 +4671,7 @@ impl<'doc> Page<'doc> {
         self.layout.nests_glass = surface.nests_glass;
         self.layout.overflows_viewport = surface.overflows_viewport;
         self.layout.button_feedback = surface.button_feedback;
+        self.layout.scrollers.style = surface.indicator;
         if surface.renders_frames && self.layout.native_loops {
             self.layout.set_native_loops(false);
             self.layout.presented_rolls(&[]);
@@ -4589,6 +4695,7 @@ impl<'doc> Page<'doc> {
             || theme_changed
             || surface.right_to_left != self.surface.right_to_left
             || surface.fields != self.surface.fields
+            || surface.indicator != self.surface.indicator
             || surface.resources != self.surface.resources
             || surface.grid != self.surface.grid
         {
@@ -4637,7 +4744,7 @@ impl<'doc> Page<'doc> {
                 state.controls.rebind(captured, &mut self.session);
             }
             self.host_changed = true;
-            return Ok(());
+            return Ok(Vec::new());
         }
         let pause_loops = match &self.loop_pause {
             LoopPause::FollowWindow => crate::display::PauseLoops::FollowWindow,
@@ -4672,8 +4779,8 @@ impl<'doc> Page<'doc> {
         self.layout.outlined_at(surface.now, self.session.revision());
         self.layout.follow_press(&self.session, surface.now)?;
         self.layout.follow_signs(&self.session, surface.now)?;
-        let bars = self.interaction.as_ref().map(|state| state.controls.bars).unwrap_or_default();
-        self.layout.follow_scrollers(&self.session, bars, surface.now)?;
+        let bars = self.interaction.as_mut().map(|state| &mut state.controls.bars);
+        self.layout.follow_scrollers(&self.session, bars.unwrap_or(&mut Default::default()), surface.now)?;
         if let Some(state) = &mut self.interaction
             && let Some(scene) = self.display.drawing_mut()
         {
@@ -4718,7 +4825,6 @@ impl<'doc> Page<'doc> {
                 self.session.step(&calls)?;
             }
         }
-        if !focus_events.is_empty() { self.session.step(&focus_events)?; }
         self.session.report_tabs(&mut self.layout)?;
         self.layout.look_for_more(&self.session)?;
         if let (Some(state), Some(captured)) = (&mut self.interaction, captured) {
@@ -4737,7 +4843,7 @@ impl<'doc> Page<'doc> {
             .ok_or(Error::Limit("revision"))?;
         self.follow_places()?;
         self.failed = false;
-        Ok(())
+        Ok(focus_events)
     }
 }
 

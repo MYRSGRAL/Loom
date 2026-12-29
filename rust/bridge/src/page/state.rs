@@ -522,7 +522,12 @@ pub(super) fn request(id: u64, data: &[u8]) -> LoomBridgeAnswer {
                         let affected = live.page.set_host_texts(&names);
                         if !affected.is_empty() { live.metrics.forget_hosted_texts(live.page.session(), &affected); }
                     }
-                    let events = events.as_ref().map_or(&[][..], |events| &events[..]);
+                    let pending = live.page.begin_host_frame();
+                    let events: &[Event<'_>] = match &events {
+                        Some(events) => events,
+                        None if pending => &[Event::Refresh],
+                        None => &[],
+                    };
                     fit_surface(live, &mut surface)?;
                     perform(live, surface, events, &scrolls, Output::Advance)?;
                     let shown = live.page.snapshot().ok()?;
@@ -531,6 +536,10 @@ pub(super) fn request(id: u64, data: &[u8]) -> LoomBridgeAnswer {
                     }
                 }
                 [Input::Text("theme"), colors, backdrop] => theme(live, colors, backdrop)?,
+                [Input::Text("mediaChanged"), Input::List(names)] => {
+                    super::media_slots::changed(&mut live.page, names)?;
+                    return Some(vec![1]);
+                }
                 [Input::Text("rowHeights"), Input::List(hints)] => {
                     live.page.set_host_heights(row_heights(hints)?);
                     return Some(vec![1]);
