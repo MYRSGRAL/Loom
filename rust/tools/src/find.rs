@@ -250,7 +250,6 @@ fn search(
                 match &tokens {
                     Ok(tokens) => collect_plural_keys(tokens, 0, &mut plural_keys),
                     Err(_) if keys.is_empty() => {
-                        // Never join tokens across an invalid character to invent a call.
                         let prefix = Lexer::new(&source, 0, 1).tokens_before_error();
                         collect_plural_keys(&prefix, 0, &mut plural_keys);
                     }
