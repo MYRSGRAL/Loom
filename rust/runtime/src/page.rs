@@ -1073,6 +1073,10 @@ impl<'doc> Page<'doc> {
         }
     }
 
+    pub fn keep_view_size(&mut self, size: Size) {
+        self.session.keep_view_size(size);
+    }
+
     pub fn set_timer_wall(&mut self, wall: Option<f64>) {
         self.host_changed = true;
         self.display.set_timer_wall(wall);
@@ -3836,8 +3840,8 @@ impl<'doc> Page<'doc> {
             .as_mut()
             .ok_or(Error::PageFault)?
             .typing_system = Some(system);
-        if let Typed::Find(name, found) = input {
-            return self.find_input(name, found, rules, rows, system, surface, host);
+        if let Typed::Find(target, found) = input {
+            return self.find_input(target, found, rules, rows, system, surface, host);
         }
         let (mut committed, mut takes_press, mut part, mut cell) = (None, None, None, None);
         let was = self.focus();
@@ -3982,6 +3986,9 @@ impl<'doc> Page<'doc> {
         let update = FieldUpdate { identity, edit: &edit, key_window: !surface.inactive };
         self.present_with_field(surface, host, false, Some(update), Some(captured))?;
         self.leave_unseen_focus(host)?;
+        if submit {
+            self.follow_field_text(rules)?;
+        }
         outcome.handled = takes_press.unwrap_or(true);
         Ok(outcome)
     }
@@ -4513,6 +4520,7 @@ impl<'doc> Page<'doc> {
             media_offset: self.media.map_or(0.0, |media| media.offset),
             ..crate::display::Stage::at(surface.now)
         };
+        let mut focus_events = Vec::new();
         if let Some(state) = &mut self.interaction {
             let (pointed, focus) = match &captured {
                 Some(captured) => (captured.pointed(), captured.focus(self.session.instances())),
@@ -4521,7 +4529,7 @@ impl<'doc> Page<'doc> {
             self.layout.point(&self.session, pointed)?;
             let in_front = state.typing.as_ref().map(|_| !surface.inactive);
             let typing = state.typing.as_mut().zip(state.typing_system);
-            self.layout.focus_outline_at(&self.session, focus, &mut state.view, surface.now, field, in_front, typing)?;
+            focus_events = self.layout.focus_outline_at(&self.session, focus, &mut state.view, surface.now, field, in_front, typing)?;
             self.layout.follow_held_token(&self.session)?;
         }
         self.layout.follow_misspelled(&self.session)?;
@@ -4574,6 +4582,7 @@ impl<'doc> Page<'doc> {
                 self.session.step(&calls)?;
             }
         }
+        if !focus_events.is_empty() { self.session.step(&focus_events)?; }
         self.session.report_tabs(&mut self.layout)?;
         self.layout.look_for_more(&self.session)?;
         if let (Some(state), Some(captured)) = (&mut self.interaction, captured) {
