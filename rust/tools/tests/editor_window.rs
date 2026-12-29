@@ -29,6 +29,23 @@ fn literal_prefix_truncates_lists_and_sorted_records() {
 }
 
 #[test]
+fn literal_prefix_reads_the_editor_window_packets() {
+    let list = b"LPI1\x06\x02\0\0\0\x05\x05\0\0\0alpha\x03\x02\0\0\0\0\0\0\0";
+    let fields = b"LPI1\x07\x02\0\0\0\x01\0\0\0a\x05\x01\0\0\0x\x01\0\0\0b\x03\x02\0\0\0\0\0\0\0";
+    for (packet, limit, expected) in [
+        (list.as_slice(), 12, "[\"alpha\", 2]"),
+        (list.as_slice(), 5, "[\"alp"),
+        (fields.as_slice(), 14, "[\"a\": \"x\", \"b\""),
+        (b"LPI1\x03\x2a\0\0\0\0\0\0\0".as_slice(), 0, ""),
+    ] {
+        assert_eq!(
+            packet_literal(packet, limit).as_deref(),
+            Some(expected.as_bytes())
+        );
+    }
+}
+
+#[test]
 fn hex_parsing_and_formatting_match_editor_rules() {
     assert_eq!(
         parse_hex("#12AB34"),
