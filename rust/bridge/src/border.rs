@@ -13,7 +13,7 @@ use crate::{
     grid_path::{self, LoomGridPath, LoomGridQuestion},
     nav_grid::{self, LoomNavAnswer, LoomNavFrame, LoomNavSegment},
     physics_2d::{self, LoomPhysicsBody},
-    pixels, radial, raster, read, regex, shader, signatures, spelling, svg, text_tools, tile_gids,
+    pixels, radial, raster, read, regex, shader, signatures, spelling, split, svg, text_tools, tile_gids,
     tiled, wire_bytes,
 };
 use loom_physics_2d::Kernels;
@@ -342,6 +342,7 @@ crate::border! {
 crate::border! {
     answer loom_page_fill = crate::page::fill;
     answer loom_compiler_highlight = crate::compiler::highlight;
+    answer loom_code_literal = crate::code_editor::literal;
     answer loom_cli_request = crate::language_server::request;
     answer loom_compiler_format = crate::compiler::format;
     answer loom_compiler_symbols = crate::compiler::symbols::scan;
@@ -361,6 +362,8 @@ crate::border! {
     answer loom_expression_prepare = crate::page::expression::prepare;
     answer loom_markdown_rich = crate::markdown::rich;
     answer loom_spans_parse = crate::page::spans::parse;
+    answer loom_text_features = crate::page::fonts::features;
+    answer loom_text_weights = crate::page::fonts::weights;
     answer loom_spans_highlight = crate::markdown::highlight;
     answer loom_markdown_template = crate::markdown::template;
     answer loom_markdown_insert = crate::markdown::insert;
@@ -4249,6 +4252,157 @@ use loom_terrain_particles::rig_math::Mat4;
 
 numbers!(LoomJointTrack LoomJointKey LoomPoseBounds LoomPoseBox LoomPoseJoint LoomPoseSample Mat4 [u8; 4]);
 
+use crate::pose::playback::{self, Status as PlaybackStatus, Track as AnimationTrack};
+numbers!(AnimationTrack);
+
+#[unsafe(no_mangle)]
+extern "C" fn loom_playback_open(durations: *const f32, count: usize) -> LoomBridgeAnswer {
+    guard(FAILED_ANSWER, || {
+        lend(durations, count, |values| {
+            values.map_or(REFUSED_ANSWER, playback::open)
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn loom_playback_play(
+    id: u64,
+    clip: usize,
+    looped: bool,
+    blend: f32,
+    speed: f32,
+    start: f32,
+) -> bool {
+    guard(false, || {
+        playback::play(id, clip, looped, blend, speed, start)
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn loom_playback_stop(id: u64) {
+    guard((), || playback::stop(id))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn loom_playback_speed(id: u64, value: f32) {
+    guard((), || playback::speed(id, value))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn loom_playback_time(id: u64, value: f32) {
+    guard((), || playback::time(id, value))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn loom_playback_walk(id: u64, clip: i32, weight: f32) {
+    guard((), || playback::walk(id, clip, weight))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn loom_playback_layers(id: u64, layers: *const AnimationTrack, count: usize) {
+    guard((), || {
+        lend(layers, count, |values| {
+            if let Some(values) = values {
+                playback::layers(id, values)
+            }
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn loom_playback_layer(id: u64, index: usize) -> AnimationTrack {
+    guard(AnimationTrack::default(), || playback::layer(id, index))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn loom_playback_events(
+    id: u64,
+    times: *const f32,
+    count: usize,
+    base: usize,
+    extra: usize,
+) {
+    guard((), || {
+        lend(times, count, |values| {
+            if let Some(values) = values {
+                playback::events(id, values, base, extra)
+            }
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn loom_playback_markers(id: u64, indices: *mut u32, count: usize) -> u32 {
+    fill(no_input(), 0, indices, count, |_, out| {
+        playback::markers(id, out)
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn loom_playback_advance(
+    id: u64,
+    dt: f32,
+    pending: usize,
+    samples: *mut LoomPoseSample,
+    count: usize,
+) -> PlaybackStatus {
+    let mut result = PlaybackStatus::default();
+    let state = fill(no_input(), 0, samples, count, |_, out| {
+        if let Some(status) = playback::advance(id, dt, pending, out) {
+            result = status;
+            true
+        } else {
+            false
+        }
+    });
+    if state == DONE {
+        result
+    } else {
+        PlaybackStatus::default()
+    }
+}
+
+numbers!(LoomRigVector);
+
+#[unsafe(no_mangle)]
+extern "C" fn loom_pose_normals(
+    positions: *const f32,
+    floats: usize,
+    indices: *const u32,
+    count: usize,
+    normals: *mut LoomRigVector,
+    vertices: usize,
+) -> u32 {
+    fill_from_two(
+        (positions, floats),
+        (indices, count),
+        (normals, vertices),
+        |p, i, out| {
+            let (points, rest) = p.as_chunks::<3>();
+            if !rest.is_empty() || points.len() != out.len() {
+                return false;
+            }
+            let Ok(values) = loom_render::scene_pictures::mesh_normals(points, i) else {
+                return false;
+            };
+            for (out, value) in out.iter_mut().zip(values) {
+                *out = value.into();
+            }
+            true
+        },
+    )
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn loom_pose_robot(binary: bool) -> LoomBridgeAnswer {
+    crate::bytes(|| Some(loom_gltf::robot(binary)))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn loom_pose_demo(rig: bool) -> LoomBridgeAnswer {
+    crate::bytes(|| Some(loom_render::scene_pictures::demo_model(rig)))
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn loom_pose_clip(
     tracks: *const LoomJointTrack,
@@ -8065,6 +8219,30 @@ macro_rules! control_calls {
     };
 }
 
+control_calls! {
+    fn loom_stroke_outlines() -> LoomBridgeAnswer = FAILED_ANSWER, crate::vectors::new_tracer();
+    fn loom_stroke_box(id:u64,frame:crate::scroll::ControlRect,inset:f64,tl:f64,tr:f64,br:f64,bl:f64,verbs:*mut u8,n:usize,points:*mut f32,m:usize) -> usize = 0, {
+        if overlaps(verbs, n, points, m) { return 0; }
+        lend_written(verbs, n, |verbs| lend_written(points, m, |points| {
+            crate::vectors::stroke_box(id, frame.into(), inset, [tl, tr, br, bl], verbs?, points?)
+        })).unwrap_or_default()
+    };
+    fn loom_stroke_shifted(dash:*const f64,count:usize,phase:f64,scale:f64) -> bool = false,
+        lend(dash, count, |dash| dash.is_some_and(|dash| loom_render::stroke::Trim { dash, phase, scale, ..Default::default() }.is_shifted()));
+    fn loom_stroke_trace(id:u64,part:crate::vectors::StrokePart,verbs:*const u8,n:usize,points:*const f32,m:usize,dash:*const f64,count:usize,commands:*mut u8,v:usize,coordinates:*mut f32,p:usize) -> crate::vectors::StrokeSize = Default::default(),
+    {
+        if overlaps(verbs, n, coordinates, p) || overlaps(points, m, coordinates, p)
+            || overlaps(dash, count, coordinates, p) || overlaps(commands, v, coordinates, p)
+            || overlaps(verbs, n, commands, v) || overlaps(points, m, commands, v)
+            || overlaps(dash, count, commands, v) { return Default::default(); }
+        lend(verbs, n, |verbs| lend(points, m, |points| lend(dash, count, |dash| {
+            lend_written(commands, v, |commands| lend_written(coordinates, p, |coordinates| {
+                crate::vectors::trace(id, part, verbs?, points?, dash?, commands?, coordinates?)
+            }))
+        }))).unwrap_or_default()
+    };
+}
+
 use crate::shader::Grid;
 use loom_motion::surface;
 use crate::surface_menu;
@@ -8140,7 +8318,7 @@ control_calls! {
         SheetGrid::fits(stage::Size::new(width, height), scale, used);
 }
 
-numbers!(code::Span code::Piece code::Frame);
+numbers!(code::Span code::Piece code::Frame code::MapBar);
 
 fn code_text<R>(text: *const u8, length: usize, failed: R, work: impl FnOnce(&str) -> R) -> R {
     lend(text, length, |text| match text.map(str::from_utf8) {
@@ -8155,9 +8333,29 @@ control_calls! {
     fn loom_mock_open() -> LoomBridgeAnswer = FAILED_ANSWER, mock_clock::open();
     fn loom_mock_schedule(id:u64,time:f64) -> u64 = 0, mock_clock::schedule(id, time);
     fn loom_mock_cancel(id:u64,token:u64) -> () = (), mock_clock::cancel(id, token);
+    fn loom_mock_pick(id:u64,key:*const u8,length:usize,count:usize,repeat:u8) -> usize = 0,
+        code_text(key, length, 0, |key| mock_clock::pick(id, key, count, repeat != 0));
+    fn loom_mock_empty(key:*const u8,length:usize) -> u8 = 0, code_text(key, length, 0, mock_clock::empty);
+    fn loom_mock_reset(id:u64,scripts:u8) -> () = (), mock_clock::reset(id, scripts != 0);
+    fn loom_mock_report(id:u64,key:*const u8,length:usize) -> u8 = 0,
+        code_text(key, length, 0, |key| u8::from(mock_clock::report(id, key)));
     fn loom_mock_end(time:f64,millis:f64) -> f64 = f64::NAN, mock_clock::end(time, millis);
     fn loom_mock_live(id:u64) -> mock_clock::Due = Default::default(), mock_clock::live(id);
     fn loom_mock_next(id:u64,end:f64,delivered:usize) -> mock_clock::Due = Default::default(), mock_clock::next(id, end, delivered);
+    fn loom_code_palette(dark:bool) -> code::palette::Palette = Default::default(), code::palette::palette(dark);
+    fn loom_code_chrome(dark:bool) -> LoomBridgeAnswer = FAILED_ANSWER, code::chrome(dark);
+    fn loom_code_hex(text:*const u8,length:usize) -> code::palette::ColorValue = code::INVALID_COLOR,
+        code_text(text, length, code::INVALID_COLOR, |text| code::palette::parse_hex(text).unwrap_or(code::INVALID_COLOR));
+    fn loom_code_format_hex(r:f64,g:f64,b:f64,alpha:f64) -> LoomBridgeAnswer = FAILED_ANSWER, code::format_hex(r,g,b,alpha);
+    fn loom_code_map_width() -> f64 = 0., loom_code_editor::DEFAULT_WIDTH;
+    fn loom_code_map_info(text:*const u8,length:usize,width:f64) -> code::MapInfo = Default::default(),
+        code_text(text, length, Default::default(), |text| code::map_info(text, width));
+    fn loom_code_map_rows(text:*const u8,length:usize,width:f64,bars:*mut code::MapBar,count:usize) -> usize = 0,
+        code_text(text, length, 0, |text| lend_mut(bars, count, |rows| code::map_rows(text, width, rows.unwrap_or_default())));
+    fn loom_code_map_layout(lines:usize,width:f64,height:f64) -> code::MapLayout = Default::default(), code::MapLayout::new(lines, width, height);
+    fn loom_code_map_diagnostic(layout:code::MapLayout,line:usize) -> code::Frame = Default::default(), layout.diagnostic(line);
+    fn loom_code_map_slider(layout:code::MapLayout,height:f64,visible:code::Frame) -> code::Frame = Default::default(), layout.slider(height, visible);
+    fn loom_code_map_offset(layout:code::MapLayout,y:f64,height:f64,visible:f64) -> f64 = 0., layout.offset(y, height, visible);
     fn loom_code_copy(id:u64) -> LoomBridgeAnswer = FAILED_ANSWER, code::copy(id);
     fn loom_code_buffer_new(syntax:u8,text:*const u8,length:usize) -> LoomBridgeAnswer = FAILED_ANSWER,
         code_text(text, length, REFUSED_ANSWER, |text| code::buffer(syntax, text));
@@ -9628,7 +9826,7 @@ control_calls! {
 
 use loom_render::text::line_fit;
 
-numbers!(isize line_fit::Shaped line_fit::Scalar);
+numbers!(isize line_fit::Shaped line_fit::Scalar line_fit::Reading);
 
 control_calls! {
     fn loom_cluster_prepare(clusters:*mut line_fit::Shaped, count:usize, kept:usize,
@@ -9641,6 +9839,29 @@ control_calls! {
         });
         plan.unwrap_or_default()
     };
+    fn loom_cluster_unchanged(parts:*const line_fit::Reading,count:usize,earlier:*const line_fit::Reading,total:usize) -> isize = 0,
+        lend(parts, count, |a| lend(earlier, total, |b| a.zip(b).map_or(0, |(a,b)| line_fit::Reading::unchanged(a, b))));
+    fn loom_cluster_rtl(parts:*const line_fit::Reading,count:usize,start:isize) -> bool = false,
+        lend(parts, count, |parts| parts.is_some_and(|ps| line_fit::Reading::right_to_left(ps, start)));
+    fn loom_cluster_index(clusters:*const line_fit::Shaped,count:usize,start:isize) -> usize = 0,
+        lend(clusters, count, |cs| cs.map_or(0, |cs| line_fit::index_at(cs, start)));
+    fn loom_cluster_levels(parts:*const line_fit::Reading,count:usize,clusters:*const line_fit::Shaped,total:usize,first:usize,out:*mut isize,length:usize) -> u32 = FAILED,
+        fill_from_two((parts,count), (clusters,total), (out,length), |ps,cs,levels| {
+            cs.get(first..).and_then(|rest| rest.get(..length)).is_some_and(|range| line_fit::Reading::levels(ps, range, levels))
+        });
+    fn loom_cluster_line(clusters:*const line_fit::Shaped,count:usize,parts:*const line_fit::Reading,total:usize,length:isize,start:isize,width:f64,wrap:bool)
+        -> line_fit::LineRange = Default::default(),
+        lend(clusters, count, |cs| lend(parts, total, |ps| {
+            cs.zip(ps).map(|(cs,ps)| line_fit::line_range(cs, ps, length, start, width, wrap)).unwrap_or_default()
+        }));
+    fn loom_text_span_font(data:*const u8,count:usize,scalar:bool,out:*mut u32,length:usize) -> usize = 0,
+        if overlaps(data,count,out,length) { 0 } else {
+            lend(data,count,|data|lend_mut(out,length,|out|data.zip(out).and_then(|(data,out)|crate::page::fonts::merge(data,scalar,out)).unwrap_or(0)))
+        };
+    fn loom_text_font_size(n:f64) -> f64 = 13., crate::page::fonts::size(n);
+    fn loom_text_font(n:f64,kern:f64,name:usize,style:usize,markdown:usize,design:*const u8,d:usize,truncation:*const u8,t:usize)
+        -> crate::page::fonts::Font = Default::default(),
+        lend(design,d,|a|lend(truncation,t,|b|crate::page::fonts::font(n,kern,name,style,markdown,a.unwrap_or_default(),b.unwrap_or_default())));
     fn loom_cluster_fit(clusters:*const line_fit::Shaped, count:usize, start:usize, width:f64,
                         rtl:bool, wrap:bool) -> line_fit::Fit = Default::default(),
         lend(clusters, count, |cs| cs.map(|cs| line_fit::fit(cs, start, width, rtl, wrap)).unwrap_or_default());
@@ -10689,6 +10910,55 @@ extern "C" fn loom_menu_reveal_valid(values:*const f64,count:usize,band:f64)->bo
 #[unsafe(no_mangle)]
 extern "C" fn loom_menu_typed(text:*const u8,count:usize)->menu::Span {
     guard(menu::Span::default(), || if count > 1_048_576 { menu::Span::default() } else { shown_string(text, count, |s| Some(menu::typed_span(s))).unwrap_or_default() })
+}
+
+numbers!(split::LoomSplitInsets);
+
+#[unsafe(no_mangle)]
+extern "C" fn loom_split_token(id: u64, name: *const u8, length: usize, value: f64) {
+    guard((), || lend(name, length, |name| split::set_token(id, name, value)))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn loom_split_arrange(id: u64, insets: *const split::LoomSplitInsets, count: usize) {
+    guard((), || lend(insets, count, |insets| split::arrange(id, insets)))
+}
+
+control_calls! {
+    fn loom_split_new() -> LoomBridgeAnswer = FAILED_ANSWER, split::new();
+    fn loom_split_next(id:u64) -> split::LoomSplitStep = Default::default(), split::with(id, |split| split.next_step().map(Into::into).unwrap_or_default());
+    fn loom_split_plan(id:u64) -> split::LoomSplitPlan = Default::default(), split::plan(id);
+    fn loom_split_name(id:u64) -> u64 = 0, split::with(id, |split| split.name());
+    fn loom_split_host(id:u64,host:split::LoomSplitHost) -> () = (), split::with(id, |split| split.set_host(host.into()));
+    fn loom_split_tokens(id:u64) -> () = (), split::reset_tokens(id);
+    fn loom_split_mode(id:u64,mode:i64) -> () = (), split::set_mode(id,mode);
+    fn loom_split_range(id:u64,mode:i64,min:f64,max:f64) -> () = (), split::set_range(id,mode,min,max);
+    fn loom_split_insert(id:u64,index:isize,min:f64,max:f64,frame:ControlRect) -> u64 = 0, split::insert(id,index,min,max,frame);
+    fn loom_split_remove(id:u64,pane:u64) -> () = (), split::with(id, |split| split.remove(pane));
+    fn loom_split_lose(id:u64,pane:u64) -> () = (), split::with(id, |split| split.lose(pane));
+    fn loom_split_proportion(id:u64,pane:u64,min:f64,max:f64) -> () = (), split::set_proportion(id,pane,min,max);
+    fn loom_split_fixed(id:u64,pane:u64,fixed:bool) -> () = (), split::with(id, |split| split.set_fixed(pane,fixed));
+    fn loom_split_accessory(id:u64,pane:u64,trails:bool,width:f64,collapsed:f64) -> () = (), split::set_accessory(id,pane,trails,width,collapsed);
+    fn loom_split_fold(id:u64) -> () = (), split::with(id, |split| split.fold());
+    fn loom_split_follow_width(id:u64) -> () = (), split::with(id, |split| split.follow_width());
+    fn loom_split_follow_panes(id:u64) -> () = (), split::with(id, |split| split.follow_panes());
+    fn loom_split_place(id:u64,index:usize) -> split::LoomSplitPlace = Default::default(), split::place(id,index);
+    fn loom_split_draw(id:u64) -> split::LoomSplitDrawing = Default::default(), split::draw(id);
+    fn loom_split_slide(id:u64,animated:bool,folds:bool) -> () = (), split::with(id, |split| split.slide(animated,folds));
+    fn loom_split_begin_slide(id:u64) -> () = (), split::with(id, |split| split.begin_slide());
+    fn loom_split_step(id:u64) -> () = (), split::with(id, |split| split.step());
+    fn loom_split_drag(id:u64,begins:bool,x:f64,y:f64,dx:f64,dy:f64,allowed:bool) -> split::LoomSplitDragged = Default::default(), split::drag(id,begins,[x,y],[dx,dy],allowed);
+    fn loom_split_folds_at(id:u64,x:f64) -> i8 = 0, split::folds_at(id,x);
+    fn loom_split_release(id:u64) -> bool = false, split::with(id, |split| split.release());
+    fn loom_split_resize_point(id:u64,x:f64,y:f64) -> split::LoomSplitDragged = Default::default(), split::resize_point(id,x,y);
+    fn loom_split_can_show(id:u64,width:f64,minimum:f64) -> bool = false, split::with(id, |split| split.can_show_trailing(width,minimum));
+    fn loom_split_request(id:u64,request:split::LoomSplitRequest,docked:split::LoomSplitDocked) -> () = (), split::request(id,request,docked);
+    fn loom_split_queued(id:u64) -> split::LoomSplitRequest = Default::default(), split::queued(id);
+    fn loom_split_holds(id:u64,pane:u64) -> bool = false, split::with(id, |split| split.holds(pane));
+    fn loom_split_dock(id:u64,width:f64,height:f64,top:f64,insets:split::LoomSplitInsets,is_split:bool) -> ControlRect = ControlRect::default(), split::dock(id,width,height,top,insets,is_split);
+    fn loom_split_undock(id:u64) -> bool = false, split::with(id, |split| split.undock());
+    fn loom_split_replace(id:u64) -> () = (), split::with(id, |split| split.replace());
+    fn loom_split_shift(id:u64,pane:u64,width:f64) -> f64 = 0., split::with(id, |split| split.shift(pane,width));
 }
 
 use crate::time_picker::{self, ClockFields, PickerEdit};

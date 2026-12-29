@@ -1242,14 +1242,16 @@ impl<'doc> Page<'doc> {
         Some((id, self.layout.mounted_instance(id)?))
     }
 
-    pub fn advance_host_scrolls(&mut self, host: &mut impl TextHost, now: f64, reduces_motion: bool) -> Result<bool> {
+    pub fn advance_host_scrolls(&mut self, host: &mut impl TextHost, now: f64, reduces_motion: bool, owner: Option<InstanceId>) -> Result<(bool, bool)> {
         self.host_changed = true;
-        self.advance_scrolls(host, self.surface.viewport, Moment { now, reduces_motion })
+        self.advance_scrolls(host, self.surface.viewport, Moment { now, reduces_motion }, owner)
     }
 
-    fn advance_scrolls(&mut self, host: &mut impl TextHost, viewport: Size, moment: Moment) -> Result<bool> {
+    fn advance_scrolls(&mut self, host: &mut impl TextHost, viewport: Size, moment: Moment, owner: Option<InstanceId>) -> Result<(bool, bool)> {
+        let mut jumped = false;
         self.session.dispatch_scrolls(&mut self.layout)?;
         let moved = self.layout.move_scrolls_with_jumps(&mut self.session, host, viewport, moment, |scroll| {
+            jumped |= owner == Some(scroll);
             if let Some(interaction) = self.interaction.as_mut()
                 && interaction.controls.glide_owner() == Some(scroll)
             {
@@ -1259,7 +1261,7 @@ impl<'doc> Page<'doc> {
         self.session.dispatch_scrolls(&mut self.layout)?;
         moved.strips.into_iter().for_each(|strip| self.slides.stop(strip));
         self.pager_turns.extend(moved.turns);
-        Ok(moved.moves_on)
+        Ok((moved.moves_on, jumped))
     }
 
     pub fn scroll_by_key(&mut self, id: InstanceId, step: f64, glides: bool) -> Option<()> {
@@ -4472,11 +4474,12 @@ impl<'doc> Page<'doc> {
                 let mut changed = interaction.view.row_dirty || before != session.revision();
                 for input in inputs {
                     use crate::controls::batch::Input;
-                    match input.event {
-                        Input::Hover { point, .. } => changed |= self.layout.point_at(Some([point.x, point.y])),
-                        Input::LeaveLook => changed |= self.layout.point_at(None),
-                        _ => {}
-                    }
+                    let point = match input.event {
+                        Input::Hover { point, .. } => Some([point.x, point.y]),
+                        Input::LeaveLook => None,
+                        _ => continue,
+                    };
+                    changed |= self.layout.point_at_in_scene(point, self.display.drawing());
                 }
                 let mut redraws = stays;
                 let mut chosen = Vec::new();
@@ -4961,7 +4964,7 @@ impl<'doc> Page<'doc> {
         self.follow_added_tokens(host, surface.viewport)?;
         self.layout.follow_token_rooms(&self.session, self.resources, host)?;
         self.layout.place_held_rows(&mut self.session, host, surface.viewport)?;
-        self.advance_scrolls(host, surface.viewport, moment)?;
+        self.advance_scrolls(host, surface.viewport, moment, None)?;
         self.slides.start(&mut self.layout, &mut self.session, host, surface.viewport, moment)?;
         self.layout.follow_rows(&self.session, host, surface.now, surface.reduces_motion)?;
         self.layout.prepare_letters(&self.session, self.resources, host)?;
