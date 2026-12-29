@@ -3,55 +3,22 @@ use crate::{
     profile::Profile,
     protocol::{Fields, object},
 };
-
-const MAX_EDITS: usize = 64;
+use loom_compiler::edit::{Change, plan, validate_count};
 
 pub(super) fn edit(source: &str, changes: &[Value]) -> Result<String, String> {
-    if changes.len() > MAX_EDITS {
-        return Err(
-            "at most 64 edits at a time; send the whole source with loom_write_screen instead"
-                .into(),
-        );
-    }
-
+    validate_count(changes.len())?;
     let mut current = source.to_owned();
     for (index, change) in changes.iter().enumerate() {
-        let fields = change
-            .as_record()
-            .ok_or_else(|| format!("edit {} must be an object", index + 1))?;
-        if let Some(operation) = change.string("op") {
-            if operation == "restore"
-                || fields.values().iter().any(|value| value.as_str().is_none())
-            {
-                return Err("Invalid structural edit".into());
-            }
+        if change.as_record().is_none() {
+            return Err(format!("edit {} must be an object", index + 1));
+        }
+        let Change::Text(range, new) = plan(&current, change, index + 1)? else {
             current = crate::runner::ast::apply(&current, std::slice::from_ref(change))?;
             continue;
-        }
-
-        let old = change
-            .string("old")
-            .filter(|text| !text.is_empty())
-            .ok_or_else(|| format!("edit {} has no old text", index + 1))?;
-        let new = change.string("new").unwrap_or("");
-        let position = current.find(old).ok_or_else(|| {
-            format!(
-                "edit {}: old text is not in the screen; copy it exactly from loom_read_screen, including spaces",
-                index + 1
-            )
-        })?;
-        let next = position + old.chars().next().map_or(0, char::len_utf8);
-        if current[next..].contains(old) {
-            return Err(format!(
-                "edit {}: old text occurs more than once; include more of the surrounding lines",
-                index + 1
-            ));
-        }
-
-        if old.chars().next().is_some_and(char::is_uppercase)
-            && new.chars().next().is_some_and(char::is_uppercase)
-        {
-            let offset = current[..position].encode_utf16().count();
+        };
+        let old = &current[range.clone()];
+        if old.starts_with(char::is_uppercase) && new.starts_with(char::is_uppercase) {
+            let offset = current[..range.start].encode_utf16().count();
             let structural = object([
                 ("op", Value::string("replace")),
                 ("offset", Value::string(&offset.to_string())),
@@ -66,10 +33,10 @@ pub(super) fn edit(source: &str, changes: &[Value]) -> Result<String, String> {
             }
         }
 
-        current.replace_range(position..position + old.len(), new);
+        current.replace_range(range, new);
     }
 
-    if current == source {
+    if loom_strings::equal(&current, source) {
         return Err("the edits change nothing".into());
     }
     Ok(current)
@@ -113,6 +80,52 @@ mod tests {
             edit("Text(\"before\").id(\"caption\")", &edits).unwrap(),
             "Text(\"after\").id(\"title\")"
         );
+    }
+
+    #[test]
+    fn preview_edits_replace_whole_characters_in_the_current_source() {
+        let edits = [
+            row([("old", Value::string("Café")), ("new", Value::string("茶"))]),
+            row([("old", Value::string("茶")), ("new", Value::string("Tea"))]),
+        ];
+        assert_eq!(
+            edit("Text(\"a\u{301} Cafe\u{301} 뒤\")\r\n", &edits).unwrap(),
+            "Text(\"a\u{301} Tea 뒤\")\r\n"
+        );
+    }
+
+    #[test]
+    fn preview_edits_mix_unicode_view_replacement_and_modifiers() {
+        let edits = [
+            row([
+                ("old", Value::string(r#"Text("Café")"#)),
+                ("new", Value::string(r#"Text("Tea").id("cup")"#)),
+            ]),
+            row([
+                ("op", Value::string("addModifier")),
+                ("element", Value::string("cup")),
+                ("value", Value::string("padding(8)")),
+            ]),
+        ];
+        let source = "VStack { Text(\"🚀\")\nText(\"Cafe\u{301}\") }";
+        assert_eq!(
+            edit(source, &edits).unwrap(),
+            "VStack { Text(\"🚀\")\nText(\"Tea\").id(\"cup\").padding(8) }"
+        );
+    }
+
+    #[test]
+    fn preview_edits_reject_ambiguous_partial_and_equivalent_matches() {
+        for (text, old, new, error) in [
+            ("Café Cafe\u{301}", "Café", "Tea", "occurs more than once"),
+            ("u\u{301}", "u", "x", "not in the screen"),
+            ("👩‍💻", "👩", "x", "not in the screen"),
+            ("Café", "Café", "Cafe\u{301}", "the edits change nothing"),
+        ] {
+            let change = row([("old", Value::string(old)), ("new", Value::string(new))]);
+            let result = edit(&format!("Text(\"{text}\")"), &[change]);
+            assert!(result.unwrap_err().contains(error), "{text}");
+        }
     }
 
     #[test]
