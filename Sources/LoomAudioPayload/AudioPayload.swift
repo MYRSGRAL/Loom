@@ -108,15 +108,15 @@ public struct LoomAudioPayload: Equatable {
         return samples[start..<(start + frames)]
     }
 
-    public func validate(limits: LoomAudioLimits) throws {
-        guard Self.validFormat(channels: channels, rate: sampleRate, frames: frames, limits: limits),
-              let count = Self.sampleCount(frames: frames, channels: channels),
-              samples.count == count else { throw LoomAudioPayloadError.badFormat }
-        guard frames <= limits.maxFrames(sampleRate: sampleRate), byteCount <= limits.maxPayloadBytes else {
-            throw LoomAudioPayloadError.limitExceeded
-        }
-        for sample in samples where !Self.validSample(sample) {
-            throw LoomAudioPayloadError.badSamples
+    @inlinable public func validate(limits: LoomAudioLimits) throws {
+        let error = loom_audio_validate(samples, samples.count, Int64(sampleRate), Int64(channels), Int64(frames),
+                                        limits.maxSeconds, Int64(limits.maxPayloadBytes), Int64(limits.minSampleRate),
+                                        Int64(limits.maxSampleRate), Int64(limits.maxChannels))
+        switch error {
+        case 0: return
+        case LoomAudioPayloadError.limitExceeded.rawValue: throw LoomAudioPayloadError.limitExceeded
+        case LoomAudioPayloadError.badSamples.rawValue: throw LoomAudioPayloadError.badSamples
+        default: throw LoomAudioPayloadError.badFormat
         }
     }
 
@@ -203,16 +203,6 @@ public struct LoomAudioPayload: Equatable {
         let header = loom_audio_payload_header(magic, word(4), word(8), word(12), data.count, limits.bridged)
         guard header.error == 0 else { throw LoomAudioPayloadError(rawValue: header.error) ?? .badFormat }
         return header
-    }
-
-    private static func validFormat(channels: Int, rate: Int, frames: Int, limits: LoomAudioLimits) -> Bool {
-        channels > 0 && channels <= limits.maxChannels && rate > 0 &&
-            rate >= limits.minSampleRate && rate <= limits.maxSampleRate && frames > 0
-    }
-
-    private static func sampleCount(frames: Int, channels: Int) -> Int? {
-        let (count, overflow) = frames.multipliedReportingOverflow(by: channels)
-        return overflow ? nil : count
     }
 
     private static func validSample(_ sample: Float) -> Bool {

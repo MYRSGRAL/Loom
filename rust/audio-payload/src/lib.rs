@@ -129,19 +129,32 @@ impl Payload {
     }
 
     pub fn validate(&self, limits: Limits) -> Result<(), Error> {
-        let frames = usize::try_from(self.frames).map_err(|_| Error::BadFormat)?;
-        let channels = usize::try_from(self.channels).map_err(|_| Error::BadFormat)?;
-        if !limits.allows_format(self.rate, channels)
+        Self::validate_samples(self.rate, self.channels, self.frames, &self.samples, limits)
+    }
+
+    #[inline]
+    pub fn validate_samples(
+        rate: i64,
+        channels: i64,
+        frames: i64,
+        samples: &[f32],
+        limits: Limits,
+    ) -> Result<(), Error> {
+        let frames = usize::try_from(frames).map_err(|_| Error::BadFormat)?;
+        let channels = usize::try_from(channels).map_err(|_| Error::BadFormat)?;
+        if !limits.allows_format(rate, channels)
             || frames == 0
-            || frames.checked_mul(channels) != Some(self.samples.len())
+            || frames.checked_mul(channels) != Some(samples.len())
         {
             return Err(Error::BadFormat);
         }
-        limits.payload_size(self.rate, channels, frames)?;
-        if self
-            .samples
+        limits.payload_size(rate, channels, frames)?;
+        let over_limit = |x: &f32| x.to_bits() & 0x7fff_ffff > 4.0f32.to_bits();
+        let (groups, tail) = samples.as_chunks::<4>();
+        if groups
             .iter()
-            .any(|x| x.to_bits() & 0x7fff_ffff > 4.0f32.to_bits())
+            .any(|group| group.iter().fold(false, |bad, x| bad | over_limit(x)))
+            || tail.iter().any(over_limit)
         {
             return Err(Error::BadSamples);
         }

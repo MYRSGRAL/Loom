@@ -1,5 +1,5 @@
 use crate::{FAILED_ANSWER, LoomBridgeAnswer, REFUSED_ANSWER, keep};
-use loom_audio_payload::{Container, Error, Limits, PcmHeader, decode_file, decode_wave};
+use loom_audio_payload::{Container, Error, Limits, Payload, PcmHeader, decode_file, decode_wave};
 
 #[repr(C)]
 pub struct LoomAudioProbe {
@@ -51,15 +51,24 @@ impl From<LoomAudioBounds> for Limits {
     }
 }
 
+pub const BAD_FORMAT: u32 = 4;
+
 fn error_code(error: Error) -> u32 {
     match error {
         Error::Truncated => 1,
         Error::BadMagic => 2,
         Error::UnsupportedVersion => 3,
-        Error::BadFormat => 4,
+        Error::BadFormat => BAD_FORMAT,
         Error::LimitExceeded => 5,
         Error::BadSamples => 6,
         Error::TrailingBytes => 7,
+    }
+}
+
+pub fn validate(samples: &[f32], rate: i64, channels: i64, frames: i64, limits: Limits) -> u32 {
+    match Payload::validate_samples(rate, channels, frames, samples, limits) {
+        Ok(()) => 0,
+        Err(error) => error_code(error),
     }
 }
 
@@ -76,7 +85,7 @@ impl LoomAudioHeader {
         rate: 0,
         channels: 0,
         frames: 0,
-        error: 4,
+        error: BAD_FORMAT,
     };
 
     pub fn read(prefix: &[u8], length: usize, bounds: LoomAudioBounds) -> Self {
@@ -108,7 +117,7 @@ impl LoomAudioResult {
         samples: FAILED_ANSWER,
         rate: 0,
         channels: 0,
-        error: 4,
+        error: BAD_FORMAT,
     };
 
     fn refused(error: Error) -> Self {
@@ -136,7 +145,37 @@ pub fn decode(input: &[u8], bounds: LoomAudioBounds, wave_only: bool) -> LoomAud
 #[cfg(test)]
 mod tests {
     use super::{LoomAudioBounds, LoomAudioProbe};
-    use crate::border::loom_audio_payload_header;
+    use crate::border::{loom_audio_payload_header, loom_audio_validate};
+
+    #[test]
+    fn borrowed_samples_check_format_then_limits_then_amplitude() {
+        let check = |samples: &[f32], frames, max_payload_bytes| {
+            loom_audio_validate(
+                samples.as_ptr(),
+                samples.len(),
+                48000,
+                2,
+                frames,
+                1.0,
+                max_payload_bytes,
+                8000,
+                48000,
+                2,
+            )
+        };
+        assert_eq!(check(&[-4.0, 4.0], 1, 24), 0);
+        assert_eq!(check(&[], 0, 16), 4);
+        assert_eq!(check(&[f32::NAN], 1, 0), 4);
+        assert_eq!(check(&[0.0, f32::NAN], 1, 23), 5);
+        assert_eq!(check(&[0.0, f32::NAN], 1, 24), 6);
+        assert_eq!(check(&[4.0f32.next_up(), 0.0], 1, 24), 6);
+        assert_eq!(check(&[0.0, 0.0], i64::MAX, 24), 4);
+        for index in 0..10 {
+            let mut samples = [0.0; 10];
+            samples[index] = f32::NEG_INFINITY;
+            assert_eq!(check(&samples, 5, 56), 6);
+        }
+    }
 
     #[test]
     fn header_uses_the_encoded_size_without_borrowing_samples() {
