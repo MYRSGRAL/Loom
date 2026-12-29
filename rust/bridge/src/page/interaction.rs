@@ -391,9 +391,7 @@ fn follow_press(live: &mut super::LivePage, event: &Control<'_>, surface: Surfac
         Control::Release { point, cancelled, .. } if live.pressed_search.is_some() => {
             let identity = live.pressed_search.take()?;
             if cancelled { return None; }
-            let Some((_instance, clear)) = live.page.search_clear_release(identity, point, surface.grid.factor).ok()? else {
-                return None;
-            };
+            let (_instance, clear) = live.page.search_clear_release(identity, point, surface.grid.factor).ok()??;
             if clear {
                 if live.page.focused_identity() != Some(identity) {
                     let place = live.page.search_field_place(identity).ok()??;
