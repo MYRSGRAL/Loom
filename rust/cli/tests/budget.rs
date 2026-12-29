@@ -81,4 +81,18 @@ fn budget_reports_the_verdict_without_the_runtime_companion() {
         error.string("error"),
         Some("Unknown or invalid screen budget: prepareMs")
     );
+
+    let companion = fixture
+        .0
+        .join(format!("loomc-runtime{}", env::consts::EXE_SUFFIX));
+    fs::create_dir(companion).unwrap();
+    let broken = Command::new(&executable)
+        .arg("budget")
+        .arg(&page)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(broken.status.code(), Some(1));
+    assert!(broken.stdout.is_empty(), "{broken:?}");
+    assert!(broken.stderr.starts_with(b"loomc-runtime: "), "{broken:?}");
 }
