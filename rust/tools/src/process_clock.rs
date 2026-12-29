@@ -94,18 +94,7 @@ pub(crate) fn process_cpu_time() -> Option<Duration> {
 
 #[cfg(windows)]
 pub fn windows_system_directory() -> Option<std::path::PathBuf> {
-    use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf};
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
-    }
-
-    let mut buffer = [0u16; 32768];
-    let len = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
-    if len == 0 || len >= buffer.len() {
-        return None;
-    }
-    let directory = PathBuf::from(OsString::from_wide(&buffer[..len]));
-    directory.is_absolute().then_some(directory)
+    let root = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("WINDIR"))?;
+    let root = std::path::PathBuf::from(root);
+    root.is_absolute().then(|| root.join("System32"))
 }
