@@ -1,4 +1,5 @@
 mod appearance;
+mod overlays;
 mod view_size;
 mod changes;
 mod edits;
@@ -527,6 +528,7 @@ impl Session<'_> {
 }
 
 pub struct Session<'a> {
+    overlays: Vec<crate::page::effects::Call>,
     published_size: Option<crate::layout::box_model::Size>,
     has_appearance: bool,
     heard: crate::display::PhysicsHeard,
@@ -1745,6 +1747,7 @@ impl<'a> Session<'a> {
             settled,
             compact_at: frame.arena.compaction_threshold(),
             projecting: false,
+            overlays: Vec::new(),
             projects_changes: false,
             batches_activations: false,
             keeps_measured: false,
@@ -1858,7 +1861,7 @@ impl<'a> Session<'a> {
     }
 
     pub fn scene_call<T>(&self, name: &str, arguments: &[Input<'_>], action: bool, answer: impl FnOnce(Values<'_>, Value) -> T) -> Result<T> {
-        if arguments.len() > 16 || !self.document.functions.iter().any(|&id| self.document.constants.string(id) == Some(name)) {
+        if arguments.len() > 16 || !self.hosts.has_physics_call(name) && !self.document.functions.iter().any(|&id| self.document.constants.string(id) == Some(name)) {
             return Err(Error::InvalidReference);
         }
         let constants = &self.document.constants;
@@ -1871,7 +1874,7 @@ impl<'a> Session<'a> {
         } else if name.starts_with("p2d.") {
             let link = self.hosts.game_queries.as_ref().ok_or(Error::InvalidReference)?;
             let host = link.lock().map_err(|_| Error::PageFault)?;
-            if action { host.perform(name, &args, call.values()); } else { host.query(name, &args, &mut call)?; }
+            if action { host.perform(name, &args, call.values()); } else { host.query(name, &args, self.trust, &mut call)?; }
         } else {
             return Err(Error::InvalidReference);
         }
@@ -2237,7 +2240,9 @@ impl<'a> Session<'a> {
         }
     }
     pub fn step(&mut self, events: &[Event<'_>]) -> Result<()> {
-        self.dispatch(events, &[])
+        self.dispatch(events, &[])?;
+        self.keep_overlays();
+        Ok(())
     }
 
     pub fn step_at(&mut self, now: f64, mut events: Vec<Event<'_>>, hosted: bool, tracing: bool, track_positions: bool) -> Result<Vec<usize>> {

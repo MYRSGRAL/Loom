@@ -29,8 +29,10 @@ fn tools(args: &[String]) -> ExitCode {
 fn runtime(args: &[String]) -> io::Result<ExitCode> {
     let companion =
         env::current_exe()?.with_file_name(format!("loomc-runtime{}", env::consts::EXE_SUFFIX));
-    if matches!(args.first().map(String::as_str), Some("budget" | "bench"))
-        && !loom_tools::driver::drives_file(args)
+    if matches!(
+        args.first().map(String::as_str),
+        Some("budget" | "run" | "bench")
+    ) && !loom_tools::driver::drives_file(args)
         && companion
             .symlink_metadata()
             .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
