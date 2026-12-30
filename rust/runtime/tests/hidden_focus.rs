@@ -265,14 +265,15 @@ fn accessibility_skips_a_fully_transparent_control() {
 #[test]
 fn explicit_focus_skips_a_pointer_tilt_that_is_not_visible() {
     let mut page = opened(TILTED_HIDDEN);
-    let hidden = page
-        .snapshot()
-        .unwrap()
-        .access
-        .iter()
-        .find(|node| node.label == "Hidden")
-        .unwrap()
-        .instance;
+    let hidden = {
+        let snapshot = page.snapshot().unwrap();
+        (0..snapshot.session.instances().len())
+            .find_map(|at| {
+                let element = snapshot.layout.element(at)?;
+                (snapshot.layout.id(snapshot.session, element) == "hidden").then_some(at as u32)
+            })
+            .unwrap()
+    };
     input(&mut page, Input::Focus(Some(hidden)), 400.);
     assert!(!page.snapshot().unwrap().access.iter().any(|node| node.focused));
     assert!(!page.ring(None).unwrap());
