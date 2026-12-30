@@ -462,6 +462,10 @@ impl DocumentScene {
             .filter(|name| !name.is_empty())
     }
 
+    pub fn material_images(&self) -> impl Iterator<Item = &str> {
+        self.driver.materials.values().flat_map(material::MaterialProgram::names)
+    }
+
     pub fn gloss_images(&self) -> impl Iterator<Item = &str> {
         let visible = self.trust == Trust::App && self.driver.picture.scene.view.linear;
         self.driver.picture.gloss.values().filter(move |_| visible).flat_map(gloss::Material::names)

@@ -181,6 +181,9 @@ impl Picture {
         self.changed_material.extend(self.gloss.iter().filter(|(key, spec)| spec.slides() && is_shown(**key)).map(|(key, _)| *key));
         self.changed_material.len() > before
     }
+    pub(crate) fn named_textures(&self) -> &HashMap<String, raster::Texture> {
+        &self.textures
+    }
     pub fn texture(&mut self, name: &str, texture: Option<&raster::Texture>) {
         if self.trust != Trust::App {
             return;

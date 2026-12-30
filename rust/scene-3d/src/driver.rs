@@ -196,7 +196,12 @@ impl Driver {
         }
     }
     pub fn texture(&mut self, name: &str, texture: Option<&loom_raster_3d::Texture>) {
-        self.picture.texture(name, texture)
+        self.picture.texture(name, texture);
+        for (&key, material) in &self.materials {
+            if material.names().any(|asset| asset == name) {
+                self.picture.changed_material.push(key);
+            }
+        }
     }
     pub fn model_asset(
         &mut self,
@@ -375,6 +380,7 @@ impl Driver {
             let rigs = rigs.filter_map(|(&id, r)| Some((id, r.clip_bounds?)));
             self.picture.touch_ground(&snapshot, rigs, camera.target);
         }
+        let named_textures = self.picture.named_textures().clone();
         let picture = &mut self.picture.scene;
         let view = &mut picture.view;
         view.eye = camera.position;
@@ -431,7 +437,7 @@ impl Driver {
                 });
                 if let Some(program) = self.materials.get(&key) {
                     item.surface.shader =
-                        program.prepare(item.transform, &picture.view, viewport, size, self.time);
+                        program.prepare(item.transform, &picture.view, viewport, size, self.time, &named_textures);
                 }
             }
         }

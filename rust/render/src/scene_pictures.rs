@@ -650,7 +650,7 @@ impl ScenePictures {
                     state.dark = snapshot.layout.theme.dark;
                 }
                 let mut wanted: Vec<String> = Vec::new();
-                for name in world.document.emitter_images().chain(world.document.gloss_images()) {
+                for name in world.document.emitter_images().chain(world.document.gloss_images()).chain(world.document.material_images()) {
                     if !wanted.iter().any(|existing| existing == name) {
                         wanted.push(name.to_owned());
                     }

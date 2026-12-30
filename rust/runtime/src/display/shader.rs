@@ -482,7 +482,7 @@ fn exact_usize(values: Values<'_>, value: Value) -> Option<usize> {
     Some(n as usize)
 }
 
-fn parse_texture(values: Values<'_>, item: Value) -> Result<Option<ShaderTexture>> {
+pub fn parse_texture(values: Values<'_>, item: Value) -> Result<Option<ShaderTexture>> {
     let Value::Record(_) = item else {
         return Ok(None);
     };

@@ -1,6 +1,9 @@
 use super::*;
 use loom_raster_3d::{MaterialPoint, MaterialShader};
-use loom_shader_program::{Input, Kind, Machine};
+use loom_runtime::display::{parse_texture, ShaderTexture, TextureSource, TextureFilter, TextureWrap};
+use loom_shader_program::{Image, Input, Kind, Machine, Detail};
+
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 impl DocumentScene {
@@ -43,6 +46,7 @@ impl<const N: usize> Machines<N> {
 pub(crate) struct MaterialProgram {
     executor: Arc<Executor>,
     args: [V4; 8],
+    textures: [Option<ShaderTexture>; 2],
 }
 impl MaterialProgram {
     pub(super) fn read(r: Record<'_>, programs: &mut shaders::Programs) -> Option<Self> {
@@ -60,9 +64,20 @@ impl MaterialProgram {
             programs.materials.insert(name.to_owned(), executor.clone());
             executor
         };
+        let mut textures = [None, None];
+        for (slot, item) in r.list("textures").unwrap_or_default().iter().take(2).enumerate() {
+            textures[slot] = parse_texture(r.values, *item).ok().flatten();
+        }
         Some(Self {
             executor,
             args: shaders::arguments(r),
+            textures,
+        })
+    }
+    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
+        self.textures.iter().flatten().filter_map(|texture| match &texture.source {
+            TextureSource::Asset(name) | TextureSource::Element(name) => Some(&**name),
+            TextureSource::Numbers { .. } => None,
         })
     }
     pub(crate) fn reads_time(&self) -> bool {
@@ -75,6 +90,7 @@ impl MaterialProgram {
         viewport: [usize; 2],
         size: [f32; 2],
         time: f64,
+        named: &HashMap<String, loom_raster_3d::Texture>,
     ) -> Option<Arc<dyn MaterialShader>> {
         let eye = view.eye;
         let [x, y, z] = view.light.towards_sun;
@@ -98,6 +114,7 @@ impl MaterialProgram {
             scale: (viewport[0] as f32 / size[0].max(1.)).min(viewport[1] as f32 / size[1].max(1.)),
             eye,
             local_eye,
+            textures: self.textures.clone().map(|texture| texture.and_then(|texture| MaterialTexture::new(texture, named))),
         }))
     }
 }
@@ -123,6 +140,7 @@ struct BoundMaterial {
     scale: f32,
     eye: V,
     local_eye: V,
+    textures: [Option<MaterialTexture>; 2],
 }
 impl std::fmt::Debug for BoundMaterial {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -170,7 +188,44 @@ impl BoundMaterial {
             Input::SurfaceLocalView,
             &lanes(&points, |p| unit(sub(self.local_eye, p.local))),
         );
-        machine.run(u32::MAX)
+        machine.run_with(u32::MAX, &mut |image, uv, detail| {
+            let slot = match image { Image::Input0 => 0, Image::Input1 => 1, _ => return [0.; 4] };
+            self.textures[slot].as_ref().map_or([0.; 4], |texture| texture.sample(uv, detail))
+        })
+    }
+}
+
+#[derive(Clone)]
+enum MaterialTexture {
+    Image { texture: Arc<loom_raster_3d::Texture>, wrap: loom_raster_3d::WrapMode, filter: loom_raster_3d::Filter },
+    Scalar { texture: loom_raster_3d::ScalarTexture, wrap: loom_raster_3d::WrapMode },
+}
+impl MaterialTexture {
+    fn new(spec: ShaderTexture, named: &HashMap<String, loom_raster_3d::Texture>) -> Option<Self> {
+        let wrap = match spec.wrap {
+            TextureWrap::Clamp => loom_raster_3d::WrapMode::Clamp,
+            TextureWrap::Repeat => loom_raster_3d::WrapMode::Repeat,
+            TextureWrap::Mirror => loom_raster_3d::WrapMode::Mirror,
+            TextureWrap::Zero => loom_raster_3d::WrapMode::Zero,
+        };
+        let filter = match spec.filter {
+            TextureFilter::Nearest => loom_raster_3d::Filter::Nearest,
+            TextureFilter::Linear => loom_raster_3d::Filter::Linear,
+            TextureFilter::Trilinear => loom_raster_3d::Filter::Trilinear,
+        };
+        match spec.source {
+            TextureSource::Asset(name) | TextureSource::Element(name) => named.get(&*name).cloned().map(|texture| Self::Image { texture: Arc::new(texture), wrap, filter }),
+            TextureSource::Numbers { width, height, values } => loom_raster_3d::ScalarTexture::new(width as usize, height as usize, values.to_vec()).ok().map(|texture| Self::Scalar { texture, wrap }),
+        }
+    }
+    fn sample(&self, uv: [f32; 2], detail: Detail) -> [f32; 4] {
+        match self {
+            Self::Image { texture, wrap, filter } => match detail {
+                Detail::Level(level) => texture.sample_lod(uv, level, *wrap, *filter, false),
+                Detail::Step { .. } => texture.sample_lod(uv, 0., *wrap, *filter, false),
+            },
+            Self::Scalar { texture, wrap } => texture.sample(uv, *wrap),
+        }
     }
 }
 fn lanes<const N: usize, const M: usize>(
@@ -244,6 +299,7 @@ fn bound(source: &str, name: &str) -> BoundMaterial {
         scale: 2.,
         eye: [0., 3., 9.],
         local_eye: [0., 3., 9.],
+        textures: [None, None],
     }
 }
 
@@ -349,4 +405,21 @@ fn many_points_get_the_colors_of_single_points() {
             }
         }
     }
+}
+
+
+#[test]
+fn material_shader_samples_numeric_texture_inputs() {
+    let mut material = bound(
+        "LOOM_MATERIAL(texture) { return inputs.sample0(float2(0.75, 0.5)); }",
+        "texture",
+    );
+    let source = ShaderTexture {
+        source: TextureSource::Numbers { width: 2, height: 1, values: std::sync::Arc::from([0.25, 1.0]) },
+        wrap: TextureWrap::Clamp,
+        filter: TextureFilter::Nearest,
+    };
+    material.textures[0] = MaterialTexture::new(source, &HashMap::new());
+    let color = material.shade(MaterialPoint::default());
+    assert_eq!(color, [1., 0., 0., 1.]);
 }
