@@ -37,6 +37,7 @@ mod measurements;
 mod media_slots;
 pub(crate) use media_slots::lifted;
 mod projection;
+mod pin_plan;
 mod queries;
 mod pointer;
 mod row_ways;

@@ -77,15 +77,6 @@ final class RowPins {
         if state.before != nil { release = (duration, timing) }
     }
 
-    func update(_ screen: Screen) {
-        (moved, held, heldIds, twinStamp) = (false, [], [], nil)
-        for pass in 0...4 {
-            state.collect(in: screen.runtime.root)
-            guard place(screen), pass < 4 else { return }
-            screen.layOut()
-        }
-    }
-
     #if LOOM_PORTABLE
     func update(_ screen: Screen, on page: RustHostedPage, again: () -> Bool) -> Bool {
         moved = false
@@ -131,7 +122,7 @@ final class RowPins {
         let runtime = screen.runtime, time = screen.clock.advanced, offset = scroll.scrollOffset.y, viewport = scroll.frame.height
         let end = way.last ?? offset
         if let changed = state.updateWindow(rows: rows, at: end, viewport: viewport, in: runtime) { return changed }
-        let result = state.place(scroll: scroll, rows: rows, scale: screen.painter.scale, heldAlong: way.isEmpty ? [offset] : way, awayAt: end, allowHop: !screen.reducesMotion) { _, step in
+        let result = state.place(scroll: scroll, rows: rows, runtime: runtime, scale: screen.painter.scale, heldAlong: way.isEmpty ? [offset] : way, awayAt: end, allowHop: !screen.reducesMotion) { _, step in
             let id = ObjectIdentifier(step.element)
             if let active = moves[id]?.filter({ time < $0.start + $0.duration }) { moves[id] = active.isEmpty ? nil : active }
             if let hop = step.hop {
@@ -142,7 +133,7 @@ final class RowPins {
         if let release {
             self.release = nil
             let curve = LoomTimingCurve(release.timing)
-            for motion in state.release(duration: release.duration, canAnimate: !screen.reducesMotion) {
+            for motion in state.release(duration: release.duration, canAnimate: !screen.reducesMotion, runtime: runtime) {
                 moves[ObjectIdentifier(motion.element), default: []].append(Move(start: time, duration: release.duration, curve: curve, progress: motion.progress, values: motion.values))
             }
         }

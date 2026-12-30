@@ -4,6 +4,8 @@ import LoomCompiler
 import XCTest
 
 final class RowPinPlanTests: XCTestCase {
+    private lazy var pinRuntime = LoomRustSession(document: try! LoomCompiler.compile("Text(\"test\")"), trust: .app)
+
     private func rows(_ heights: [CGFloat], origin: CGFloat = 0, keys: [Int]? = nil) -> LoomPinRows {
         var offsets: [CGFloat] = [], y: CGFloat = 0
         for height in heights {
@@ -27,7 +29,7 @@ final class RowPinPlanTests: XCTestCase {
 
     func testPlacementAlongAPathKeepsBothHostFormulas() throws {
         let pin = try spec(["from": .int(1), "to": .int(2), "line": .double(0.3)])
-        let plan = LoomRowPinPlan([(pin, 10)], rows: rows([20.3, 20, 100, 45, 45]), viewport: 80)
+        let plan = LoomRowPinPlan([(pin, 10)], rows: rows([20.3, 20, 100, 45, 45]), viewport: 80, runtime: pinRuntime)
         let item = try XCTUnwrap(plan.items[0])
         let glides: [[CGFloat]] = [[], [0], [0, 30], [12, -8, 0], [400]]
         for offset in [CGFloat(-20), 0, 8, 30.3, 70, 150] {
@@ -217,20 +219,20 @@ final class RowPinPlanTests: XCTestCase {
     func testReleaseFallsBackToOldRowsWhenThePinWasNotPlaced() throws {
         let pin = try spec(["from": .int(1), "to": .int(2)])
         let oldRows = rows([20, 30, 50])
-        let plan = LoomRowPinPlan([(pin, 10)], rows: rows([20, 30, 60]), viewport: 100)
+        let plan = LoomRowPinPlan([(pin, 10)], rows: rows([20, 30, 60]), viewport: 100, runtime: pinRuntime)
         let item = try XCTUnwrap(plan.items[0])
         let end = item.pin.placed(at: 30)
-        let fromRows = try XCTUnwrap(end.release(from: nil, rows: oldRows, spec: pin, height: 10, viewport: 100, offset: 0, previousTop: nil, to: 0))
-        let start = try XCTUnwrap(pin.pin(in: oldRows, height: 10, viewport: 100)?.placed(at: 0))
-        let expected = try XCTUnwrap(end.release(from: start, previousTop: nil, to: 0))
+        let fromRows = try XCTUnwrap(end.release(from: nil, rows: oldRows, spec: pin, height: 10, viewport: 100, offset: 0, previousTop: nil, to: 0, runtime: pinRuntime))
+        let start = try XCTUnwrap(pin.pin(in: oldRows, height: 10, viewport: 100, runtime: pinRuntime)?.placed(at: 0))
+        let expected = try XCTUnwrap(end.release(from: start, previousTop: nil, to: 0, runtime: pinRuntime))
         XCTAssertEqual(fromRows.progress, expected.progress)
         XCTAssertEqual(fromRows.values, expected.values)
         let known = LoomSpanPin(start: 50, end: 150, height: 10, line: 0)
-        let fromKnown = try XCTUnwrap(end.release(from: known, rows: oldRows, spec: pin, height: 10, viewport: 100, offset: 0, previousTop: 12, to: 0))
-        let expectedKnown = try XCTUnwrap(end.release(from: known, previousTop: 12, to: 0))
+        let fromKnown = try XCTUnwrap(end.release(from: known, rows: oldRows, spec: pin, height: 10, viewport: 100, offset: 0, previousTop: 12, to: 0, runtime: pinRuntime))
+        let expectedKnown = try XCTUnwrap(end.release(from: known, previousTop: 12, to: 0, runtime: pinRuntime))
         XCTAssertEqual(fromKnown.progress, expectedKnown.progress)
         XCTAssertEqual(fromKnown.values, expectedKnown.values)
-        XCTAssertNil(end.release(from: nil, rows: nil, spec: pin, height: 10, viewport: 100, offset: 0, previousTop: nil, to: 0))
+        XCTAssertNil(end.release(from: nil, rows: nil, spec: pin, height: 10, viewport: 100, offset: 0, previousTop: nil, to: 0, runtime: pinRuntime))
     }
 
     func testRowPinStatePrunesRemovedPinsResetsScrollAndControlsHopsAndRelease() throws {
@@ -257,36 +259,36 @@ final class RowPinPlanTests: XCTestCase {
 
         state.collect(in: root)
         scroll.scrollOffset.y = 440
-        _ = state.place(scroll: scroll, rows: list, scale: 1, heldAlong: [440], awayAt: 440, allowHop: true)
+        _ = state.place(scroll: scroll, rows: list, runtime: pinRuntime, scale: 1, heldAlong: [440], awayAt: 440, allowHop: true)
         XCTAssertEqual(state.shift(for: topic, following: true), 28)
         XCTAssertNil(state.shift(for: topic, following: false))
 
         scroll.scrollOffset.y = 460
         var hops: [CGFloat] = []
-        _ = state.place(scroll: scroll, rows: list, scale: 1, heldAlong: [460], awayAt: 460, allowHop: true) { _, step in
+        _ = state.place(scroll: scroll, rows: list, runtime: pinRuntime, scale: 1, heldAlong: [460], awayAt: 460, allowHop: true) { _, step in
             if step.element === topic, let hop = step.hop { hops.append(hop) }
         }
         XCTAssertEqual(hops, [-32])
 
         scroll.scrollOffset.y = 440
         hops = []
-        _ = state.place(scroll: scroll, rows: list, scale: 1, heldAlong: [440], awayAt: 440, allowHop: false) { _, step in
+        _ = state.place(scroll: scroll, rows: list, runtime: pinRuntime, scale: 1, heldAlong: [440], awayAt: 440, allowHop: false) { _, step in
             if step.element === topic, let hop = step.hop { hops.append(hop) }
         }
         XCTAssertEqual(hops, [])
 
         state.hold(list: LoomRowPinList(scroll: scroll, rows: list))
         scroll.scrollOffset.y = 460
-        _ = state.place(scroll: scroll, rows: list, scale: 1, heldAlong: [460], awayAt: 460, allowHop: true) { _, step in
+        _ = state.place(scroll: scroll, rows: list, runtime: pinRuntime, scale: 1, heldAlong: [460], awayAt: 460, allowHop: true) { _, step in
             if step.element === topic, let hop = step.hop { hops.append(hop) }
         }
         XCTAssertEqual(hops, [])
-        let released = state.release(duration: 1, canAnimate: true)
+        let released = state.release(duration: 1, canAnimate: true, runtime: pinRuntime)
         XCTAssertTrue(released.contains { $0.element === topic && $0.values == [-32, 0] })
         XCTAssertNil(state.before)
 
         state.hold(list: LoomRowPinList(scroll: scroll, rows: list))
-        XCTAssertEqual(state.release(duration: 1, canAnimate: false).count, 0)
+        XCTAssertEqual(state.release(duration: 1, canAnimate: false, runtime: pinRuntime).count, 0)
         XCTAssertNil(state.before)
 
         topic.updateStyle { $0.rowPin = .null }

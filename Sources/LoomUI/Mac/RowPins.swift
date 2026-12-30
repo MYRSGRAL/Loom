@@ -51,11 +51,12 @@ final class LoomRowPins: LoomViewPlugin {
     }
 
     func release(duration: Double, timing: CAMediaTimingFunction) {
-        let animated = duration > 0 && view?.window != nil && !reducesMotion
+        guard let view else { return }
+        let animated = duration > 0 && view.window != nil && !reducesMotion
         heldOrigin = nil; if !animated { rowSlide = nil }
         place()
-        let motions = state.release(duration: duration, canAnimate: animated), slide = rowSlide
-        guard let view, !motions.isEmpty else { rowSlide = nil; return }
+        let motions = state.release(duration: duration, canAnimate: animated, runtime: view.runtime), slide = rowSlide
+        guard !motions.isEmpty else { rowSlide = nil; return }
         releasing = true
         let retiring = state.hasDepartingPins && slide != nil
         if retiring {
@@ -96,7 +97,7 @@ final class LoomRowPins: LoomViewPlugin {
         let allowHop = view.window != nil && !reducesMotion && glide == nil && !source.isGliding(scroll) && offset == scroll.clampedScrollOffset(offset)
         LoomLayerTransaction.still {
             if scrolling, !releasing, glide == nil, follower.isEmpty, view.rustPage?.slidePins([.string("scrollPins"), .double(offset)], state) == true { return }
-            result = state.place(scroll: scroll, rows: rows, scale: view.content.contentsScale, heldAlong: [offset] + (glide?.offsets ?? []).map { offset + $0 }, awayAt: offset, allowHop: allowHop, keepDeparting: rowSlide != nil) { plan, step in
+            result = state.place(scroll: scroll, rows: rows, runtime: view.runtime, scale: view.content.contentsScale, heldAlong: [offset] + (glide?.offsets ?? []).map { offset + $0 }, awayAt: offset, allowHop: allowHop, keepDeparting: rowSlide != nil) { plan, step in
                 if step.moved && (!live || step.element.renderObject != nil || step.shift == 0 || !LoomView.isPosed(step.element)) { view.refreshTransform(step.element) }
                 apply(step, in: view, direct: live && glide == nil, scrolling: scrolling, glide: glide) { path in
                     plan.glide(step.item, times: path.times, offsets: path.offsets, from: offset)

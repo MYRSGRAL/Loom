@@ -1,9 +1,12 @@
+import LoomCompiler
 import Foundation
 @testable import LoomCore
 @testable import LoomUI
 import XCTest
 
 final class RowPinPlanTests: XCTestCase {
+    private lazy var pinRuntime = LoomRustSession(document: try! LoomCompiler.compile("Text(\"test\")"), trust: .app)
+
     private func rows(_ heights: [CGFloat], origin: CGFloat = 0) -> LoomPinRows {
         var offsets: [CGFloat] = [], y: CGFloat = 0
         for height in heights { offsets.append(y); y += height }
@@ -18,19 +21,19 @@ final class RowPinPlanTests: XCTestCase {
     func testStackedPlacementAndReleaseFollowTheActualLeader() throws {
         let first = try spec(["from": .int(0), "to": .int(2)])
         let next = try spec(["from": .int(1), "to": .int(2), "level": .int(1)])
-        let plan = LoomRowPinPlan([(first, 30), (next, 24)], rows: rows([30, 24, 500]), viewport: 400)
+        let plan = LoomRowPinPlan([(first, 30), (next, 24)], rows: rows([30, 24, 500]), viewport: 400, runtime: pinRuntime)
         let item = try XCTUnwrap(plan.items[1])
         let place = plan.placement(item, at: 100, scale: 1, glide: [])
         XCTAssertEqual(place.leader, 0)
         XCTAssertEqual(place.top, 130)
         XCTAssertEqual(place.shift, 30)
         let rest = item.pin.placed(at: 100)
-        let leaving = try XCTUnwrap(rest.release(from: rest, previousTop: place.shift, to: 0))
+        let leaving = try XCTUnwrap(rest.release(from: rest, previousTop: place.shift, to: 0, runtime: pinRuntime))
         XCTAssertEqual(leaving.progress, [0, 1])
         XCTAssertEqual(leaving.values, [30, 0])
-        let entering = try XCTUnwrap(rest.release(from: rest, previousTop: nil, to: 30))
+        let entering = try XCTUnwrap(rest.release(from: rest, previousTop: nil, to: 30, runtime: pinRuntime))
         XCTAssertEqual(entering.values, [-30, 0])
-        XCTAssertNil(rest.release(from: rest, previousTop: 0.25, to: 0))
+        XCTAssertNil(rest.release(from: rest, previousTop: 0.25, to: 0, runtime: pinRuntime))
     }
 
     func testASpecNeedsAFirstRowAndSpansOneRowWithoutALastOne() throws {
@@ -39,23 +42,23 @@ final class RowPinPlanTests: XCTestCase {
         let one = try spec(["from": .int(2)])
         XCTAssertEqual(one.reach, .row(.int(2)))
         XCTAssertEqual(one.edge, .top)
-        let pin = try XCTUnwrap(one.pin(in: rows([10, 20, 30, 40], origin: 5), height: 8, viewport: 100))
+        let pin = try XCTUnwrap(one.pin(in: rows([10, 20, 30, 40], origin: 5), height: 8, viewport: 100, runtime: pinRuntime))
         XCTAssertEqual(pin, LoomSpanPin(start: 35, end: 65, height: 8, line: 0))
-        XCTAssertNil(try spec(["from": .int(9)]).pin(in: rows([10]), height: 8, viewport: 100))
+        XCTAssertNil(try spec(["from": .int(9)]).pin(in: rows([10]), height: 8, viewport: 100, runtime: pinRuntime))
     }
 
     func testASectionEndsWhereTheNextOneBeginsOrWithTheList() throws {
         let list = rows([10, 20, 30, 40], origin: 5)
-        XCTAssertEqual(try spec(["from": .int(0), "until": .int(2)]).pin(in: list, height: 8, viewport: 100)?.end, 35)
-        XCTAssertEqual(try spec(["from": .int(2), "until": .null]).pin(in: list, height: 8, viewport: 100)?.end, 105)
-        XCTAssertNil(try spec(["from": .int(2), "until": .int(1)]).pin(in: list, height: 8, viewport: 100))
-        XCTAssertNil(try spec(["from": .int(2), "until": .int(7)]).pin(in: list, height: 8, viewport: 100))
-        XCTAssertNil(try spec(["from": .int(2), "to": .int(1)]).pin(in: list, height: 8, viewport: 100))
+        XCTAssertEqual(try spec(["from": .int(0), "until": .int(2)]).pin(in: list, height: 8, viewport: 100, runtime: pinRuntime)?.end, 35)
+        XCTAssertEqual(try spec(["from": .int(2), "until": .null]).pin(in: list, height: 8, viewport: 100, runtime: pinRuntime)?.end, 105)
+        XCTAssertNil(try spec(["from": .int(2), "until": .int(1)]).pin(in: list, height: 8, viewport: 100, runtime: pinRuntime))
+        XCTAssertNil(try spec(["from": .int(2), "until": .int(7)]).pin(in: list, height: 8, viewport: 100, runtime: pinRuntime))
+        XCTAssertNil(try spec(["from": .int(2), "to": .int(1)]).pin(in: list, height: 8, viewport: 100, runtime: pinRuntime))
     }
 
     func testABottomPinHoldsAboveTheViewportBottomInsideItsInsets() throws {
         let photo = try spec(["from": .int(1), "to": .int(3), "edge": .string("bottom"), "line": .double(12), "top": .double(3), "bottom": .double(7)])
-        let pin = try XCTUnwrap(photo.pin(in: rows([100, 50, 50, 50, 100]), height: 36, viewport: 200))
+        let pin = try XCTUnwrap(photo.pin(in: rows([100, 50, 50, 50, 100]), height: 36, viewport: 200, runtime: pinRuntime))
         XCTAssertEqual(pin, LoomSpanPin(start: 103, end: 243, height: 36, line: 152))
         XCTAssertEqual(pin.top(at: 0), 152)
         XCTAssertEqual(pin.top(at: 100), 207)
@@ -65,7 +68,7 @@ final class RowPinPlanTests: XCTestCase {
     func testAGlideFollowsTheHeldTopAtEverySample() throws {
         let list = rows([30, 400, 30, 400, 30, 400])
         let specs = try [0, 2, 4].map { (try spec(["from": .int($0), "to": .int($0 + 1), "line": .double(10)]), CGFloat(30)) }
-        let plan = LoomRowPinPlan(specs, rows: list, viewport: 300)
+        let plan = LoomRowPinPlan(specs, rows: list, viewport: 300, runtime: pinRuntime)
         let times = (0 ... 20).map { Double($0) / 20 }, offsets = (0 ... 20).map { CGFloat($0) * 40 }
         let items = plan.items.compactMap { $0 }
         XCTAssertEqual(items.map { plan.glide($0, times: times, offsets: offsets, from: 0).times.count - times.count }, [1, 1, 0])

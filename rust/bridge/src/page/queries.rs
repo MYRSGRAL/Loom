@@ -1418,6 +1418,12 @@ pub(super) fn answer(id: u64, live: &mut LivePage, request: &[Input<'_>], reason
             if !page.turn_told(id as u64, action, number(now)?, &mut live.metrics).ok()? { return None }
             w.byte(1)?;
         }
+        [Input::Text("scrollPins"), Input::Text("resolve"), viewport, origin, Input::List(specs)] => {
+            super::pin_plan::resolve(super::input::number(viewport)?, super::input::number(origin)?, specs, &mut w)?;
+        }
+        [Input::Text("scrollPins"), Input::Text("motion"), end, old, from, to] => {
+            super::pin_plan::motion(end, old, from, to, &mut w)?;
+        }
         [Input::Text("scrollPins"), offset, ref args @ ..] => {
             use loom_runtime::{display::PinSpan, identity::InstanceId};
             let offset = number(offset)?;
