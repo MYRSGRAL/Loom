@@ -5437,49 +5437,9 @@ mod glass_touch {
 }
 
 use loom_glass::{
-    Point as GlassPoint, Rect as GlassRect, Size as GlassSize,
-    press::{Press as GlassPress, PressDisplay, PressMotion, PressState, PressTiming},
+    Size as GlassSize,
     segments::{SegmentSize, SegmentedLayout},
 };
-
-#[repr(C)]
-struct PressSizes {
-    scale: f64,
-    little: f64,
-    big: f64,
-    side: f64,
-}
-
-impl Default for PressSizes {
-    fn default() -> Self {
-        Self { scale: 1.0, little: 0.0, big: 0.0, side: 0.0 }
-    }
-}
-
-control_calls! {
-    fn loom_glass_press_initial() -> PressMotion = PressMotion::default(), PressMotion::default();
-    fn loom_glass_press_begin(m:PressMotion, p:GlassPoint, t:f64, timing:PressTiming, lead:f64) -> PressMotion = m, {
-        let mut next = m;
-        next.press(p, t, timing, lead, false);
-        next
-    };
-    fn loom_glass_press_drag(m:PressMotion, p:GlassPoint, t:f64, distance:f64) -> PressMotion = m, {
-        let mut next = m;
-        next.drag(p, t, distance);
-        next
-    };
-    fn loom_glass_press_end(m:PressMotion, p:GlassPoint, t:f64, timing:PressTiming) -> PressMotion = m, {
-        let mut next = m;
-        next.release(p, t, timing, None);
-        next
-    };
-    fn loom_glass_press_state(m:PressMotion, t:f64, d:PressDisplay) -> PressState = PressState::REST, m.state(t, d);
-    fn loom_glass_press_sizes(w:f64, h:f64) -> PressSizes = PressSizes::default(), {
-        let (little, big) = GlassPress::glow_levels(w);
-        PressSizes { scale: GlassPress::pressed_scale_for(w, h), little, big, side: GlassPress::glow_side(w, h) }
-    };
-    fn loom_glass_lens_source(r:GlassRect, scale:f64) -> GlassSize = GlassSize::default(), GlassPress::lens_source_size(r, scale);
-}
 
 fn segment_named(bytes: &[u8]) -> Option<SegmentSize> {
     std::str::from_utf8(bytes).ok().and_then(SegmentSize::from_name)
@@ -6101,33 +6061,6 @@ extern "C" fn loom_access_named(name: *const u8, length: usize) -> u8 {
         if length > 32 { return 255; }
         shown_string(name, length, Role::named).map_or(255, |r| r as u8)
     })
-}
-
-use crate::tab_lens as tab;
-
-fn tab_times<T: Default>(values: *const f64, count: usize, work: impl FnOnce(&[f64]) -> T) -> T {
-    if count == 0 {
-        return work(&[]);
-    }
-    lend(values, count, |list| list.map(work).unwrap_or_default())
-}
-
-control_calls! {
-    fn loom_tab_motion_new(tabs:bool) -> LoomBridgeAnswer = FAILED_ANSWER, tab::new(tabs);
-    fn loom_tab_motion_copy(id:u64) -> LoomBridgeAnswer = FAILED_ANSWER, tab::copy(id);
-    fn loom_tab_motion_follows(id:u64, tabs:bool) -> () = (), tab::with(id, |s| s.follows_tabs = tabs);
-    fn loom_tab_motion_place(id:u64, target:ControlRect, progress:f64) -> () = (), tab::place(id, target, progress);
-    fn loom_tab_motion_move(id:u64, target:ControlRect, progress:f64, receipt:f64) -> () = (), tab::move_to(id, target, progress, receipt);
-    fn loom_tab_motion_remove(id:u64) -> () = (), tab::with(id, |s| s.remove());
-    fn loom_tab_motion_until(id:u64, time:f64) -> bool = false, tab::with(id, |s| { s.start(time); s.has_queued() });
-    fn loom_tab_motion_settled(id:u64, time:f64) -> bool = false, tab::with(id, |s| s.is_settled(time));
-    fn loom_tab_motion_start(id:u64, start:tab::Start, clock:tab::Clock, known:*const f64, count:usize) -> tab::Queue = Default::default(),
-        tab_times(known, count, |targets| tab::start(id, start, clock, targets));
-    fn loom_tab_motion_sample(id:u64, mode:u32, time:f64, input:ControlRect, clock:tab::Clock,
-                              known:*const f64, count:usize, links:*const f64, length:usize) -> tab::Sample = Default::default(),
-        tab_times(known, count, |targets| tab_times(links, length, |times| tab::sample(id, mode, time, input, clock, targets, times)));
-    fn loom_tab_motion_centers(id:u64, center:f64, start:f64, progress:f64, time:f64, period:f64, has_period:bool) -> () = (),
-        tab::with(id, |s| s.follow_centers(center, start, progress, time, has_period.then_some(period)));
 }
 
 use crate::navigation::{self as nav, DragInput};
