@@ -142,6 +142,9 @@ pub(super) fn mix(mode: u32, image: bool, below: [f32; 4], drawn: [f32; 4], opac
     if drawn[3] <= 0. {
         return below;
     }
+    if mode == 17 && !image {
+        return std::array::from_fn(|i| (below[i] + drawn[i] * opacity).min(1.));
+    }
     let straight = [drawn[0] / drawn[3], drawn[1] / drawn[3], drawn[2] / drawn[3], drawn[3] * opacity];
     let top = over(mode, image, below, straight, 1.);
     std::array::from_fn(|i| top[i] + below[i] * (1. - top[3]))
@@ -209,6 +212,18 @@ mod tests {
     use super::*;
     use crate::{Frame, geometry::Affine};
     use loom_pixels::Image;
+
+    #[test]
+    fn additive_blend_scales_and_clamps_premultiplied_channels() {
+        let below = [0.4, 0.1, 0., 0.5];
+        let drawn = [0.4, 0., 0.4, 0.5];
+        assert_eq!(mix(17, false, below, drawn, 0.5), [0.6, 0.1, 0.2, 0.75]);
+        assert_eq!(mix(17, false, below, drawn, 0.), below);
+        assert_eq!(mix(17, false, [0.8; 4], [0.5; 4], 1.), [1.; 4]);
+        assert_eq!(mix(17, false, below, [0.; 4], 1.), below);
+        assert_ne!(mix(17, true, below, drawn, 1.), mix(17, false, below, drawn, 1.));
+        assert_ne!(mix(16, false, below, drawn, 1.), mix(17, false, below, drawn, 1.));
+    }
 
     #[test]
     fn combining_blended_pixels_matches_the_old_intermediate_image() {

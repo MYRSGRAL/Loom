@@ -4166,3 +4166,28 @@ fn a_shape_without_a_colour_draws_nothing_and_a_background_takes_the_corners_of_
         assert_eq!(alpha, [false, false, true, true, true, true], "{source}");
     }
 }
+
+#[test]
+fn plus_l_adds_the_alpha_of_translucent_layers() {
+    let source = r##"ZStack {
+        Rect().fill("#0000ff80").frame(width: 8, height: 6)
+        Rect().fill("#ff000080").frame(width: 8, height: 6).blend("plusL")
+    }.frame(width: 8, height: 6)"##;
+    let mut page = page(source, 8, 6);
+    let image = snapshot(&mut page, 8, 6, 1);
+    assert_eq!(pixel(&image, 4, 3), [128, 0, 128, 255]);
+}
+
+#[test]
+fn additive_blend_names_keep_their_color_spaces() {
+    let render = |mode: &str| {
+        let source = format!(r##"ZStack {{
+            Rect().fill("#0000ff80").frame(width: 8, height: 6)
+            Rect().fill("#ff000080").frame(width: 8, height: 6).blend("{mode}")
+        }}.frame(width: 8, height: 6)"##);
+        let image = snapshot(&mut page(&source, 8, 6), 8, 6, 1);
+        pixel(&image, 4, 3)
+    };
+    assert_eq!(render("linearDodgeBlendMode"), [128, 0, 128, 255]);
+    assert_ne!(render("linearDodge"), render("plusL"));
+}
