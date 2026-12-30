@@ -41,6 +41,10 @@ impl SceneHost for World {
         self.0.lock().map_or(0., |w| (w.document.driver.time * 10000.).round() / 10000.)
     }
 
+    fn has_node(&self, id: &str) -> bool {
+        self.0.lock().is_ok_and(|world| world.document.has_node(id))
+    }
+
     fn listener(&self) -> Option<([[f32; 3]; 3], bool)> {
         self.0.lock().ok()?.document.driver.listener()
     }
@@ -203,11 +207,16 @@ impl LibraryHost for World {
                 | "g3d.shapeCast"
                 | "g3d.fixedTime"
                 | "g3d.contacts"
+                | "g3d.grounded"
+                | "g3d.overlap"
+                | "g3d.pointQuery"
+                | "g3d.regionQuery"
                 | "g3d.velocity"
                 | "g3d.height"
                 | "g3d.normal"
                 | "g3d.hit"
                 | "g3d.pick"
+                | "g3d.jointPosition"
                 | "g3d.joints"
                 | "g3d.tickBudget"
                 | "g3d.clips"
@@ -269,6 +278,7 @@ impl LibraryHost for World {
             Some(GameAnswer::Time(time)) => call.answer(Input::Double(time)),
             Some(GameAnswer::Height(height)) => call.answer(Input::Double(height)),
             Some(GameAnswer::Node(node)) => call.answer(Input::Text(&node)),
+            Some(GameAnswer::Flag(flag)) => call.answer(Input::Bool(flag)),
             Some(GameAnswer::Names(names)) => call.answer(Input::List(
                 &names.iter().map(|v| Input::Text(v)).collect::<Vec<_>>(),
             )),

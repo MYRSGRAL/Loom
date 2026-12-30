@@ -961,7 +961,7 @@ public final class Screen: LoomRuntimeDelegate, LoomFrameDriver {
         (self.size, shown) = (size, true)
         follow(scale: scale)
         drawing = true
-        clock.advance(to: time, resumingFrames: resumingFrames, with: rootScreen.clock)
+        clock.advance(to: time, resumingFrames: resumingFrames, with: rootScreen.clock, holdsTimers: clockHoldsTimers)
         if !keepsTimers { advanceTimers(to: time) }
         if hasFireTimer || presentsMedia { supplyTimerWall(); presentsMedia = false }
         painter.presses.removeSettled(at: time)
@@ -1210,8 +1210,7 @@ public final class Screen: LoomRuntimeDelegate, LoomFrameDriver {
 
     public func fitList(in room: CGSize, inset: CGFloat, scale: Double, time: Double) -> (root: Element, list: Element?) {
         if !shown {
-            clock.join(at: time)
-            clock.advance(to: time, resumingFrames: true)
+            clock.advance(to: time, resumingFrames: true, joining: true)
             if !keepsTimers { advanceTimers(to: time) }
         }
         takeUpdates()
@@ -2159,7 +2158,7 @@ public final class Screen: LoomRuntimeDelegate, LoomFrameDriver {
             if pressedToken != nil { return }
             guard !keep || painter.field?.element === e else { return }
             #if LOOM_PORTABLE && !os(Android)
-            if e.kind == .searchField, drawsRustPage, hostingView?.window != nil {
+            if e.kind == .searchField || e.kind == .textField && painter.field.map({ $0.element !== e }) == true, drawsRustPage, hostingView?.window != nil {
                 focus(nil)
                 if focusInput(e, selectAll: false) {
                     _ = pressRustField(p, clicks: clicks, modifiers: modifiers)
@@ -3512,6 +3511,10 @@ public final class Screen: LoomRuntimeDelegate, LoomFrameDriver {
 
     public func edit(_ sent: UInt32, session asked: UInt32, range: Range<Int>?, text: String, selected: Range<Int>?) {
         let isRepeat = sent == Self.repeatedText, kind = isRepeat ? 0 : sent
+        if kind == 0, top.painter.menu != nil {
+            top.painter.menu?.type(text, at: clock.now)
+            return loom_host_redraw()
+        }
         #if LOOM_PORTABLE
         if let typist = Self.rustTypist { return typist.rustEdit(kind, session: asked, range: range, text: text, selected: selected) }
         #endif
@@ -3522,10 +3525,6 @@ public final class Screen: LoomRuntimeDelegate, LoomFrameDriver {
         guard let field = painter.field, field.session == session, let e = field.element else { return }
         guard !Field.secret(e) && e.kind != .codeField || kind == 0 || kind == 4 else { return }
         tooltips.dismiss()
-        if kind == 0, top.painter.menu != nil {
-            top.painter.menu?.type(text, at: clock.now)
-            return loom_host_redraw()
-        }
         let marksAgain = kind == 1 && top.painter.menu != nil && range.map { field.edit[$0] } == text
         if kind != 2, !marksAgain { top.painter.menu = nil }
         if kind == 4, let taken = documentTakes(text, pastedInto: e) { guard !taken, settleField(field) else { return } }

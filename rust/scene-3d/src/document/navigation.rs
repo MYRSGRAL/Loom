@@ -24,6 +24,7 @@ pub enum GameAnswer {
     Time(f64),
     Height(f64),
     Names(Vec<String>),
+    Flag(bool),
     TickBudget {
         budget_ms: f64,
         last_ms: f64,
@@ -81,6 +82,18 @@ fn point(values: Values<'_>, value: Value) -> Option<Point> {
         return None;
     }
     Some([number(values, l[0])?, number(values, *l.last()?)?])
+}
+
+fn components(values: Values<'_>, value: Value) -> Option<V> {
+    let Value::List(list) = value else { return None };
+    let items = values.list(list).ok()?;
+    let n = |i: usize| {
+        values
+            .double(*items.get(i)?)
+            .filter(|n| n.is_finite())
+            .map(|n| n.clamp(-1e7, 1e7) as f32)
+    };
+    Some([n(0)?, n(1)?, n(2)?])
 }
 
 fn shape(values: Values<'_>, value: Value) -> Option<NavShape> {
@@ -278,6 +291,10 @@ impl DocumentScene {
         events
     }
 
+    pub fn has_node(&self, id: &str) -> bool {
+        self.grid_sources.names.first(id).is_some()
+    }
+
     pub fn grab(&mut self, point: [f64; 2], phase: u32) -> bool {
         let ray = self.driver.view.and_then(|(projection, size)| projection.ray(point, size));
         self.driver.scene.bodies().pointer(phase, ray)
@@ -456,19 +473,7 @@ impl DocumentScene {
                 if name == "g3d.jump" {
                     return self.driver.scene.bodies().jump(key, args.get(1).and_then(|&v| number(values, v)));
                 }
-                let components = |i: usize| {
-                    let Value::List(list) = *args.get(i)? else {
-                        return None;
-                    };
-                    let items = values.list(list).ok()?;
-                    let n = |j: usize| {
-                        values
-                            .double(*items.get(j)?)
-                            .filter(|n| n.is_finite())
-                            .map(|n| n.clamp(-1e7, 1e7) as f32)
-                    };
-                    Some([n(0)?, n(1)?, n(2)?])
-                };
+                let components = |i: usize| components(values, *args.get(i)?);
                 let v = if matches!(
                     name,
                     "g3d.force"
@@ -512,7 +517,15 @@ impl DocumentScene {
         }
         let n = |i| args.get(i).and_then(|&v| number(values, v));
         let pos = |i| Some([n(i)?, n(i + 1)?, n(i + 2)?]);
+        let text = |i: usize| match *args.get(i)? {
+            Value::String(id) => values.string(id).ok(),
+            _ => None,
+        };
         match name {
+            "g3d.jointPosition" => {
+                let (_, key) = self.grid_sources.names.first(text(0)?)?;
+                return self.driver.joint(key, text(1)?).map(rounded).map(GameAnswer::Point);
+            }
             "g3d.navNearest" => {
                 return self
                     .driver
@@ -529,10 +542,6 @@ impl DocumentScene {
             }
             _ => (),
         }
-        let text = |i: usize| match *args.get(i)? {
-            Value::String(id) => values.string(id).ok(),
-            _ => None,
-        };
         let snapshot = self.driver.scene.snapshot();
         let named = |i| snapshot.authored(self.grid_sources.names.first(text(i)?)?.1);
         let float = |i: usize| {
@@ -585,6 +594,35 @@ impl DocumentScene {
                     });
                 }
                 Some(GameAnswer::Contacts(contacts))
+            }
+            "g3d.grounded" => snapshot.grounded(named(0)?).map(GameAnswer::Flag),
+            "g3d.overlap" => {
+                let mut names = std::collections::BTreeSet::new();
+                if let Some(centre) = args.first().and_then(|&v| components(values, v))
+                    && let Some(radius) = args.get(1).and_then(|&v| values.double(v)).filter(|r| r.is_finite())
+                {
+                    let mask = args.get(2).and_then(|&v| self.layers.bits(values, v)).unwrap_or(u32::MAX);
+                    let found = snapshot.overlap_sphere(centre, radius.clamp(0.001, 1000.) as f32, mask);
+                    names.extend(found.map(|id| self.name_of(&snapshot, id)).filter(|name| !name.is_empty()));
+                }
+                Some(GameAnswer::Names(names.into_iter().take(64).map(str::to_owned).collect()))
+            }
+            "g3d.pointQuery" | "g3d.regionQuery" => {
+                let a = pos(0)?;
+                let b = [3, 4, 5].map(|i| n(i).unwrap_or(a[i - 3]));
+                let low = std::array::from_fn(|i| a[i].min(b[i]));
+                let high = std::array::from_fn(|i| a[i].max(b[i]));
+                let soft = self.driver.deformables.within(low, high);
+                let names: std::collections::BTreeSet<_> = snapshot
+                    .overlap_box(low, high)
+                    .chain(soft)
+                    .filter_map(|id| self.grid_sources.names.by_key.get(&snapshot.key(id)?))
+                    .map(|(_, name)| name.as_ref())
+                    .collect();
+                if name == "g3d.pointQuery" {
+                    return names.first().map(|&name| GameAnswer::Node(name.to_owned()));
+                }
+                Some(GameAnswer::Names(names.into_iter().take(64).map(str::to_owned).collect()))
             }
             "g3d.raycast" | "g3d.shapeCast" => {
                 use loom_physics::math::V3;
@@ -670,5 +708,63 @@ impl DocumentScene {
             }
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{DocumentScene, NoPhysics, Rest, Trust};
+    use loom_compiler::{Options, compile, libraries::Libraries};
+    use loom_runtime::{
+        binary::DecodeProfile,
+        document::decode,
+        model::SlotId,
+        session::{Event, Input, Session},
+    };
+
+    #[test]
+    fn a_moved_item_rebuilds_only_the_cells_around_it() {
+        let options = Options {
+            trust: loom_compiler::Trust::App,
+            prelude: None,
+            libraries: &Libraries::standard(),
+            resolver: None,
+            source_id: None,
+            lints: false,
+            pixels: false,
+        };
+        let source = r#"state grid = "farm"
+state start = [-8, -8]
+state end = [-2, 8]
+state radius = 0.3
+state layout = [["x": 0, "z": 0, "w": 1, "d": 12, "rot": 90], ["x": 6, "z": 6, "r": 1.5]]
+Scene3D(camera: .perspective(position: [0, 14, 14])) {
+    NavGrid("farm", origin: [-10, -10], size: [20, 20], cell: 0.5, blocked: layout, open: [[0, 0, 1.6, 3]])
+}.frame(height: 200)"#;
+        let bytes = compile(source, &options).unwrap().document.encoded().unwrap();
+        let document = decode(&bytes, DecodeProfile::Bundled).unwrap();
+        let mut session = Session::open(document, loom_runtime::model::Trust::App).unwrap();
+        let root = session.instances().iter().position(|e| e.kind == 24).unwrap();
+        let mut scene = DocumentScene::new(Trust::User);
+        let mut ask = |session: &Session<'_>| {
+            scene
+                .frame_session(session, 1, root, 0., [400., 200.], &mut NoPhysics, &mut Rest)
+                .unwrap();
+            scene.query(session, 1, "g3d.path", &session.state()[..4], 0.).unwrap();
+            let grid = scene.grid_sources.grids.only();
+            assert_eq!([grid.columns(), grid.blocked().len(), grid.open().len()], [40, 2, 1]);
+            (grid.blocked()[0].degrees(), grid.last_updated_cells())
+        };
+        assert_eq!(ask(&session), (90., 1600));
+        let mut furnish = |tree: f64| {
+            let wall = [0., 0., 20., 1.].map(Input::Double);
+            let tree = [tree, 6., 1.5].map(Input::Double);
+            let layout = Input::List(&[Input::List(&wall), Input::List(&tree)]);
+            session.step(&[Event::Set(SlotId(4), layout)]).unwrap();
+            ask(&session).1
+        };
+        furnish(6.);
+        let moved = furnish(5.5);
+        assert!(moved > 0 && moved < 1600 / 2, "{moved}");
     }
 }

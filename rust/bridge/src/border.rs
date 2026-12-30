@@ -3565,7 +3565,7 @@ extern "C" fn loom_pixels_bytes(
     fill(pixels, count, bytes, length, loom_pixels::bytes_into)
 }
 
-use loom_terrain_particles::tiles::{FULL_INDICES, QUAD_INDICES, STRIP_INDICES};
+use loom_terrain_particles::tiles::{QUAD_INDICES, STRIP_INDICES};
 use scene::terrain::{
     LoomTerrainBrush, LoomTerrainEntry, LoomTerrainGrid, LoomTerrainHeightEdit, LoomTerrainNoise,
     LoomTerrainSource, LoomTerrainStop,
@@ -3829,17 +3829,6 @@ fn terrain_indices<T: Number>(indices: &[T], output: &mut [T]) -> bool {
     }
     output.copy_from_slice(indices);
     true
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn loom_terrain_triangle_indices(output: *mut u32, count: usize) -> u32 {
-    fill(
-        FULL_INDICES.as_ptr(),
-        FULL_INDICES.len(),
-        output,
-        count,
-        terrain_indices,
-    )
 }
 
 #[unsafe(no_mangle)]
@@ -5343,11 +5332,6 @@ extern "C" fn loom_shader_layer(width: usize, height: usize) -> LoomBridgeAnswer
     guard(FAILED_ANSWER, || shader::layer(width, height))
 }
 
-#[unsafe(no_mangle)]
-extern "C" fn loom_shader_allocated(id: u64) -> usize {
-    guard(0, || shader::allocated(id).unwrap_or_default())
-}
-
 #[derive(Default)]
 #[repr(C)]
 struct ShaderTile {
@@ -5734,18 +5718,6 @@ mod tests {
         assert_eq!(loom_span_plan(3, &mark, 1, ptr, 3), 3);
         assert_eq!(output[1], mark);
         assert_eq!(output[3], mark);
-    }
-
-    #[test]
-    fn tab_reorder_keeps_the_selection_if_either_endpoint_is_gone() {
-        for (source, destination, moved) in [(0, 2, 0), (3, 1, 2)] {
-            assert_eq!(loom_tab_reordered_index(1, source, destination, 4), moved);
-            assert_eq!(loom_tab_reordered_index(1, source, destination, 2), 1);
-        }
-        assert_eq!(loom_tab_reordered_index(0, 0, 2, 0), 0);
-        assert_eq!(loom_tab_reordered_index(1, -1, 2, 4), 1);
-        assert_eq!(loom_tab_reordered_index(1, 3, -1, 4), 1);
-        assert_eq!(loom_tab_reordered_index(-1, 0, 2, 4), -1);
     }
 
     #[test]
@@ -8919,7 +8891,6 @@ control_calls! {
         }).unwrap_or(length)
     };
     fn loom_list_patch_limit(old:usize,new:usize) -> usize = 0, crate::page::merge::patch_limit(old,new);
-    fn loom_list_subsequence(input:*const isize,count:usize,output:*mut isize,capacity:usize) -> u32 = FAILED, fill(input,count,output,capacity,crate::page::merge::subsequence);
     fn loom_list_placements(removed:*const isize,count:usize,pairs:*const isize,length:usize,output:*mut isize,capacity:usize) -> u32 = FAILED, fill_from_two((removed,count),(pairs,length),(output,capacity),crate::page::merge::placements);
     fn loom_color_short(mode:u64,head:u64,tail:u64,len:usize) -> u64 = u64::MAX, crate::page::color::short(mode,head,tail,len);
     fn loom_color_hex(value:u32) -> crate::page::color::Hex = Default::default(), crate::page::color::hex(value);
@@ -9046,16 +9017,6 @@ control_calls! {
             dest.copy_from_slice(&data);
             LoomBridgeAnswer { length, ..LoomBridgeAnswer::empty(DONE) }
         })
-    };
-    fn loom_frame_grid(start:f64,end:f64,step:f64,limit:usize,out:*mut f64) -> usize = 0, {
-        if limit == 0 || limit > 1 << 20 { 0 } else {
-            lend_mut(out, limit, |target| {
-                let Some(target) = target else { return 0; };
-                let grid = loom_runtime::display::frame_plan::grid(start,end,step,limit);
-                target[..grid.len()].copy_from_slice(&grid);
-                grid.len()
-            })
-        }
     };
     fn loom_match_timing(style:bool,seconds:f64,limit:f64,update:bool,duration:f64) -> loom_motion::layer_motion::MatchTiming = Default::default(),
         loom_motion::layer_motion::match_timing(style, seconds, limit, update, duration);
@@ -9719,8 +9680,6 @@ control_calls! {
         GlassPoint::new(little, big)
     };
     fn loom_glass_lens_source(r:GlassRect, scale:f64) -> GlassSize = GlassSize::default(), GlassPress::lens_source_size(r, scale);
-    fn loom_glass_tab_source(r:GlassRect, stretch:GlassSize, canvas:GlassSize, scale:f64) -> GlassSize = GlassSize::default(),
-        GlassPress::tab_lens_source_size(r, Some(stretch), canvas, scale);
 }
 
 #[derive(Default)]
@@ -10648,7 +10607,6 @@ extern "C" fn loom_access_named(name: *const u8, length: usize) -> u8 {
 }
 
 use crate::tab_lens as tab;
-use loom_runtime::controls::tabs;
 
 numbers!(tab::Pixels);
 
@@ -10660,9 +10618,6 @@ fn tab_times<T: Default>(values: *const f64, count: usize, work: impl FnOnce(&[f
 }
 
 control_calls! {
-    fn loom_tab_reordered_index(index:isize, source:isize, destination:isize, count:isize) -> isize = index,
-        if index < 0 || source < 0 || destination < 0 || count <= 0 { index }
-        else { tabs::reordered_index(index as usize, source as usize, destination as usize, count as usize) as isize };
     fn loom_tab_motion_new(tabs:bool) -> LoomBridgeAnswer = FAILED_ANSWER, tab::new(tabs);
     fn loom_tab_motion_copy(id:u64) -> LoomBridgeAnswer = FAILED_ANSWER, tab::copy(id);
     fn loom_tab_motion_follows(id:u64, tabs:bool) -> () = (), tab::with(id, |s| s.follows_tabs = tabs);
@@ -10925,7 +10880,6 @@ control_calls! {
     fn loom_glass_pyramid_equal(a:loom_glass::PyramidPlan,b:loom_glass::PyramidPlan) -> bool = false, a == b;
     fn loom_glass_geometry(plan:loom_glass::PyramidPlan) -> loom_glass::Capture = loom_glass::Capture::default(), plan.geometry();
     fn loom_glass_skips_pyramid(plan:loom_glass::PyramidPlan) -> bool = false, plan.skips_pyramid();
-    fn loom_glass_pyramid_bounds(plan:loom_glass::PyramidPlan) -> glass::plan::Pixels = glass::plan::Pixels::default(), glass::plan::Pixels::from(plan.pyramid_bounds());
     fn loom_glass_capture_lossy_by_rule(plan:loom_glass::PyramidPlan) -> bool = false, plan.capture_lossy_by_rule();
     fn loom_glass_pyramid_lossy_by_rule(plan:loom_glass::PyramidPlan) -> bool = false, plan.pyramid_lossy_by_rule();
     fn loom_glass_tex_coord_base(plan:loom_glass::PyramidPlan) -> glass::plan::Pixels = glass::plan::Pixels::default(), glass::plan::Pixels::from(plan.tex_coord_base());
@@ -11077,8 +11031,6 @@ control_calls! {
     fn loom_bubble_pill(r:f64,w:f64,h:f64) -> f64 = r, menu::pill(r,w,h);
     fn loom_bubble_key(t:f64,f:f64,s:f64,p:f64,r:f64) -> menu::Bubble = menu::Bubble::default(), menu::bubble(t,f,s,p,r);
     fn loom_bubble_frame(t:f64,s:f64,r:f64,w:f64,h:f64) -> menu::Bubble = menu::Bubble::default(), menu::frame(t,s,r,w,h);
-    fn loom_bubble_fade(t:f64) -> f64 = -1., menu::fade(t);
-    fn loom_menu_unfold(f:f64,share:f64) -> f64 = 1., menu::unfold(f,share);
     fn loom_menu_reveal(i:usize,n:usize,r:ControlRect,l:bool,u:bool,c:bool,s:ControlRect) -> menu::Reveal = menu::Reveal::default(), menu::reveal(i,n,r,l,u,c,s);
     fn loom_menu_fade(y:f64,upper:bool,band:f64) -> ControlRect = ControlRect::default(), menu::fade_band(y,upper,band);
     fn loom_menu_owner(inside:bool,full:bool) -> bool = false, inside || full;
@@ -11344,7 +11296,6 @@ extern "C" fn loom_menu_purify(rows:*const u8,count:usize,kept:*mut u8)->bool {
 }
 control_calls! {
     fn loom_menu_main(took:bool,active:bool,same:bool,visible:bool,previous:menu::Window,key:menu::Window) -> u8 = 0, menu::restore(took,active,same,visible,previous,key);
-    fn loom_menu_eligible(window:menu::Window) -> bool = false, window.candidate().eligible();
     fn loom_menu_visible(closed:bool,excluded:bool) -> bool = false, loom_runtime::controls::menu::shown(closed,excluded);
     fn loom_menu_title(length:usize,remove:bool) -> usize = 0, if remove && length>loom_runtime::controls::menu::TITLE_LIMIT {loom_runtime::controls::menu::TITLE_LIMIT} else {0};
     fn loom_menu_equal(title:bool,state:bool) -> bool = false, title && state;
@@ -11803,15 +11754,11 @@ use loom_runtime::controls::step_slider::{Geometry, StepSlider};
 control_calls! {
     fn loom_step_track(size:LoomVectorPoint,count:isize,edges:Edges,titled:bool,markers:*const f64,length:usize,scale:f64) -> Track = Default::default(),
         lend(markers, length, |markers| Track::new(size,count,edges,titled,markers.unwrap_or_default(),scale));
-    fn loom_step_same(a:Track,b:Track) -> bool = false, a == b;
     fn loom_step_index(value:f64,count:isize) -> isize = 0, StepSlider::index(value,step_slider::step(count)) as isize;
     fn loom_step_passed(index:isize,position:f64) -> bool = false, Geometry::passed(step_slider::step(index),position);
     fn loom_step_marks(track:Track) -> isize = 0, track.geometry().marks().end as isize;
     fn loom_step_stride(track:Track) -> isize = 1, track.geometry().stride() as isize;
     fn loom_step_center(track:Track,index:isize) -> f64 = 0., track.geometry().center(step_slider::step(index));
-    fn loom_step_center_at(track:Track,position:f64) -> f64 = 0., track.geometry().center_x(position);
-    fn loom_step_remainder(track:Track,position:f64) -> f64 = 0., track.geometry().remainder(position);
-    fn loom_step_position(track:Track,x:f64) -> f64 = 0., track.geometry().position(x);
     fn loom_step_line(track:Track) -> ControlRect = Default::default(), track.geometry().line().into();
     fn loom_step_square(track:Track,index:isize) -> ControlRect = Default::default(), track.geometry().square(step_slider::step(index)).into();
     fn loom_step_dot(track:Track,index:isize) -> ControlRect = Default::default(), track.geometry().dot(step_slider::step(index)).into();
@@ -11822,17 +11769,9 @@ control_calls! {
     fn loom_step_title(track:Track,index:isize,title:LoomVectorPoint,image:LoomVectorPoint,has_image:bool,room:LoomVectorPoint,has_room:bool) -> step_slider::Title = Default::default(),
         track.title(index,title,has_image.then_some(image),has_room.then_some(room));
     fn loom_step_thumb(track:Track,position:f64) -> ControlRect = Default::default(), track.geometry().thumb(position).into();
-    fn loom_step_lifted(rest:ControlRect) -> ControlRect = rest, Geometry::lifted(rest.into()).into();
-    fn loom_step_press_area(track:Track) -> ControlRect = Default::default(), track.press_area();
     fn loom_step_rect(track:Track,index:isize) -> ControlRect = Default::default(), track.step_rect(index);
     fn loom_step_place(state:State,time:f64) -> f64 = 0., state.slider().position(time);
-    fn loom_step_pose(state:State,track:Track,previous:ControlRect,has_previous:bool) -> step_slider::Pose = Default::default(),
-        state.pose(track,has_previous.then_some(previous));
     fn loom_step_show(state:State,value:f64,count:isize,changed:bool,time:f64) -> Change = state.rejected(), state.show(value,count,changed,time);
-    fn loom_step_press(state:State,track:Track,point:LoomVectorPoint,lifts:bool,reduce_motion:bool,time:f64) -> Change = state.rejected(),
-        state.press(track,point,lifts,reduce_motion,time);
-    fn loom_step_drag(state:State,track:Track,x:f64) -> Change = state.rejected(), state.drag(track,x);
-    fn loom_step_release(state:State,reduce_motion:bool,time:f64) -> Change = state.rejected(), state.release(reduce_motion,time);
     fn loom_step_nudge(state:State,delta:isize) -> Change = state.rejected(), state.nudge(delta);
 }
 
