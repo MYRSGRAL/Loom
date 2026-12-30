@@ -8,12 +8,12 @@ use loom_vectors::geometry::Rect as LoomVectorRect;
 use crate::{
     DONE, FAILED, FAILED_ANSWER, LoomBridgeAnswer, REFUSED, REFUSED_ANSWER,
     asset_values::{self, LoomAssetLimits},
-    charts, clock, find, free, glass, gltf,
+    bytes, charts, clock, find, free, glass, gltf,
     pixels, radial, read, shader, shapes, signatures, spelling, split, svg, text_tools,
     wire_bytes,
 };
+use loom_asset_values::document::{Limits, read as read_document};
 use loom_physics_2d::Kernels;
-use loom_wire_bytes::document::{Limits, read as read_json};
 use std::{
     mem::forget,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -450,30 +450,16 @@ extern "C" fn loom_wire_bytes_checksum(
 
 #[unsafe(no_mangle)]
 extern "C" fn loom_wire_bytes_json(
-    bytes: *mut u8,
+    input: *const u8,
     count: usize,
     nodes: usize,
     depth: usize,
+    unique_keys: bool,
     is_strict: bool,
-    words: *mut u64,
-    length: usize,
-) -> usize {
-    guard(0, || {
-        if overlaps(bytes, count, words, length) {
-            return 0;
-        }
-        let limits = Limits {
-            nodes,
-            depth,
-            is_strict,
-        };
-        lend_written(bytes, count, |bytes| {
-            lend_written(words, length, |words| {
-                let (bytes, words) = bytes.zip(words)?;
-                read_json(bytes, limits, words)
-            })
-        })
-        .unwrap_or(0)
+) -> LoomBridgeAnswer {
+    guard(FAILED_ANSWER, || {
+        let limits = Limits { nodes, depth, unique_keys, is_strict };
+        lend(input, count, |input| bytes(|| read_document(input?, limits)))
     })
 }
 
@@ -2659,22 +2645,17 @@ mod tests {
     }
 
     #[test]
-    fn a_document_is_read_in_place_only_from_two_whole_buffers() {
-        let (mut bytes, mut words) = (*b"[\"\\n\"]", [7u64; 5]);
-        let (text, place) = (bytes.as_mut_ptr(), words.as_mut_ptr());
-        let read = |text, count, place, length| {
-            loom_wire_bytes_json(text, count, 9, 9, false, place, length)
+    fn a_document_is_refused_without_its_bytes_and_past_its_limits() {
+        let text = b"{\"b\":[1],\"a\":\"\\n\"}";
+        let read = |text, count, nodes| {
+            let answer = loom_wire_bytes_json(text, count, nodes, 2, true, false);
+            assert!(answer.state == REFUSED || free(answer.id));
+            (answer.state, answer.length)
         };
-        assert_eq!(read(null_mut(), 6, place, 5), 0);
-        assert_eq!(read(text, 6, null_mut(), 5), 0);
-        assert_eq!(read(text, 6, place.wrapping_byte_add(1), 4), 0);
-        assert_eq!(read(place.cast(), 6, place, 5), 0);
-        assert_eq!(read(text, 5, place, 5), 0);
-        assert_eq!(read(text, 6, place, 3), 4);
-        assert_eq!(bytes, *b"[\"\\n\"]");
-        assert_eq!(read(bytes.as_mut_ptr(), 6, words.as_mut_ptr(), 5), 4);
-        assert_eq!(bytes, *b"[\"\nn\"]");
-        assert_eq!(words, [4, 23, 22, 2, 7]);
+        assert_eq!(read(null(), text.len(), 9), (REFUSED, 0));
+        assert_eq!(read(text.as_ptr(), text.len() - 1, 9), (REFUSED, 0));
+        assert_eq!(read(text.as_ptr(), text.len(), 3), (REFUSED, 0));
+        assert_eq!(read(text.as_ptr(), text.len(), 4), (DONE, 47));
     }
 
     #[test]
@@ -5012,13 +4993,10 @@ control_calls! {
     fn loom_shape_plan(count:usize,size:usize,next:u32) -> crate::page::merge::ShapePlan = Default::default(), crate::page::merge::shape_plan(count,size,next);
     fn loom_shape_recent(count:usize) -> usize = 0, crate::page::merge::recent_slot(count);
     fn loom_shape_pair_slot(occupied:usize,id:u32) -> usize = 0, crate::page::merge::pair_slot(occupied,id);
-    fn loom_list_lookup(inserted:usize,old:usize) -> u8 = 0, crate::page::merge::lookup_strategy(inserted,old);
-    fn loom_list_retention(matched:*mut isize,count:usize,removed:*mut isize,len:usize) -> usize = 0, {
-        if overlaps(matched,count,removed,len) { return 0; }
-        lend_written(matched,count,|m|lend_written(removed,len,|r|crate::page::merge::retention(m?,r?))).unwrap_or_default()
+    fn loom_list_merge(matched:*mut isize,count:usize,removed:*mut isize,old:usize,places:*mut isize,length:usize) -> usize = 0, {
+        if overlaps(matched,count,removed,old) || overlaps(matched,count,places,length) || overlaps(removed,old,places,length) { return 0; }
+        lend_written(matched,count,|m|lend_written(removed,old,|r|lend_written(places,length,|p|Some(crate::page::merge::merge(m?,r?,p?))))).unwrap_or_default()
     };
-    fn loom_list_patch_limit(old:usize,new:usize) -> usize = 0, crate::page::merge::patch_limit(old,new);
-    fn loom_list_placements(removed:*const isize,count:usize,pairs:*const isize,length:usize,output:*mut isize,capacity:usize) -> u32 = FAILED, fill_from_two((removed,count),(pairs,length),(output,capacity),crate::page::merge::placements);
     fn loom_color_short(mode:u64,head:u64,tail:u64,len:usize) -> u64 = u64::MAX, crate::page::color::short(mode,head,tail,len);
     fn loom_color_hex(value:u32) -> crate::page::color::Hex = Default::default(), crate::page::color::hex(value);
     fn loom_style_features(input:*const u8,len:usize) -> u16 = 0, lend(input,len,|b| b.map_or(0,crate::page::style::features));
@@ -6116,21 +6094,26 @@ control_calls! {
 }
 
 control_calls! {
-    fn loom_label_measure(clusters:*const line_fit::Shaped, count:usize, start:usize, length:usize, rtl:bool,
-                          levels:*mut isize, directions:usize, moved:*mut line_fit::Shaped, copies:usize,
-                          placed:*mut Placed, places:usize) -> Laid = Laid { kept: -1, ..Default::default() }, {
-        let apart = !(overlaps(clusters, count, levels, directions) || overlaps(clusters, count, moved, copies)
-            || overlaps(clusters, count, placed, places) || overlaps(levels, directions, moved, copies)
-            || overlaps(levels, directions, placed, places) || overlaps(moved, copies, placed, places));
-        lend(clusters, count, |cs| lend_written(levels, directions, |levels| {
-            lend_written(moved, copies, |moved| lend_written(placed, places, |placed| {
-                let cs = cs.filter(|_| apart)?.get(start..)?.get(..length)?;
-                let levels = levels.or_else(|| (directions == 0).then(Default::default))?;
-                let moved = moved.or_else(|| (copies == 0).then(Default::default))?;
-                let placed = placed.or_else(|| (places == 0).then(Default::default))?;
-                line_geometry::lay(cs, rtl, levels, moved, placed)
-            }))
-        })).unwrap_or(Laid { kept: -1, ..Default::default() })
+    fn loom_label_measure(clusters:*const line_fit::Shaped, count:usize, location:isize, length:isize,
+                          parts:*const line_fit::Reading, readings:usize, levels:*mut isize, directions:usize,
+                          moved:*mut line_fit::Shaped, copies:usize, placed:*mut Placed, places:usize)
+        -> Measured = Measured { line: Laid { kept: -1, ..Default::default() }, ..Default::default() }, {
+        let apart = apart(&[span(clusters, count), span(parts, readings)],
+                          &[span(levels, directions), span(moved, copies), span(placed, places)]);
+        lend(parts, readings, |ps| {
+            let ps = ps.unwrap_or_default();
+            let reads_rtl = line_fit::Reading::right_to_left(ps, location);
+            let refused = Measured { line: Laid { kept: -1, reads_rtl, ..Default::default() }, ..Default::default() };
+            if !apart { return refused; }
+            lend(clusters, count, |cs| lend_written(levels, directions, |levels| {
+                lend_written(moved, copies, |moved| lend_written(placed, places, |placed| {
+                    let levels = levels.or_else(|| (directions == 0).then(Default::default))?;
+                    let moved = moved.or_else(|| (copies == 0).then(Default::default))?;
+                    let placed = placed.or_else(|| (places == 0).then(Default::default))?;
+                    Some(line_geometry::read(cs?, ps, location, length, levels, moved, placed))
+                }))
+            })).unwrap_or(refused)
+        })
     };
     fn loom_label_step(stack:label_stack::Stack, line:isize, remaining:isize, count:isize) -> u32 = label_stack::STOP,
         stack.step(line, remaining, count);
@@ -6143,16 +6126,45 @@ control_calls! {
         label_stack::cut_width(width, limit, measured, attempt);
     fn loom_label_last(ink:f64, width:f64, room:f64, mark:f64) -> u32 = label_stack::FITS,
         label_stack::last_line(ink, width, room, mark);
-    fn loom_label_clip(clusters:*const line_fit::Shaped, count:usize, levels:*const isize, length:usize,
-                       room:f64, truncation:u8, rtl:bool) -> label_stack::Clip = Default::default(),
-        lend(clusters, count, |cs| lend(levels, length, |levels| {
-            cs.zip(levels).map(|(cs, levels)| label_stack::clip(cs, levels, room, truncation, rtl)).unwrap_or_default()
-        }));
+    fn loom_label_clip(clusters:*const line_fit::Shaped, count:usize, levels:*const isize, directions:usize,
+                       mark:*const line_fit::Shaped, marks:usize, styles:isize, room:f64, truncation:u8, rtl:bool,
+                       location:isize, length:isize, kept:*mut line_fit::Shaped, order:*mut isize, capacity:usize,
+                       placed:*mut Placed, places:usize)
+        -> Clipped = Clipped { line: Laid { kept: -1, ..Default::default() }, ..Default::default() }, {
+        let ordered = if directions == 0 { 0 } else { capacity };
+        let apart = apart(&[span(clusters, count), span(levels, directions), span(mark, marks)],
+                          &[span(kept, capacity), span(order, ordered), span(placed, places)]);
+        let refused = Clipped { line: Laid { kept: -1, ..Default::default() }, ..Default::default() };
+        if !apart { refused } else { lend(clusters, count, |cs| lend_optional(levels, directions, |levels| lend(mark, marks, |mark| {
+            lend_written(kept, capacity, |kept| lend_written(order, ordered, |order| {
+                lend_written(placed, places, |placed| {
+                    line_geometry::cut(
+                        line_geometry::Line { clusters: cs?, levels: levels?, rtl, location, length },
+                        line_geometry::Mark { clusters: mark?, styles }, room, truncation,
+                        line_geometry::Kept {
+                            clusters: kept?,
+                            levels: order.or_else(|| (ordered == 0).then(Default::default))?,
+                            placed: placed.or_else(|| (places == 0).then(Default::default))?,
+                        })
+                })
+            }))
+        }))).unwrap_or(refused) }
+    };
 }
 
 use loom_render::text::glyph_reuse;
-use loom_render::text::line_geometry::{self, Caret, Extent, Hit, Laid, Placed, Row, Run};
+use loom_render::text::line_geometry::{self, Caret, Clipped, Extent, Hit, Laid, Measured, Placed, Row, Run};
 numbers!(Placed Run Row);
+
+fn span<T>(data: *const T, count: usize) -> std::ops::Range<usize> {
+    data.addr()..data.addr().saturating_add(count.saturating_mul(size_of::<T>()))
+}
+
+fn apart(inputs: &[std::ops::Range<usize>], outputs: &[std::ops::Range<usize>]) -> bool {
+    outputs.iter().enumerate().all(|(i, output)| {
+        inputs.iter().chain(&outputs[..i]).all(|other| other.start.max(output.start) >= other.end.min(output.end))
+    })
+}
 
 control_calls! {
     fn loom_glyph_plain(unit:u16) -> bool = false, glyph_reuse::plain(unit);
@@ -6189,7 +6201,7 @@ fn loom_label_geometry_refuses_missing_and_short_buffers() {
     let mut placed = [Placed::default(); 2];
     let none = std::ptr::null();
     let place = |levels: &mut [isize], placed: *mut Placed| {
-        loom_label_measure(cs.as_ptr(), 2, 0, 2, false, levels.as_mut_ptr(), levels.len(), [].as_mut_ptr(), 0, placed, 2).kept
+        loom_label_measure(cs.as_ptr(), 2, 0, 2, [].as_ptr(), 0, levels.as_mut_ptr(), levels.len(), [].as_mut_ptr(), 0, placed, 2).line.kept
     };
     assert_eq!(place(&mut [], placed.as_mut_ptr()), 2);
     assert_eq!((placed[1].x, placed[1].logical), (4., 1));
@@ -6213,19 +6225,24 @@ fn loom_label_geometry_refuses_missing_and_short_buffers() {
 #[cfg(test)]
 #[test]
 fn loom_label_measure_uses_only_the_requested_slice() {
-    let cs = [5., 7., 8., 20.].map(|advance| line_fit::Shaped { advance, ..Default::default() });
+    let cs = [(0, 5.), (1, 7.), (2, 8.), (3, 20.)]
+        .map(|(location, advance)| line_fit::Shaped { location, advance, length: 1, ..Default::default() });
     let mut placed = [Placed::default(); 2];
-    let measure = |start, placed: &mut [Placed; 2]| {
-        let mut levels = [1, 1];
-        loom_label_measure(cs.as_ptr(), cs.len(), start, 2, false, levels.as_mut_ptr(), 2, [].as_mut_ptr(), 0, placed.as_mut_ptr(), 2)
+    let measure = |location, placed: &mut [Placed]| {
+        let mut levels = [0, 0];
+        let parts = [line_fit::Reading { end: 4, level: 1, paragraph: 0 }];
+        loom_label_measure(cs.as_ptr(), cs.len(), location, 2, parts.as_ptr(), 1, levels.as_mut_ptr(), 2, [].as_mut_ptr(), 0,
+                           placed.as_mut_ptr(), placed.len())
     };
-    assert_eq!(measure(1, &mut placed).width, 15.);
+    assert_eq!(measure(1, &mut placed).line.width, 15.);
     assert_eq!(placed.map(|g| g.advance), [8., 7.]);
-    assert_eq!(measure(3, &mut placed), Laid { kept: -1, ..Default::default() });
-    assert_eq!(measure(usize::MAX, &mut placed), Laid { kept: -1, ..Default::default() });
+    assert_eq!((measure(3, &mut placed).count, measure(3, &mut placed).line.width), (1, 20.));
+    assert_eq!((measure(isize::MAX, &mut placed).count, measure(isize::MAX, &mut placed).line.width), (0, 0.));
+    assert_eq!(measure(1, &mut placed[..1]).line, Laid { kept: -1, ..Default::default() });
     let plain = |directions, copies, places| {
         let none = std::ptr::null_mut();
-        loom_label_measure(cs.as_ptr(), cs.len(), 0, 2, false, none, directions, std::ptr::null_mut(), copies, std::ptr::null_mut(), places)
+        loom_label_measure(cs.as_ptr(), cs.len(), 0, 2, [].as_ptr(), 0, none, directions, std::ptr::null_mut(), copies,
+                           std::ptr::null_mut(), places).line
     };
     assert_eq!((plain(0, 0, 0).width, plain(0, 0, 0).kept), (12., 0));
     assert_eq!([plain(2, 0, 0).kept, plain(0, 2, 0).kept, plain(0, 0, 2).kept], [-1; 3]);
@@ -6320,30 +6337,24 @@ use loom_render::text::line_fit;
 numbers!(isize line_fit::Shaped line_fit::Scalar line_fit::Reading);
 
 control_calls! {
-    fn loom_cluster_prepare(clusters:*mut line_fit::Shaped, count:usize, kept:usize,
+    fn loom_cluster_prepare(clusters:*mut line_fit::Shaped, count:usize, kept_earlier:usize,
                             units:*const u16, length:usize, offset:isize, breaks:*const isize,
                             total:usize, fallback:*const line_fit::Scalar, scalars:usize,
                             parts:*const line_fit::Reading, readings:usize,
                             earlier:*const line_fit::Reading, earlier_readings:usize) -> line_fit::Prepared = Default::default(), {
         let mut prepared = None;
+        let mut joined = count;
         lend(parts, readings, |now| lend(earlier, earlier_readings, |before| {
             let (Some(now), Some(before)) = (now, before) else { return };
             change((units, length), (breaks, total), (fallback, scalars), (clusters, count), |units, breaks, fallback, cs| {
+                let Some((kept, held)) = line_fit::join(cs, kept_earlier, offset) else { return false };
+                joined = held;
+                let cs = &mut cs[..held];
                 prepared = line_fit::prepare(cs, kept, units, offset, breaks, fallback).map(|plan| plan.prepared(cs, now, before));
                 prepared.is_some()
             });
         }));
-        prepared.unwrap_or_default()
-    };
-    fn loom_cluster_index(clusters:*const line_fit::Shaped,count:usize,start:isize) -> usize = 0,
-        lend(clusters, count, |cs| cs.map_or(0, |cs| line_fit::index_at(cs, start)));
-    fn loom_cluster_levels(parts:*const line_fit::Reading,count:usize,clusters:*const line_fit::Shaped,total:usize,first:usize,start:isize,out:*mut isize,length:usize)
-        -> line_fit::Direction = Default::default(), {
-        let right_to_left = lend(parts, count, |parts| parts.is_some_and(|ps| line_fit::Reading::right_to_left(ps, start)));
-        let found = fill_from_two((parts,count), (clusters,total), (out,length), |ps,cs,levels| {
-            cs.get(first..).and_then(|rest| rest.get(..length)).is_some_and(|range| line_fit::Reading::levels(ps, range, levels))
-        }) == DONE;
-        line_fit::Direction { right_to_left, found }
+        prepared.unwrap_or(line_fit::Prepared { count: joined, ..Default::default() })
     };
     fn loom_cluster_line(clusters:*const line_fit::Shaped,count:usize,parts:*const line_fit::Reading,total:usize,length:isize,start:isize,width:f64,wrap:bool,limit:usize)
         -> line_fit::LineRange = Default::default(),
@@ -6370,10 +6381,10 @@ control_calls! {
     fn loom_text_font(n:f64,kern:f64,name:usize,style:usize,markdown:usize,design:*const u8,d:usize,truncation:*const u8,t:usize)
         -> crate::page::fonts::Font = Default::default(),
         lend(design,d,|a|lend(truncation,t,|b|crate::page::fonts::font(n,kern,name,style,markdown,a.unwrap_or_default(),b.unwrap_or_default())));
-    fn loom_cluster_widths(clusters:*const line_fit::Shaped, count:usize, start:usize,
+    fn loom_cluster_widths(clusters:*const line_fit::Shaped, count:usize, location:isize,
                            ends:*const isize, lines:usize, width:f64) -> line_fit::Widths = Default::default(),
         lend(clusters, count, |cs| lend(ends, lines, |ends| {
-            cs.zip(ends).and_then(|(cs, ends)| line_fit::widths(cs, start, ends, width)).unwrap_or_default()
+            cs.zip(ends).and_then(|(cs, ends)| line_fit::widths(cs, line_fit::index_at(cs, location), ends, width)).unwrap_or_default()
         }));
 }
 
@@ -6395,19 +6406,22 @@ mod cluster_tests {
         assert_eq!(cs[0].allowed, 1);
     }
 
+    fn read(clusters: *const line_fit::Shaped, total: usize, location: isize, length: isize, parts: &[line_fit::Reading],
+            levels: *mut isize, directions: usize) -> Laid {
+        loom_label_measure(clusters, total, location, length, parts.as_ptr(), parts.len(), levels, directions, std::ptr::null_mut(), 0,
+                           std::ptr::null_mut(), 0).line
+    }
+
     #[test]
-    fn loom_cluster_levels_reads_the_direction_of_the_line_with_its_levels() {
+    fn loom_label_measure_reads_the_direction_of_the_line_with_its_levels() {
         let cs = [0, 1, 2].map(|location| line_fit::Shaped { location, length: 1, ..Default::default() });
         let parts = [line_fit::Reading { end: 1, level: 0, paragraph: 0 }, line_fit::Reading { end: 3, level: 1, paragraph: 1 }];
         let mut levels = [9; 2];
-        let read = |start, levels: &mut [isize; 2]| {
-            loom_cluster_levels(parts.as_ptr(), 2, cs.as_ptr(), 3, 0, start, levels.as_mut_ptr(), 2)
-        };
-        assert_eq!(read(0, &mut levels), line_fit::Direction { right_to_left: false, found: true });
-        assert_eq!(levels, [0, 1]);
-        assert_eq!(read(1, &mut levels), line_fit::Direction { right_to_left: true, found: true });
-        let short = loom_cluster_levels(parts.as_ptr(), 1, cs.as_ptr(), 3, 0, 0, levels.as_mut_ptr(), 2);
-        assert_eq!(short, line_fit::Direction::default());
+        let found = read(cs.as_ptr(), 3, 0, 2, &parts, levels.as_mut_ptr(), 2);
+        assert_eq!((found.reads_rtl, found.ordered, levels), (false, true, [0, 1]));
+        assert!(read(cs.as_ptr(), 3, 1, 2, &parts, levels.as_mut_ptr(), 2).reads_rtl);
+        let short = read(cs.as_ptr(), 3, 0, 2, &parts[..1], levels.as_mut_ptr(), 2);
+        assert_eq!((short.reads_rtl, short.ordered, short.kept), (false, false, 0));
     }
 
     #[test]
@@ -6415,15 +6429,31 @@ mod cluster_tests {
         let cs = [0, 1, 2].map(|location| line_fit::Shaped { location, length: 1, ..Default::default() });
         let parts = [line_fit::Reading { end: 1, level: 0, paragraph: 0 }, line_fit::Reading { end: 3, level: 1, paragraph: 1 }];
         let mut levels = [9; 0];
-        let read = |clusters: *const line_fit::Shaped, total, first, start, levels: *mut isize| {
-            loom_cluster_levels(parts.as_ptr(), 2, clusters, total, first, start, levels, 0)
+        let empty = |clusters, total, location, levels| read(clusters, total, location, 0, &parts, levels, 0);
+        assert!(empty(cs.as_ptr(), 3, 1, levels.as_mut_ptr()).reads_rtl);
+        assert!(empty(cs.as_ptr(), 3, 2, levels.as_mut_ptr()).reads_rtl);
+        assert!(empty(NonNull::dangling().as_ptr(), 0, 1, levels.as_mut_ptr()).reads_rtl);
+        assert!(empty(std::ptr::null(), 3, 1, levels.as_mut_ptr()).reads_rtl);
+        assert!(empty(std::ptr::null(), 0, 1, std::ptr::null_mut()).reads_rtl);
+    }
+
+    #[test]
+    fn loom_label_clip_refuses_missing_short_and_overlapping_storage() {
+        let mut cs = [0, 1].map(|location| line_fit::Shaped { location, length: 1, advance: 6., ..Default::default() });
+        let mark = [line_fit::Shaped { length: 1, advance: 2., ..Default::default() }];
+        let (mut kept, mut placed) = ([line_fit::Shaped::default(); 3], [Placed::default(); 3]);
+        let (source, spots) = (cs.as_mut_ptr(), placed.as_mut_ptr());
+        let mut none = [0; 0];
+        let order = none.as_mut_ptr();
+        let clip = |kept: *mut line_fit::Shaped, capacity| {
+            loom_label_clip(source, 2, [].as_ptr(), 0, mark.as_ptr(), 1, 4, 6., 0, false, 0, 2, kept, order, capacity, spots, 3)
         };
-        let empty = line_fit::Direction { right_to_left: true, found: true };
-        assert_eq!(read(cs.as_ptr(), 3, 1, 1, levels.as_mut_ptr()), empty);
-        assert_eq!(read(cs.as_ptr(), 3, 3, 2, levels.as_mut_ptr()), empty);
-        assert_eq!(read(NonNull::dangling().as_ptr(), 0, 0, 1, levels.as_mut_ptr()), empty);
-        assert!(read(cs.as_ptr(), 3, 4, 1, levels.as_mut_ptr()).right_to_left);
-        assert!(read(std::ptr::null(), 0, 0, 1, std::ptr::null_mut()).right_to_left);
+        let cut = clip(kept.as_mut_ptr(), 3);
+        assert_eq!((cut.count, cut.start, cut.end, cut.line.width, cut.line.kept), (2, 1, 2, 8., 1));
+        assert_eq!((kept[1].style, kept[1].token), (4, 1));
+        for refused in [clip(std::ptr::null_mut(), 3), clip(kept.as_mut_ptr(), 1), clip(source, 2)] {
+            assert_eq!((refused.count, refused.line.kept), (0, -1));
+        }
     }
 
     #[test]
@@ -6503,24 +6533,10 @@ control_calls! {
         -> glass::plan::Planned = glass::plan::Planned::default(),
         lend(frames, count, |frames| lend(numbers, length, |numbers| lend(format, format_length, |format|
             request.planned(frames.unwrap_or_default(), glass::plan::inputs(numbers.unwrap_or_default(), low, high), format.and_then(|t| str::from_utf8(t).ok()).unwrap_or_default()))));
-    fn loom_glass_geometry(plan:loom_glass::PyramidPlan) -> glass::plan::Derived = glass::plan::Derived::default(), glass::plan::Derived::from(&plan);
     fn loom_glass_recipe(input:*const f64,count:usize,values:*mut f64,length:usize) -> u32 = FAILED, {
         if length > glass::recipe::SCENE { REFUSED }
         else { fill(input, count, values, length, glass::recipe::write) }
     };
-    fn loom_glass_layout() -> LoomBridgeAnswer = FAILED_ANSWER, crate::bytes(|| {
-        use loom_glass::layout::{COUNT, FIELDS, MAX_ELEMENTS};
-        let mut data = Vec::with_capacity(2048);
-        for count in [COUNT, MAX_ELEMENTS, FIELDS.len()] {
-            data.extend(u32::try_from(count).ok()?.to_le_bytes());
-        }
-        for (name, offset) in FIELDS {
-            data.extend(u32::try_from(name.len()).ok()?.to_le_bytes());
-            data.extend_from_slice(name.as_bytes());
-            data.extend(u32::try_from(offset).ok()?.to_le_bytes());
-        }
-        Some(data)
-    });
 }
 
 control_calls! {
@@ -7055,14 +7071,11 @@ control_calls! {
     fn loom_split_can_show(id:u64,width:f64,minimum:f64) -> bool = false, split::with(id, |split| split.can_show_trailing(width,minimum));
 }
 
-use crate::step_slider::{self, Edges, Track};
+use crate::step_slider;
 use loom_runtime::controls::step_slider::StepSlider;
 
 control_calls! {
-    fn loom_step_track(size:LoomVectorPoint,count:isize,edges:Edges,titled:bool,markers:*const f64,length:usize,scale:f64) -> Track = Default::default(),
-        lend(markers, length, |markers| Track::new(size,count,edges,titled,markers.unwrap_or_default(),scale));
     fn loom_step_index(value:f64,count:isize) -> isize = 0, StepSlider::index(value,step_slider::step(count)) as isize;
-    fn loom_step_rect(track:Track,index:isize) -> ControlRect = Default::default(), track.step_rect(index);
 }
 
 use crate::segments;
