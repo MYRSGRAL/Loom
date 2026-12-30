@@ -471,13 +471,13 @@ impl TimePicker {
             return Ok(None);
         }
         let mut it = Clusters::new(rules, text)?;
-        let Some((_, g)) = it.next() else {
+        let Some((cluster, g)) = it.next() else {
             return Ok(None);
         };
         if it.next().is_some() {
             return Ok(None);
         }
-        Ok(g.decimal
+        Ok(g.decimal.or_else(|| cluster.chars().next().and_then(whole_number_digit))
             .and_then(|digit| self.type_digit(digit, false, true)))
     }
     pub fn step(&mut self, i: usize, up: bool, busy: bool, enabled: bool) -> Option<TimeValue> {
@@ -495,6 +495,19 @@ impl TimePicker {
         let next = self.enter(i, value, busy, enabled)?;
         self.apply(next);
         Some(next)
+    }
+}
+
+fn whole_number_digit(ch: char) -> Option<u8> {
+    match ch as u32 {
+        0x00b9 => Some(1),
+        0x00b2 => Some(2),
+        0x00b3 => Some(3),
+        0x2070 | 0x2080 | 0x24ea | 0x24ff => Some(0),
+        0x2074..=0x2079 => Some((ch as u32 - 0x2070) as u8),
+        0x2081..=0x2089 => Some((ch as u32 - 0x2080) as u8),
+        0x2460..=0x2468 => Some((ch as u32 - 0x2460 + 1) as u8),
+        _ => None,
     }
 }
 

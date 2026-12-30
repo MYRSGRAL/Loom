@@ -52,6 +52,7 @@ impl Characters for FixtureCharacters {
                 "界",
                 "国",
                 "𝟚",
+                "²",
                 "۳",
                 "４",
                 "１",

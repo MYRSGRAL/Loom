@@ -195,6 +195,15 @@ fn type_text_replaces_appends_and_obeys_busy_and_enabled() {
     }
     assert_eq!(s.focused, Some(1));
 }
+
+#[test]
+fn type_text_accepts_whole_number_characters() {
+    let mut s = edit(time(9, 5, None), 0);
+    assert_eq!(
+        s.type_text("²", false, true, &FixtureCharacters),
+        Ok(Some(time(2, 5, None)))
+    );
+}
 #[test]
 fn accessible_edits_obey_busy_and_enabled() {
     let mut s = TimePicker::default();
