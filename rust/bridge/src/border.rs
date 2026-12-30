@@ -600,14 +600,9 @@ extern "C" fn loom_mixer_new() -> LoomBridgeAnswer {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn loom_mixer_stage(mixer: u64) -> u64 {
-    guard(0, || mixer::stage(mixer).unwrap_or_default())
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn loom_mixer_render(stage: u64, output: *mut f32, length: usize) -> u32 {
+extern "C" fn loom_mixer_render(mixer: u64, output: *mut f32, length: usize) -> u32 {
     guard(FAILED, || {
-        lend_mut(output, length, |output| state(mixer::render(stage, output)))
+        lend_mut(output, length, |output| state(mixer::render(mixer, output)))
     })
 }
 
@@ -643,11 +638,6 @@ extern "C" fn loom_mixer_load(mixer: u64, player: u64, clip: u64, loops: u32, of
     guard(FAILED, || {
         state(mixer::load(mixer, player, clip, loops != 0, offset))
     })
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn loom_mixer_bytes(mixer: u64, player: u64) -> usize {
-    guard(0, || mixer::bytes(mixer, player).unwrap_or_default())
 }
 
 #[unsafe(no_mangle)]
@@ -8321,7 +8311,7 @@ extern "C" fn loom_gltf_colors(id: u64, index: usize, output: *mut u8, length: u
 }
 
 use crate::scroll::{
-    self, GlideResult, ScrollBar, ScrollEdges, ScrollPress, WheelSample, WheelStep,
+    self, GlideResult, ScrollEdges, WheelSample, WheelStep,
 };
 use loom_motion::{GlidePlan, GlideSamples};
 use loom_runtime::controls::scroll::Scroller;
@@ -9298,12 +9288,7 @@ control_calls! {
         });
         plan
     };
-    fn loom_bar_needed(bar:ScrollBar) -> bool = false, Scroller::from(bar).needed();
-    fn loom_bar_length(bar:ScrollBar,offset:f64) -> f64 = 0., Scroller::from(bar).length(offset);
-    fn loom_bar_position(bar:ScrollBar,offset:f64,length:f64) -> f64 = 0., Scroller::from(bar).position(offset,length);
-    fn loom_bar_offset(bar:ScrollBar,point:f64,grab:f64,length:f64) -> f64 = 0., Scroller::from(bar).offset(point,grab,length);
     fn loom_bar_strength(age:f64,hold:f64,fade:f64) -> f64 = 0., Scroller::strength(age,hold,fade);
-    fn loom_bar_press(point:f64,knob:f64,length:f64,jumps:bool,page:f64) -> ScrollPress = ScrollPress{amount:0.,holds:false,moves:false}, scroll::press(point,knob,length,jumps,page);
 }
 
 #[unsafe(no_mangle)]
@@ -9382,6 +9367,35 @@ mod glass_touch {
             assert!(right.scale_x > 1.02 && right.scale_y < 1.02 && right.tx > 0. && right.ty == 0.);
             let down = loom_glass_touch_stretch(200., 50., 0., 40., 4.);
             assert!(down.scale_x < 1.02 && down.scale_y > 1.02 && down.tx == 0. && down.ty > 0.);
+        }
+
+        #[test]
+        fn stretch_has_uniform_scale_at_zero_delta() {
+            let still = loom_glass_touch_stretch(200., 40., 0., 0., 4.);
+            assert!((still.scale_x - 1.02).abs() <= 0.0001);
+            assert!((still.scale_y - 1.02).abs() <= 0.0001);
+            assert!(still.tx.abs() <= 0.0001);
+            assert!(still.ty.abs() <= 0.0001);
+        }
+
+        #[test]
+        fn stretch_follows_horizontal_and_vertical_drags() {
+            let right = loom_glass_touch_stretch(100., 50., 40., 0., 4.);
+            assert!(right.scale_x > right.scale_y);
+            assert!(right.tx > 0.);
+            assert!(right.ty.abs() <= 0.0001);
+
+            let down = loom_glass_touch_stretch(100., 50., 0., 40., 4.);
+            assert!(down.scale_y > down.scale_x);
+            assert!(down.tx.abs() <= 0.0001);
+            assert!(down.ty > 0.);
+        }
+
+        #[test]
+        fn stretch_clamps_zero_size() {
+            let still = loom_glass_touch_stretch(0., 0., 0., 0., 4.);
+            assert!((still.scale_x - 5.).abs() <= 0.0001);
+            assert!((still.scale_y - 5.).abs() <= 0.0001);
         }
 
         #[test]
