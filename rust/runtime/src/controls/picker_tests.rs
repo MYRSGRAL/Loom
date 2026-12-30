@@ -198,11 +198,14 @@ fn type_text_replaces_appends_and_obeys_busy_and_enabled() {
 
 #[test]
 fn type_text_accepts_whole_number_characters() {
-    let mut s = edit(time(9, 5, None), 0);
-    assert_eq!(
-        s.type_text("²", false, true, &FixtureCharacters),
-        Ok(Some(time(2, 5, None)))
-    );
+    for (text, digit) in [("²", 2), ("⓵", 1), ("➀", 1), ("⑴", 1), ("❶", 1), ("⒈", 1)] {
+        let mut s = edit(time(9, 5, None), 0);
+        assert_eq!(
+            s.type_text(text, false, true, &FixtureCharacters),
+            Ok(Some(time(digit, 5, None))),
+            "{text}"
+        );
+    }
 }
 #[test]
 fn accessible_edits_obey_busy_and_enabled() {

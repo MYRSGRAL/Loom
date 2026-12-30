@@ -507,6 +507,16 @@ fn whole_number_digit(ch: char) -> Option<u8> {
         0x2074..=0x2079 => Some((ch as u32 - 0x2070) as u8),
         0x2081..=0x2089 => Some((ch as u32 - 0x2080) as u8),
         0x2460..=0x2468 => Some((ch as u32 - 0x2460 + 1) as u8),
+        0x2474..=0x247c => Some((ch as u32 - 0x2474 + 1) as u8),
+        0x2488..=0x2490 => Some((ch as u32 - 0x2488 + 1) as u8),
+        0x24f5..=0x24fd => Some((ch as u32 - 0x24f5 + 1) as u8),
+        0x2776..=0x277e => Some((ch as u32 - 0x2776 + 1) as u8),
+        0x2780..=0x2788 => Some((ch as u32 - 0x2780 + 1) as u8),
+        0x278a..=0x2792 => Some((ch as u32 - 0x278a + 1) as u8),
+        0x3192..=0x3195 => Some((ch as u32 - 0x3192 + 1) as u8),
+        0x3220..=0x3228 => Some((ch as u32 - 0x3220 + 1) as u8),
+        0x3280..=0x3288 => Some((ch as u32 - 0x3280 + 1) as u8),
+        0x1f100 | 0x1f10b..=0x1f10c => Some(0),
         _ => None,
     }
 }
