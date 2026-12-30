@@ -3960,6 +3960,23 @@ fn a_shimmer_uses_the_swift_limits_for_its_origin_band_and_duration() {
 }
 
 #[test]
+fn a_vertical_shimmer_keeps_a_band_larger_than_an_integer_from_document_state() {
+    use loom_runtime::{model::SlotId, page::{Page, Surface}, session::Input};
+
+    let bytes = compiled(r##"
+        state stripe = 40
+        Rect().gradient(type: "shimmer", colors: ["black", "white"], band: stripe, vertical: true).frame(width: 80, height: 12)
+    "##);
+    let surface = Surface { viewport: Size { width: 80., height: 12. }, now: 1.75, ..Surface::default() };
+    let initial = [(SlotId(0), Input::Double(1e20))];
+    let page = Page::open_bytes(&bytes, Trust::App, &initial, &[], surface, &mut Room).unwrap();
+    let snapshot = page.snapshot().unwrap();
+    let stops = &snapshot.display.drawing().unwrap().stops;
+    assert_eq!(stops.len(), 3);
+    assert!(((stops[2].0 - stops[0].0) * 12. / 1e20 - 1.).abs() < 1e-12);
+}
+
+#[test]
 fn a_single_shimmer_color_falls_back_to_a_still_gradient() {
     use loom_render::scene_drawing::SceneDrawing;
     use loom_runtime::page::{Page, Surface};
@@ -7174,6 +7191,8 @@ mod step_slider {
             assert_ne!(accent, gray);
             if !tint.is_empty() {
                 assert_eq!((accent, gray), (0x112233ff, 0x445566ff));
+            } else {
+                assert!(list.text.iter().all(|title| title.tint == Some(gray)));
             }
             assert_eq!(q[0].shape.frame, Frame { x: 30., y: 46., width: 113., height: 2. });
             assert_eq!(q[1].shape.frame, Frame { x: 143., y: 46., width: 226., height: 2. });

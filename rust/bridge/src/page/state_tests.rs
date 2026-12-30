@@ -945,16 +945,9 @@ fn raw_inputs_use_locale_fields_for_numbers_dates_and_amounts() {
     extern "C" fn locale(_: u64, kind: u32, request: u64, _: usize) {
         if kind != host::LOCALE_FIELDS { return }
         let fields = super::formats::asked(request, |question, arguments| match (question, arguments) {
-            (16, _) => vec![int(1001)],
-            (15, [_, samples @ ..]) => {
-                let spaced = |n: &Input<'_>| {
-                    let Input::Int(n) = n else { panic!() };
-                    let digits = n.unsigned_abs().to_string();
-                    let groups: Vec<_> = digits.as_bytes().rchunks(3).rev().map(|c| str::from_utf8(c).unwrap()).collect();
-                    text(&[if *n < 0 { "-" } else { "" }, &groups.join(" ")].concat())
-                };
-                [int(3), int(0), text(" ")].into_iter().chain(samples.iter().map(spaced)).collect()
-            }
+            (16, []) => (10010..10016).map(int).collect(),
+            (16, _) => vec![int(10019)],
+            (0, [Input::Int(1250), Input::Int(1), ..]) => vec![text("1 250")],
             (3, [Input::Text("j"), Input::Text("en-US")]) => vec![text("h:mm a")],
             (3, [Input::Text("yMd"), Input::Text("en-US")]) => vec![text("M/d/y")],
             (1, [Input::Double(1250.), Input::Text("MMMdd"), Input::Int(5), .., Input::Int(0), Input::Null, Input::Null]) => vec![text("Jan 01")],
@@ -994,9 +987,10 @@ fn raw_currency_percent_sizes_and_days_use_fields_on_open_and_update() {
             (0, [Input::Int(n), Input::Int(2), Input::Null, Input::Text("JPY"), Input::Null]) => vec![text(&format!("¥{n}"))],
             (0, [Input::Double(0.5), Input::Int(3), Input::Text("en_US"), Input::Null, Input::Int(0)]) => vec![text("50%")],
             (4, [Input::Double(0.), Input::Double(60.)]) => vec![text("1 minute ago")],
-            (16, _) => vec![int(1002)],
+            (16, []) => (10020..10026).map(int).collect(),
+            (16, _) => vec![int(10029)],
             (5, [Input::Double(1.5), Input::Int(1), Input::Null, Input::Int(1500)]) => vec![text("1.5 kB")],
-            (10, [Input::Double(0.), Input::Text("Asia/Tokyo")]) => vec![num(-32400.), num(54000.)],
+            (9, [Input::Text("Asia/Tokyo"), Input::Int(from), _]) => vec![[&[3][..], &from.to_le_bytes()].concat(), int(32400)],
             (8, [Input::Int(0), Input::Text("USD"), Input::Text("en_US")]) => vec![text("USD")],
             (8, [Input::Int(0), Input::Text("USD"), Input::Text("en")]) => vec![text("US Dollar")],
             _ => vec![],
@@ -1032,12 +1026,10 @@ fn raw_durations_and_local_times_survive_a_theme_change_without_host_builtins() 
     extern "C" fn locale(_: u64, kind: u32, request: u64, _: usize) {
         if kind != host::LOCALE_FIELDS { return }
         let fields = super::formats::asked(request, |question, arguments| match (question, arguments) {
-            (16, _) => vec![int(1003)],
-            (6, [Input::Double(61.), Input::Bool(false)]) => vec![text("1 min, 1 sec")],
-            (6, [Input::Double(60.), Input::Bool(false)]) => vec![text("1 min")],
-            (6, [Input::Double(seconds), Input::Bool(false)]) => vec![text(&format!("{seconds} sec"))],
-            (9, [Input::Double(75.), Input::Text("Asia/Dubai")]) => vec![int(14400)],
-            (12, [Input::Double(75.), Input::Text("Asia/Dubai")]) => vec![text("1970-01-01T04:01:15+04:00")],
+            (16, []) => (10030..10036).map(int).collect(),
+            (16, _) => vec![int(10039)],
+            (6, [Input::Double(75.), Input::Bool(false)]) => vec![text("1 min, 15 sec")],
+            (9, [Input::Text("Asia/Dubai"), Input::Int(from), _]) => vec![[&[3][..], &from.to_le_bytes()].concat(), int(14400)],
             (1, [Input::Double(14460.), Input::Null, Input::Int(0), Input::Int(1), Input::Int(0), Input::Text("en_US"), Input::Text("UTC")]) => vec![text("4:01 AM")],
             _ => vec![],
         });
@@ -5426,6 +5418,86 @@ fn scrolling_across_a_list_edit_only_sends_records_entering_the_window() {
 }
 
 #[test]
+fn rows_that_share_a_large_list_are_kept_when_only_the_window_moves() {
+    let page = motion_tests::test_page(r#"
+        state rows = []
+        state y = 0
+        ScrollView(offset: $y) { List(spacing: 0) {
+            for n in range(200) key n { HStack(spacing: 0) {
+                for shared, k in map(range(8), i => rows) key k { Rect().frame(width: 9, height: 9).id("cell \(n) \(k)") }
+            }.frame(height: 20) }
+        } }
+    "#);
+    let send = |slot, value| ask(page, &[text("send"), int(1), list(&[int(0), int(slot), value])]).unwrap();
+    let surface = list(&[100, 200, 1, 1, 1, 0, 0, 0].map(int));
+    let options = list(&[vec![1], vec![1], vec![1], int(250), int(16384), int(64), vec![1], list(&[])]);
+    let cells = |packet: &[u8]| packet.windows(5).filter(|part| *part == b"cell ").count();
+    let shown = || super::with_page_snapshot(page, |s| {
+        let all = s.session.instances();
+        all.iter().filter(|i| i.parent.is_some_and(|at| s.session.lazy_rows(all[at as usize].identity).is_some())).map(|i| i.row_index).collect::<Vec<_>>()
+    }).unwrap();
+    send(0, rows(2000));
+    ask(page, &[text("render"), surface.clone(), list(&[])]).unwrap();
+    let scroll = super::with_page_snapshot(page, |s| {
+        s.session.instances().iter().find(|i| i.kind == loom_runtime::layout::tree::Kind::Scroll as u8).unwrap().node.0
+    }).unwrap();
+    let mut old = shown();
+    let mut packet = super::queries::query(page, &[Input::Text("hostElements"), Input::Null]).unwrap();
+    assert_eq!(cells(&packet), 8 * old.len());
+    for offset in [100, 120, 180, 300] {
+        let change = list(&[int(scroll as usize), vec![0], int(0), int(offset), int(0), int(0), int(0), int(0), vec![1], vec![1]]);
+        ask(page, &[text("place"), surface.clone(), options.clone(), list(&[change]), list(&[]), vec![1], int(0), int(0)]).unwrap();
+        send(1, int(offset));
+        let next = shown();
+        let revision = i64::from_le_bytes(packet[16..24].try_into().unwrap());
+        packet = super::queries::query(page, &[Input::Text("hostElements"), Input::Int(revision)]).unwrap();
+        let added = next.iter().filter(|row| !old.contains(row)).count();
+        assert!(added < next.len());
+        assert_eq!(cells(&packet), 8 * added);
+        old = next;
+    }
+    assert!(crate::free(page));
+}
+
+#[test]
+fn elements_are_sent_again_only_when_their_own_list_changes() {
+    let page = motion_tests::test_page(r#"
+        state a = []
+        state b = []
+        state order = 0
+        VStack {
+            for shared, k in (order == 0 ? [a, b] : (order == 1 ? [b, a] : [a, a])) key k {
+                for n in range(3) key n { Rect().frame(width: 9, height: 9).id("cell \(k) \(n)") }
+            }
+        }
+    "#);
+    let send = |slot, value| ask(page, &[text("send"), int(1), list(&[int(0), int(slot), value])]).unwrap();
+    let mut since = Input::Null;
+    let mut sent = || {
+        let packet = super::queries::query(page, &[Input::Text("hostElements"), since]).unwrap();
+        since = Input::Int(i64::from_le_bytes(packet[16..24].try_into().unwrap()));
+        [b"cell 0", b"cell 1"].map(|cell| packet.windows(6).filter(|part| part == cell).count())
+    };
+    send(0, rows(300));
+    send(1, rows(400));
+    assert_eq!(sent(), [3, 3]);
+    for (changes, expected) in [
+        (vec![(2, int(1))], [3, 3]),
+        (vec![(2, int(0))], [3, 3]),
+        (vec![(2, int(2))], [0, 3]),
+        (vec![(2, int(0))], [0, 3]),
+        (vec![(0, rows(301))], [3, 0]),
+        (vec![(0, rows(300)), (0, rows(301))], [0, 0]),
+        (vec![(0, rows(400))], [3, 0]),
+        (vec![(2, int(1))], [0, 0]),
+    ] {
+        changes.into_iter().for_each(|(slot, value)| { send(slot, value); });
+        assert_eq!(sent(), expected);
+    }
+    assert!(crate::free(page));
+}
+
+#[test]
 fn the_host_tree_omits_placement_already_sent_in_the_frame_query() {
     let page = motion_tests::test_page(PAGE);
     ask(page, &[text("send"), int(1), list(&[int(0), int(0), rows(40)])]).unwrap();
@@ -5532,4 +5604,171 @@ fn a_list_has_the_values_in_scope_at_its_node_as_its_locals() {
         let node = session.document().tree.nodes[item.node.0 as usize];
         assert_eq!(session.instance_locals(at as u32).unwrap().len(), usize::from(node.locals));
     }
+}
+
+fn pointer_scene() -> (PointerPage, loom_render::scene_pictures::ScenePictures) {
+    let page = PointerPage::open(
+        r#"
+state log = ""
+state menus = 0
+on tap3d(id, x, y, z) { log = log + id }
+on hover3d(id, x, y, z) { log = log + "[" + id + "]" }
+Scene3D(camera: .ortho(size: 4, position: [0, 0, 10])) {
+    Mesh(.box).size(2).id("cube")
+}.frame(width: 100, height: 80).onTap { log = log + "flat" }.onDoubleTap { log = log + "double" }.onMenu { menus += 1 }
+"#,
+    );
+    let mut scenes = loom_render::scene_pictures::ScenePictures::default();
+    crate::with_page_snapshot(page.0, |snapshot| {
+        scenes.prepare_frame(&snapshot, 1., true).unwrap();
+    })
+    .unwrap();
+    (page, scenes)
+}
+
+#[test]
+fn the_page_pointer_routes_scene_presses_drags_cancels_and_context_menus() {
+    let (page, _scenes) = pointer_scene();
+    let at = [50., 40.];
+    let up = [vec![0], vec![1]];
+    let log = || ask(page.0, &[text("read"), int(0)]).unwrap();
+    page.send(15, at, &[]);
+    assert_eq!(ask(page.0, &[text("read"), int(1)]).unwrap(), int(1));
+    page.send(1, at, &up);
+    assert_eq!(log(), text(""));
+    page.send(0, at, &[int(1)]);
+    page.send(6, [80., 40.], &[int(3)]);
+    page.send(1, at, &up);
+    page.send(0, at, &[int(1)]);
+    page.send(1, at, &[vec![0], vec![2]]);
+    page.send(0, at, &[int(1)]);
+    ask(
+        page.0,
+        &[
+            text("pointer"),
+            list(&[int(7)]),
+            int(50),
+            int(40),
+            int(0),
+            int(2),
+            vec![2],
+            int(3),
+            int(0),
+        ],
+    )
+    .unwrap();
+    page.send(1, at, &up);
+    assert_eq!(log(), text(""));
+    page.send(0, at, &[int(2)]);
+    assert_eq!(log(), text(""));
+    page.send(1, at, &[vec![0], vec![1], int(2)]);
+    assert_eq!(log(), text("cube"));
+}
+
+#[test]
+fn both_hosts_read_the_same_press_and_ordered_tap_and_hover_events() {
+    use super::Input::{Double, Int, Text};
+    for mac in [false, true] {
+        let (page, _scenes) = pointer_scene();
+        let pointer = |phase: u32, x: f64| {
+            if mac {
+                read(super::scene_pointer(page.0, phase, x, 40.))
+            } else {
+                super::queries::query(
+                    page.0,
+                    &[
+                        Text("physicsPointer"),
+                        Int(phase.into()),
+                        Double(x),
+                        Double(40.),
+                    ],
+                )
+            }
+        };
+        assert_eq!(pointer(3, 1.), None);
+        assert_eq!(pointer(0, 50.), Some(vec![0; 8]));
+        assert_eq!(pointer(3, 50.), None);
+        let release = pointer(2, 50.).unwrap();
+        let mut reply = super::stage::Reply(&release);
+        for name in ["tap3d", "hover3d"] {
+            let count = reply.count();
+            assert_eq!(reply.0.split_off(..count).unwrap(), name.as_bytes());
+            assert_eq!(reply.count(), 4);
+            assert_eq!(reply.byte(), 5);
+            let count = reply.count();
+            assert_eq!(reply.0.split_off(..count).unwrap(), b"cube");
+            for _ in 0..3 {
+                assert_eq!(reply.byte(), 4);
+                assert!(reply.number().is_finite());
+            }
+        }
+        assert!(reply.0.is_empty());
+        assert_eq!(pointer(3, 50.), None);
+    }
+}
+
+#[test]
+fn dragging_from_a_button_into_a_scene_neither_turns_nor_taps_it() {
+    let page = PointerPage::open(
+        r#"
+state turns = 0
+state taps = 0
+on tap3d(id, x, y, z) { taps += 1 }
+HStack(spacing: 0) {
+    Button("B") {}.frame(width: 40, height: 80)
+    Scene3D(camera: .ortho(size: 4, position: [0, 0, 10])) {
+        Mesh(.box).size(2).id("cube")
+    }.frame(width: 60, height: 80).onDrag { turns += 1 }
+}
+"#,
+    );
+    let mut scenes = loom_render::scene_pictures::ScenePictures::default();
+    crate::with_page_snapshot(page.0, |snapshot| {
+        scenes.prepare_frame(&snapshot, 1., true).unwrap();
+    })
+    .unwrap();
+    let drag = |start| {
+        page.send(0, [start, 40.], &[int(1)]);
+        page.send(6, [90., 40.], &[int(3)]);
+        page.send(1, [70., 40.], &[vec![0], vec![1]]);
+    };
+    let read = |slot| ask(page.0, &[text("read"), int(slot)]).unwrap();
+    drag(20.);
+    assert_eq!(read(0), int(0));
+    assert_eq!(read(1), int(0));
+    drag(70.);
+    assert_ne!(read(0), int(0));
+    assert_eq!(read(1), int(0));
+    page.send(0, [70., 40.], &[int(1)]);
+    page.send(1, [70., 40.], &[vec![0], vec![1]]);
+    assert_eq!(read(1), int(1));
+}
+
+#[test]
+fn the_mac_drag_gesture_finishes_and_resumes_hover_without_a_tap_handler() {
+    let page = PointerPage::open(
+        r#"
+state seen = ""
+state ends = 0
+on hover3d(id, x, y, z) { seen = seen + "[" + id + "]" }
+Scene3D(camera: .ortho(size: 4, position: [0, 0, 10])) {
+    Mesh(.box).size(2).id("cube")
+}.frame(width: 100, height: 80).onDrag { if ended { ends += 1 } }
+"#,
+    );
+    let mut scenes = loom_render::scene_pictures::ScenePictures::default();
+    crate::with_page_snapshot(page.0, |snapshot| {
+        scenes.prepare_frame(&snapshot, 1., true).unwrap();
+    })
+    .unwrap();
+    let pointer = |phase, x| read(super::scene_pointer(page.0, phase, x, 40.));
+    assert!(pointer(3, 50.).is_some());
+    assert_eq!(pointer(0, 50.), None);
+    page.send(17, [50., 40.], &[]);
+    page.send(18, [90., 40.], &[int(3), int(0)]);
+    assert_eq!(pointer(3, 90.), None);
+    page.send(19, [90., 40.], &[int(3), int(0)]);
+    assert_eq!(ask(page.0, &[text("read"), int(1)]).unwrap(), int(1));
+    assert_eq!(ask(page.0, &[text("read"), int(0)]).unwrap(), text("[]"));
+    assert!(pointer(3, 50.).is_some());
 }

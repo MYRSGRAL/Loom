@@ -1,7 +1,7 @@
 pub(super) mod contact;
 mod wheel;
 
-use super::{access, carry, drag_out, drops, field, frame, frame_log::{self, Why}, glass, glide::{Momentum, TrackpadFling}, held_keys, media, panes, place, shield, stage, stages, stay, surface, text, wheel_press, wm};
+use super::{access, carry, drag_out, drops, field, frame, frame_log::{self, Why}, glass, glide::{Momentum, TrackpadFling}, held_keys, media, panes, place, shield, stage, stay, surface, text, wheel_press, wm};
 #[cfg(target_os = "linux")]
 use super::webkit;
 use gpui::{
@@ -387,15 +387,14 @@ fn stage_attempt(bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App, prep
     }
     wheel::flush();
     hand_frame(window);
-    media::sweep(cx, window);
+    if !retry { media::sweep(cx, window); }
     text::install(window.text_system().clone());
     glass::set_window_effects(window.supports_backdrop_effects() && glass::is_allowed());
     glass::ask_renderer(now(), || window.gpu_specs().map(|specs| specs.is_software_emulated));
     let behind = covered(window);
     let viewport = Bounds::new(bounds.origin, size(bounds.size.width, bounds.size.height + behind));
-    stage::begin(viewport, window.scale_factor());
+    if retry { stage::begin_again(viewport, window.scale_factor()); } else { stage::begin(viewport, window.scale_factor()); }
     let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-    if retry { stage::navigation::reject(); }
     frame::set_content_inset_bottom(f32::from(behind));
     let is_first = SHOWN.with_borrow(|shown| shown.as_ref().is_none_or(|shown| shown.window != window.window_handle()));
     surface::set_visible(is_first || window.is_visible());
@@ -416,8 +415,6 @@ fn stage_attempt(bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App, prep
         REFRESH.set(window.refresh_interval(cx).map_or(0., |interval| interval.as_secs_f64()));
         #[cfg(feature = "capture")]
         DUE.set(None);
-        #[cfg(feature = "capture")]
-        stages::note(window, cx);
         access::begin(window, time);
         frame::begin(window);
         hooks(|hooks| {
@@ -441,7 +438,7 @@ fn stage_attempt(bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App, prep
             PENDING.with_borrow_mut(|p| p.drawing = false);
         });
         media::read_asked();
-        stage::sweep(cx, window);
+        if !retry { stage::sweep(cx, window); }
     }
     let scene = stage::end();
     #[cfg(feature = "desktop")]
@@ -1141,7 +1138,6 @@ fn idles() -> bool {
 
 fn advance(window: &mut Window, cx: &mut App) {
     frame_log::count(frame_log::Work::Advanced);
-    let _stage = stages::enter(stages::Stage::Frame);
     #[cfg(feature = "capture")]
     if idles() {
         if SHOWN.with_borrow(|shown| shown.as_ref().is_some_and(|shown| shown.scene.turns_by(now()))) {
@@ -2490,8 +2486,10 @@ pub(super) fn pane_view(pane: u32, window: &mut Window, cx: &mut Context<Screen>
         panes::enter(window);
         closes_when_asked(pane, window, cx)
     });
-    let bounds = cx.observe_window_bounds(window, |_, window, cx| {
+    let bounds = cx.observe_window_bounds(window, move |_, window, cx| {
         panes::enter(window);
+        #[cfg(target_os = "linux")]
+        super::monitors::bounds_changed(pane, window, cx);
         if stop_fling(false) {
             settle(window, cx);
         }

@@ -518,10 +518,6 @@ void loom_host_field(uint32_t session, const char *_Nonnull text, bool secure, u
 void loom_host_offer_field(uint32_t session);
 void loom_host_send_text(uint32_t kind, const char *_Nonnull text, uint32_t start, uint32_t end);
 void loom_host_on_tick(double (*_Nonnull tick)(void));
-void loom_host_on_stage(void (*_Nonnull enter)(uint32_t stage));
-void loom_host_stage(uint32_t stage);
-void loom_host_stage_end(void);
-void loom_host_graphics(void (*_Nonnull report)(const char *_Nonnull device, const char *_Nonnull driver, const char *_Nonnull version, const char *_Nonnull windows, bool software));
 void loom_host_on_frame_picture(void (*_Nonnull done)(uint32_t id, uint32_t width, uint32_t height, const uint8_t *_Nullable pixels));
 bool loom_host_ask_frame_picture(void);
 void loom_host_cut(uint32_t x, uint32_t y, uint32_t width, uint32_t height);
@@ -1234,9 +1230,12 @@ typedef enum : uint32_t {
 typedef struct { LoomPlayerEventKind kind; uint32_t connection; int64_t value; const char *_Nullable track; } LoomPlayerEvent;
 typedef struct { const char *_Nonnull name; } LoomPlayerArtist;
 typedef struct { const LoomPlayerArtist *_Nonnull data; size_t length; } LoomPlayerArtists;
+typedef struct { const uint8_t *_Nonnull data; size_t length; } LoomPlayerPixels;
+typedef struct { bool fresh; uint32_t width, height; LoomPlayerPixels pixels; } LoomPlayerArtwork;
 typedef struct {
     const char *_Nonnull status, *_Nonnull track, *_Nonnull title;
     LoomPlayerArtists artists;
+    LoomPlayerArtwork artwork;
     double rate;
     int64_t length;
     bool next, previous, seek;
@@ -1246,8 +1245,10 @@ bool loom_player_export(uint32_t connection, LoomPlayerContent content);
 bool loom_player_update(uint32_t connection, LoomPlayerContent content);
 static inline bool loom_player_post(bool (*_Nonnull send)(uint32_t connection, LoomPlayerContent content), uint32_t connection,
                                     const char *_Nonnull status, const char *_Nonnull track, const char *_Nonnull title,
-                                    const LoomPlayerArtist *_Nonnull artists, size_t count, double rate, int64_t length, bool next, bool previous, bool seek) {
-    return send(connection, (LoomPlayerContent){status, track, title, {artists, count}, rate, length, next, previous, seek});
+                                    const LoomPlayerArtist *_Nonnull artists, size_t count,
+                                    bool fresh, uint32_t width, uint32_t height, const uint8_t *_Nonnull pixels, size_t bytes,
+                                    double rate, int64_t length, bool next, bool previous, bool seek) {
+    return send(connection, (LoomPlayerContent){status, track, title, {artists, count}, {fresh, width, height, {pixels, bytes}}, rate, length, next, previous, seek});
 }
 void loom_player_seeked(uint32_t connection, int64_t position);
 void loom_player_withdraw(uint32_t connection);

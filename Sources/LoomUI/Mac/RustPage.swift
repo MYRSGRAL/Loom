@@ -275,10 +275,11 @@ final class LoomRustPage: LoomRustSessionHost, LoomPageRows, LoomInputPage {
     func mountedPose(_ e: Element) -> LoomTransform3D? { mountKey(e).flatMap { media.mounts[$0]?.pose } }
     func inputFrame(_ e: Element, in space: CALayer? = nil) -> CGRect? {
         if !media.mounts.isEmpty, view.nativeKinds.contains(e.kind), !ownsField(ObjectIdentifier(e)), let slot = nativeSlot(e) { return inputFrame(slot, in: space) }
-        guard let scrolls = mediaScrolls[ObjectIdentifier(e)] else { return inputLayer(e).map { $0.convert($0.bounds, to: space ?? view.content) } }
+        guard mediaScrolls[ObjectIdentifier(e)] != nil else { return inputLayer(e).map { $0.convert($0.bounds, to: space ?? view.content) } }
         let origin = space.flatMap { layer in hosted.first { $0.host?.layer === layer }?.origin } ?? .zero
-        return e.frame.offsetBy(dx: -origin.x, dy: -origin.y - (slid.map(scrolls.contains) == true ? shown : 0))
+        return e.frame.offsetBy(dx: -origin.x, dy: -origin.y - slideShift(e))
     }
+    private func slideShift(_ e: Element) -> CGFloat { slid.flatMap { mediaScrolls[ObjectIdentifier(e)]?.contains($0) } == true ? shown : 0 }
 
     private var mediaHosts: [ObjectIdentifier: Hosted] = [:]
     private var media = LoomPageSlots(), mediaScrolls: [ObjectIdentifier: ArraySlice<Int>] = [:], mediaPins: [ObjectIdentifier: UInt64] = [:]
@@ -331,7 +332,8 @@ final class LoomRustPage: LoomRustSessionHost, LoomPageRows, LoomInputPage {
             return true
         }
         if keepingDetached { return }
-        playTracks([:])
+        playTracks([:], in: &mediaTracks)
+        forgetRowTracks()
         for slot in media.mounts.values { retireSlot(slot.element) }
         mediaStale = true
         media = LoomPageSlots()
@@ -358,15 +360,37 @@ final class LoomRustPage: LoomRustSessionHost, LoomPageRows, LoomInputPage {
         view.followedTargets.apply(animation, key: LoomNativeFollow.keyPrefix + "opacity.\(levels.still)", to: target)
     }
 
-    private typealias MediaTracks = (control: LoomNativeControl, pose: LoomTransform3D?, tracks: [LoomSlotTrack])
-    private var mediaTracks: [ObjectIdentifier: MediaTracks] = [:]
+    private typealias MediaTracks = (control: LoomNativeControl, place: FieldLayer?, pose: LoomTransform3D?, tracks: [LoomSlotTrack], anchor: CGPoint)
+    private var mediaTracks: [ObjectIdentifier: MediaTracks] = [:], rowTracks: [ObjectIdentifier: MediaTracks] = [:]
+    private(set) var movingMedia = LoomPageSlots()
+    private var stepped = 0.0
     private static let trackKeys = ["transform", "position", "bounds", "path", "opacity"].map(trackKey)
     private static func trackKey(_ path: String) -> String { path == "opacity" ? LoomNativeFollow.keyPrefix + "slot.opacity" : "loom.slot." + path }
 
-    private func playTracks(_ next: [ObjectIdentifier: MediaTracks]) {
+    private func forgetRowTracks() {
+        playTracks([:], in: &rowTracks)
+        movingMedia = LoomPageSlots()
+    }
+
+    private func playRowTracks() {
+        guard view.hostsPageMedia, view.runtime.document.uses(.keyframes), let page else { return forgetRowTracks() }
+        guard movingMedia.update(page, [.int(Int(NodeKind.media.rawValue))], view.runtime.document, [:], moving: true, follows: { _ in false }, remove: { _ in }) != nil else { return }
+        var playing: [ObjectIdentifier: MediaTracks] = [:]
+        for (id, slot) in movingMedia.mounts where slot.flags & 1 == 0 {
+            guard let place = drawn[id << 8 | UInt64(LoomMacResource.media.rawValue)]?.layer as? FieldLayer, let control = place.owner.flatMap(view.nativeControl) else { continue }
+            let moves = control.followsAncestorMotion || control.followsAncestorTransforms
+            let tracks = slot.tracks.filter { $0.kind == 9 ? control.followsAncestorOpacity : moves }
+            guard !tracks.isEmpty else { continue }
+            let anchor = view.nativeAnchor(of: control), center = view.content.convert(CGPoint(x: place.bounds.midX, y: place.bounds.midY), from: place)
+            playing[ObjectIdentifier(control.view)] = (control, place, nil, tracks, CGPoint(x: anchor.x - center.x, y: anchor.y - center.y))
+        }
+        playTracks(playing, in: &rowTracks)
+    }
+
+    private func playTracks(_ next: [ObjectIdentifier: MediaTracks], in mediaTracks: inout [ObjectIdentifier: MediaTracks]) {
         for (key, old) in mediaTracks {
             if old.pose != nil && next[key]?.pose == nil { view.applyNativePose(.identity, to: old.control) }
-            guard next[key]?.tracks != old.tracks else { continue }
+            if let new = next[key], new.tracks == old.tracks, abs(new.anchor.x - old.anchor.x) < 0.5, abs(new.anchor.y - old.anchor.y) < 0.5 { continue }
             let layer = old.control.view.layer, mask = (view.scenePlane(of: old.control) ?? layer)?.mask
             for name in Self.trackKeys { layer?.removeAnimation(forKey: name); mask?.removeAnimation(forKey: name) }
             mask?.masksToBounds = false
@@ -375,19 +399,33 @@ final class LoomRustPage: LoomRustSessionHost, LoomPageRows, LoomInputPage {
         mediaTracks = next
     }
 
+    private func drawnStart(_ place: CALayer?, near time: Double) -> Double? {
+        var found: Double?, next = place
+        while let layer = next {
+            for case let play as CAKeyframeAnimation in (layer.animationKeys() ?? []).compactMap(layer.animation) {
+                let start = layer.convertTime(play.beginTime, to: nil)
+                if abs(start - time) < abs((found ?? time + 0.1) - time) { found = start }
+            }
+            next = layer.superlayer
+        }
+        return found
+    }
+
     private func play(_ item: MediaTracks) {
-        if let pose = item.pose { view.applyNativePose(pose, to: item.control) }
+        if let pose = item.pose { view.applyNativePose(pose, to: item.control, anchor: item.anchor) }
         guard !item.tracks.isEmpty else { return }
         guard let layer = item.control.view.layer else { return }
         let mask = (view.scenePlane(of: item.control) ?? layer).mask
         let flips = item.control.view.isFlipped != view.isFlipped, height = item.control.view.bounds.height
         for track in item.tracks {
+            let (host, name) = [6: (layer, "transform"), 7: (mask, "position"), 9: (layer, "opacity")][track.kind] ?? (mask, "path")
+            if host?.animation(forKey: Self.trackKey(name)) != nil { continue }
             var played: [(CALayer?, String, [Any])] = []
             switch track.kind {
             case 9:
                 played = [(layer, "opacity", track.values.map { NSNumber(value: $0[0]) })]
             case 6:
-                played = [(layer, "transform", track.values.map { LoomTransform3D(loom: .list($0.map(Value.double))) ?? .identity }.map { NSValue(caTransform3D: .init(view.nativeLayerTransform($0, for: item.control))) })]
+                played = [(layer, "transform", track.values.map { LoomTransform3D(loom: .list($0.map(Value.double))) ?? .identity }.map { NSValue(caTransform3D: .init(view.nativeLayerTransform($0, for: item.control, anchor: item.anchor))) })]
             case 7:
                 let rects = track.values.map { CGRect(x: $0[0], y: flips ? height - $0[1] - $0[3] : $0[1], width: $0[2], height: $0[3]) }
                 played = [(mask, "position", rects.map { NSValue(point: CGPoint(x: $0.midX, y: $0.midY)) }), (mask, "bounds", rects.map { NSValue(rect: $0) })]
@@ -400,15 +438,15 @@ final class LoomRustPage: LoomRustSessionHost, LoomPageRows, LoomInputPage {
                     return path
                 })]
             }
-            for case let (target?, path, values) in played where target.animation(forKey: Self.trackKey(path)) == nil {
+            let (began, media) = (CACurrentMediaTime() + track.span[0] - (track.span[4] == 0 ? frameTime : Date().timeIntervalSince1970), track.span[4])
+            let start = media > 0 ? media : media < 0 ? began : drawnStart(item.place, near: began) ?? (track.span[0] >= stepped ? 0 : began)
+            for case let (target?, path, values) in played {
                 let animation = CAKeyframeAnimation(path, values: values, times: track.times.map(NSNumber.init(value:)), seconds: track.span[1])
                 animation.autoreverses = track.span[2] != 0
                 animation.repeatCount = Float(track.span[3])
                 animation.isRemovedOnCompletion = target === layer
                 animation.fillMode = target === layer ? .backwards : .both
-                let (began, media) = (CACurrentMediaTime() + track.span[0] - Date().timeIntervalSince1970, track.span[4])
-                let isRunning = mediaTracks[ObjectIdentifier(item.control.view)]?.tracks.first?.span == track.span
-                animation.beginTime = media == 0 && !isRunning ? 0 : layer.convertTime(media > 0 ? media : began, from: nil)
+                animation.beginTime = start == 0 ? 0 : layer.convertTime(start, from: nil)
                 target.add(animation, forKey: Self.trackKey(path))
             }
         }
@@ -461,11 +499,23 @@ final class LoomRustPage: LoomRustSessionHost, LoomPageRows, LoomInputPage {
         if !mediaRaised.isEmpty, view.raisedView == nil { raisePlane() }
         view.leaveCubes(media)
         view.syncFields(reordered: previousOrder != mediaOrder)
+        playSlotTracks()
+        return !media.mounts.values.contains { $0.flags & 1 != 0 && view.nativeControl(for: $0.element).map { $0.followsAncestorMotion || $0.followsAncestorOpacity || $0.followsAncestorTransforms } == true }
+    }
+
+    func playTracksAgain() {
+        guard !isWorking else { return }
+        stepped = frameTime
+        playSlotTracks()
+        if view.rustDeferredLayout { playRowTracks() }
+    }
+
+    private func playSlotTracks() {
         var playing: [ObjectIdentifier: MediaTracks] = [:]
         for (id, slot) in media.mounts where slot.cube == nil {
             guard let control = view.nativeControl(for: slot.element) else { continue }
+            if control.view.layer == nil { control.view.wantsLayer = true }
             if control.followsAncestorOpacity {
-                if control.view.layer == nil { control.view.wantsLayer = true }
                 view.followedOpacity.apply(slot.level * Float(slot.element.parent?.style.opacity ?? 1), to: control.view)
                 if !slot.tracks.contains(where: { $0.kind == 9 }) { followNativeFade(control, id) }
             } else if let opacity = slot.pathOpacity { view.followedOpacity.apply(Float(opacity), to: control.view) }
@@ -473,10 +523,10 @@ final class LoomRustPage: LoomRustSessionHost, LoomPageRows, LoomInputPage {
             let moves = control.followsAncestorMotion || control.followsAncestorTransforms
             let tracks = slot.tracks.filter { $0.kind == 9 ? control.followsAncestorOpacity : moves }
             let pose = moves ? slot.pose : nil
-            if pose != nil || !tracks.isEmpty { playing[ObjectIdentifier(control.view)] = (control, pose, tracks) }
+            let anchor = view.nativeAnchor(of: control)
+            if pose != nil || !tracks.isEmpty { playing[ObjectIdentifier(control.view)] = (control, nil, pose, tracks, CGPoint(x: anchor.x, y: anchor.y + slideShift(slot.element))) }
         }
-        playTracks(playing)
-        return !media.mounts.values.contains { $0.flags & 1 != 0 && view.nativeControl(for: $0.element).map { $0.followsAncestorMotion || $0.followsAncestorOpacity || $0.followsAncestorTransforms } == true }
+        playTracks(playing, in: &mediaTracks)
     }
 
     private let fieldPlaces = NSHashTable<CALayer>.weakObjects(), looseFields = NSHashTable<Element>.weakObjects()
@@ -894,7 +944,7 @@ final class LoomRustPage: LoomRustSessionHost, LoomPageRows, LoomInputPage {
         let isPlace = made.element.kind == .scene3D
         if isPlace || view.nativeKinds.contains(made.element.kind) && view.hostedLayers?(made.element) == nil {
             let layer = CALayer()
-            if isPlace || made.element.kind.isInkedField { fieldPlaces.add(layer) }
+            if made.element.kind.isInkedField { fieldPlaces.add(layer) }
             return layer
         }
         view.runtime.document.refused("draw.piece.\(made.element.kind)", #function, made.element.style.id)
@@ -966,8 +1016,7 @@ final class LoomRustPage: LoomRustSessionHost, LoomPageRows, LoomInputPage {
     private func open() -> Bool {
         if page != nil { pageAudio?.endPageAudio() }
         page = nil; view.pendingChildViews = .init(); mediaStale = true
-        let scene = view.plugins.first { $0 is LoomPage3D } as? LoomPage3D
-        display.sceneModel = scene?.usesPageScene == true ? scene?.sceneModel : nil
+        display.sceneModel = LoomPlugins.sceneModel?(view)
         display.sceneChanged = { [weak self] in self?.resources += 1; self?.sync(.update) }
         let runtime = view.runtime, theme = view.appliedTheme
         spokenItems.removeAll(); spokenRowName = ""
@@ -1254,10 +1303,10 @@ final class LoomRustPage: LoomRustSessionHost, LoomPageRows, LoomInputPage {
     func placeFields(_ fields: [Element]? = nil, inRust: Bool) {
         let places = inRust ? fieldPlaces.allObjects.filter { (fields == nil || $0.sublayers?.isEmpty != false) && isShown($0) } : []
         guard !inRust || !places.isEmpty else { return }
-        for element in fields ?? Array(view.runtime.elements({ $0.kind.isInkedField || $0.kind == .scene3D }).values.joined()) {
+        for element in fields ?? Array(view.runtime.elements({ $0.kind.isInkedField }).values.joined()) {
             guard let own = element.renderObject as? CALayer else { continue }
             let control = view.natives[ObjectIdentifier(element)], inked = own as? LoomInkedField
-            guard control != nil || inked != nil || element.kind == .scene3D else { continue }
+            guard control != nil || inked != nil else { continue }
             let frame = own.convert(own.bounds, to: view.content), last = placedFields.object(forKey: element)
             let found = places.filter { place in
                 let shown = place.convert(place.bounds, to: root)
@@ -1269,7 +1318,6 @@ final class LoomRustPage: LoomRustSessionHost, LoomPageRows, LoomInputPage {
             inked?.inkPlace = inRust ? place : nil
             let host = control?.view.superview ?? view
             (control as? LoomSearchFieldControl)?.search.attach(to: place, in: host)
-            if element.kind == .scene3D { view.plugins.forEach { $0.didPlace(element) } }
         }
     }
 
@@ -1983,6 +2031,7 @@ final class LoomRustPage: LoomRustSessionHost, LoomPageRows, LoomInputPage {
         let raises = view.aboveNativesInScrolls && (view.mediaFollowsScroll || view.hostedViewsFollowScroll)
         if display.raisesInScrolls != raises { display.raisesInScrolls = raises; mediaStale = true; media.invalidate(); routesChanged = true }
         waiting = nil
+        stepped = frameTime
         if observing, let commitObserver { observing = false; CFRunLoopRemoveObserver(CFRunLoopGetMain(), commitObserver, .commonModes) }
         isWorking = true
         defer {
@@ -1999,6 +2048,7 @@ final class LoomRustPage: LoomRustSessionHost, LoomPageRows, LoomInputPage {
             if isLive, view.runtime.hasLazyRowResources { view.runtime.pageSession?.retirePageRows() }
             if isLive, view.rustDeferredLayout {
                 if let blocker = view.rustNativeBlocker ?? (placeMediaSlots() ? nil : "native.mediaFrame") { view.wakeSwiftLayout(reason: blocker) }
+                playRowTracks()
             }
             let deferred = isLive && view.rustDeferredLayout
             if deferred, !view.keyframeMirrors.isEmpty, !view.runtime.hasPendingChanges { view.syncKeyframeMirrors(resolve: keyframes(of:)) }
@@ -2103,7 +2153,7 @@ final class LoomRustPage: LoomRustSessionHost, LoomPageRows, LoomInputPage {
             placeHostedLayers()
         }
         guard loom_slide_due(isMoving, deadline, frameTime) else { return true }
-        self.surface = nextSurface
+        (self.surface, stepped) = (nextSurface, frameTime)
         guard step([]), let page, let scrolls = readMotion(), renumber(scrolls) else { return false }
         switch display.present(page: page.id, scale: view.themeScale) {
         case .fallback: return false
@@ -2111,6 +2161,7 @@ final class LoomRustPage: LoomRustSessionHost, LoomPageRows, LoomInputPage {
             hasStepped = true
             if let slid, distance != 0, !slide(slid, by: distance) { return false }
             forgetRemoved(); placeHostedLayers(); view.invalidateRenderedText()
+            if deferred { playRowTracks() }
             LoomShaders.refreshElementInputs(after: view.renderer)
         default: break
         }
@@ -2637,15 +2688,15 @@ final class LoomRustPage: LoomRustSessionHost, LoomPageRows, LoomInputPage {
 
     func scenePointer(_ phase: UInt32, _ point: CGPoint) -> [Value]? {
         guard let page, let bytes = LoomRustHandle.bytes(LoomRustScenePointer(page.id, phase, point.x, point.y)) else { return nil }
-        var reader = LoomRustReader(bytes)
-        guard let name = reader.text() else { return nil }
-        if phase >= 4 {
-            guard let args = reader.values() else { return nil }
-            if !name.isEmpty { _ = view.handle(name, args) }
-            resources += 1; sync(.update); return args
+        var reader = LoomRustReader(bytes), args: [Value]?
+        while let name = reader.text(), let values = reader.values() {
+            if !name.isEmpty { _ = view.handle(name, values) }
+            args = values
         }
-        guard let x = reader.double(), let y = reader.double(), let z = reader.double() else { return nil }
-        return [.string(name), .double(x), .double(y), .double(z)]
+        guard let args else { return nil }
+        resources += 1
+        sync(.update)
+        return args
     }
 
     private var fixedScene = false, sceneTick = 0.0, pendingImages: Set<String> = []
@@ -2658,7 +2709,7 @@ final class LoomRustPage: LoomRustSessionHost, LoomPageRows, LoomInputPage {
     }
     private func schedule() {
         if view.runtime.document.uses(.scene3d, .physics), let page {
-            let active = view.plugins.contains(where: { ($0 as? LoomPage3D)?.usesPageScene == true || ($0 as? LoomPage2D)?.usesPageScene == true })
+            let active = view.runtime.document.uses(.scene3d) || view.plugins.contains(where: { ($0 as? LoomPage2D)?.usesPageScene == true })
             if active, view.runtime.hasHandler("tick") { sceneTick = LoomRustSceneClock(page.id, true) }
             fixedScene = active && view.runtime.hasHandler("fixedTick")
             if fixedScene { _ = LoomRustSceneFixed(page.id, 0) }
