@@ -762,8 +762,16 @@ pub(super) fn answer(id: u64, live: &mut LivePage, request: &[Input<'_>], reason
             for spark in sparks { w.floats(&spark)?; }
         }
         [Input::Text("needsHostTexts")] => w.byte((!page.needed_host_texts().is_empty()).into())?,
-        [Input::Text("neededHostTexts")] => {
-            let needed = page.needed_host_texts();
+        [Input::Text("neededHostTexts"), ref args @ ..] => {
+            match args {
+                [] => {}
+                [Input::List(items)] => {
+                    let names = items.iter().copied().map(super::text).collect::<Option<Vec<_>>>()?;
+                    live.register_host_texts(&names);
+                }
+                _ => return None,
+            }
+            let needed = live.page.needed_host_texts();
             let count = needed.len().min(loom_runtime::layout::host_text::MAX_BATCH);
             w.count(count)?;
             for (name, generation) in &needed[..count] {
@@ -850,10 +858,9 @@ pub(super) fn answer(id: u64, live: &mut LivePage, request: &[Input<'_>], reason
             let all = session.instances();
             let mut keep = vec![false; all.len()];
             let mut lists = false;
-            let mut drops = false;
+            let drops = session.document().tree.properties.iter().any(|p| matches!(p.key, 184 | 185));
             for (at, item) in all.iter().enumerate() {
                 if item.kind == 30 && item.properties.slice(session.properties())?.iter().any(|p| p.key == 192 && session.values().truth(p.value).unwrap_or(true)) { return None }
-                drops |= item.properties.slice(session.properties())?.iter().any(|p| matches!(p.key, 184 | 185) && p.action.is_some());
                 let lazy = item.kind == 16 && session.lazy_rows(item.identity).is_some();
                 if !lazy && !matches!(item.kind, 12 | 30) { continue }
                 lists |= lazy;
@@ -1646,6 +1653,43 @@ pub(super) fn answer(id: u64, live: &mut LivePage, request: &[Input<'_>], reason
         [Input::Text("secretField"), Input::Text(name), Input::Text(text)] => {
             w.byte(page.write_secret_text(name, text).ok()?.into())?;
         }
+        [Input::Text("tokenField"), Input::Int(id)] => {
+            let id = loom_runtime::identity::InstanceId(id as u64);
+            let is_focused = page.focused_identity() == Some(id);
+            let s = page.snapshot().ok()?;
+            let instance = s.layout.mounted_instance(id)?;
+            let state = s.layout.token_state(instance)?;
+            let text = s.layout.content(s.session, instance).ok()?.0;
+            let text = s.layout.active_field(instance).map_or(text.as_str(), |active| active.edit.text());
+            let shakes = s.display.drawing().and_then(|scene| scene.token_field(instance)).map_or(0, |field| field.shakes);
+            let lifted = |area: Frame| Frame { y: area.y - state.offset, ..area };
+            let editor = lifted(state.editor);
+            let left = editor.x.max(0.);
+            let top = editor.y.max(0.);
+            let width = (editor.x + editor.width).min(state.size.width) - left;
+            let height = (editor.y + editor.height).min(state.size.height) - top;
+            let visible = if width > 0. && height > 0. { [left, top, width, height] } else { [0.; 4] };
+            let flags = [
+                state.enabled,
+                is_focused,
+                state.chips.is_empty() && state.is_empty,
+                state.content > state.size.height,
+            ];
+            w.byte(flags.iter().enumerate().fold(0, |all, (bit, &on)| all | u8::from(on) << bit))?;
+            w.u32(shakes)?;
+            w.floats(&[editor.x, editor.y, editor.width, editor.height])?;
+            w.floats(&visible)?;
+            w.floats(&[state.content])?;
+            w.string(text)?;
+            w.count(state.chips.len())?;
+            for chip in &state.chips {
+                let frame = lifted(chip.frame);
+                w.u64(chip.id as u64)?;
+                w.string(chip.title)?;
+                w.floats(&[frame.x, frame.y, frame.width, frame.height])?;
+                w.byte(u8::from(chip.chosen) | u8::from(chip.failed) << 1)?;
+            }
+        }
         [Input::Text("codeField"), Input::Int(id)] => {
             let state = page.code_state(loom_runtime::identity::InstanceId(id as u64)).ok()??;
             w.count(state.cells.len())?;
@@ -1653,6 +1697,20 @@ pub(super) fn answer(id: u64, live: &mut LivePage, request: &[Input<'_>], reason
                 w.byte(cell.unwrap_or(u8::MAX))?;
             }
             w.byte(state.focused.map_or(u8::MAX, |cell| cell as u8))?;
+        }
+        [Input::Text("timePicker"), Input::Int(id)] => {
+            let state = live.page.time_state(loom_runtime::identity::InstanceId(id as u64), &mut live.metrics).ok()??;
+            w.count(state.fields.len())?;
+            for (value, f) in state.fields {
+                w.put(&value.to_le_bytes())?;
+                w.floats(&[f.x, f.y, f.width, f.height])?;
+            }
+            w.byte(state.focused.map_or(u8::MAX, |field| field as u8))?;
+        }
+        [Input::Text("timePicker"), Input::Int(id), x, y] => {
+            let point = Point { x: number(x)?, y: number(y)? };
+            let field = live.page.time_field_at(loom_runtime::identity::InstanceId(id as u64), point, &mut live.metrics).ok()??;
+            w.byte(field.map_or(u8::MAX, |field| field as u8))?;
         }
         [Input::Text("forgetCode"), Input::Int(id)] => {
             w.byte(page.forget_code(loom_runtime::identity::InstanceId(id as u64)).into())?;
@@ -2797,8 +2855,7 @@ pub(super) fn answer(id: u64, live: &mut LivePage, request: &[Input<'_>], reason
                     w.floats(&[s.content.width, s.content.height, s.offset.x, s.offset.y, s.lead])?;
                     if placement {
                         w.u64(item.identity.0)?;
-                        if let Some(anchor) = live.scrolls.anchors.get(&item.identity)
-                            && (s.anchor_shift != anchor.shift || anchor.placed.is_some()) {
+                        if let Some(anchor) = live.scrolls.anchors.get(&item.identity) {
                             let row = if pager { None } else { anchor.row };
                             placed.push(PlacedAnchor { scroll: element, shift: s.anchor_shift, row, matched: false, basis: None });
                         }
@@ -5351,6 +5408,18 @@ fn drop_registration_tracks_mounted_handlers() {
 }
 
 #[test]
+fn a_list_that_opens_empty_tells_that_its_rows_take_drops() {
+    for (row, takes) in [("Rect().onDrop { }", 1), ("Rect().onDropHover { }", 1), ("Rect()", 0)] {
+        let id = super::motion_tests::test_page(&format!(
+            "state rows = []\nScrollView {{ List {{ for item in rows key item {{ {row}.frame(height: 40) }} }} }}"
+        ));
+        assert_eq!(query(id, &[Input::Text("platformNodes"), Input::Bool(false)]).unwrap()[0], takes, "{row}");
+        assert_eq!(query(id, &[Input::Text("takesDrops")]).unwrap(), [0]);
+        assert!(crate::free(id));
+    }
+}
+
+#[test]
 fn drawn_code_cells_report_only_opaque_public_digits() {
     let id = super::motion_tests::test_page(r#"
         state code = "37"
@@ -5492,6 +5561,15 @@ fn host_text_layouts_round_trip_validate_replace_and_drop() {
     send_step(Some(&reg_names), None);
     assert!(motion_flag());
     assert_eq!(read_needed(), vec![("msg/1".to_owned(), 1)]);
+
+    let before = query(id, &[Input::Text("neededHostTexts")]).unwrap();
+    let register = |names| query(id, &[Input::Text("neededHostTexts"), Input::List(names)]);
+    assert_eq!(register(&[]), Some(0u32.to_le_bytes().to_vec()));
+    assert!(!motion_flag());
+    assert!(register(&[Input::Text("msg/1"), Input::Int(2)]).is_none());
+    assert!(!motion_flag());
+    assert_eq!(register(&reg_names), Some(before));
+    assert!(motion_flag());
 
     let fill_step = [
         Input::Int(0), Input::Double(1.25), Input::Double(2.5), Input::Double(30.75), Input::Double(14.5),

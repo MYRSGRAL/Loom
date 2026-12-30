@@ -2023,6 +2023,36 @@ fn particles_pause_in_an_inactive_window_and_go_on_without_a_jump() {
 }
 
 #[test]
+fn an_offset_ring_only_wakes_inside_the_window() {
+    let ring = r#"RadialProgress("impossible", progress: 0.3)"#;
+    assert_eq!(offset_wake(ring, 60., "y: 50", 1.5), None);
+    assert_eq!(offset_wake(ring, 60., "y: 49", 1.5), Some(1. / 60.));
+}
+
+#[test]
+fn a_wide_ring_can_reach_below_its_frame() {
+    let ring = r#"RadialProgress("impossible", progress: 0.3).frame(width: 40, height: 20)"#;
+    assert_eq!(offset_wake(ring, 60., "y: -40", 1.5), Some(1. / 60.));
+    assert_eq!(offset_wake(ring, 60., "y: -61", 1.5), None);
+}
+
+#[test]
+fn an_offset_shimmer_only_wakes_inside_the_window() {
+    let shimmer = r##"Rect().gradient(type: "shimmer", colors: ["#dddddd", "#ffffff"]).frame(width: 60, height: 60)"##;
+    assert_eq!(offset_wake(shimmer, 200., "x: 135", 1.2), None);
+    assert_eq!(offset_wake(shimmer, 200., "x: 129", 1.2), Some(1. / 60.));
+}
+
+fn offset_wake(mark: &str, size: f64, offset: &str, now: f64) -> Option<f64> {
+    use loom_runtime::page::{Page, Surface};
+    let bytes = drawing_document(&format!("ZStack {{ {mark}.offset({offset}) }}.frame(width: {size}, height: {size})"));
+    let surface = Surface { viewport: Size { width: size, height: size }, renders_frames: true, ..Surface::default() };
+    let mut page = Page::open_bytes(&bytes, Trust::App, &[], &[], surface, &mut Lines).unwrap();
+    let snapshot = page.step(&[], &[], Surface { now, ..surface }, &mut Lines).unwrap();
+    snapshot.display.drawing().unwrap().next_wake()
+}
+
+#[test]
 fn endless_marks_stand_still_in_an_inactive_window_and_resume_without_a_jump() {
     use loom_runtime::page::{Page, Surface};
     let marks = [
@@ -2953,6 +2983,33 @@ fn text_along_a_path_pauses_and_resumes_without_a_jump() {
 }
 
 #[test]
+fn a_text_roll_sleeps_until_the_digits_move() {
+    use loom_runtime::{model::SlotId, page::{Page, Surface}, session::{Event, Input}};
+    let bytes = drawing_document(r#"
+state waits = true
+state start = 0.0
+VStack(alignment: .leading) { Text("128").roll(pending: waits, at: start, delay: 0.5, duration: 1) }.padding(20)
+"#);
+    let surface = Surface { viewport: Size { width: 320., height: 160. }, ..Surface::default() };
+    let mut page = Page::open_bytes(&bytes, Trust::App, &[], &[], surface, &mut Lines).unwrap();
+    let mut frame = |now, events: &[Event<'_>]| {
+        page.step(events, &[], Surface { now, ..surface }, &mut Lines).unwrap();
+        page.motion_schedule()
+    };
+    let idle = (false, f64::INFINITY);
+    assert_eq!(frame(1., &[]), idle);
+    assert_eq!(frame(2., &[]), idle);
+    let start = [Event::Set(SlotId(0), Input::Bool(false)), Event::Set(SlotId(1), Input::Double(3.))];
+    assert_eq!(frame(3., &start), (false, 3.5));
+    assert!(frame(3.5, &[]).0);
+    assert!(frame(4.4, &[]).0);
+    assert_eq!(frame(4.5, &[]), idle);
+    assert_eq!(frame(5., &[]), idle);
+    assert_ne!(frame(6., &[Event::Set(SlotId(1), Input::Double(6.))]), idle);
+    assert_eq!(frame(6.7, &[Event::Set(SlotId(1), Input::Double(0.))]), idle);
+}
+
+#[test]
 fn a_path_keeps_its_numbers_inside_their_limits() {
     use loom_runtime::{display::TextPath, page::{Page, Surface}};
     let bytes = drawing_document(r#"Text("Path").alongPath(speed: 99999.0, repeat: 20, radius: -4.0, anchor: "center")"#);
@@ -2988,6 +3045,50 @@ ZStack { Text("Along the edge").font(size: 14).frame(width: 140, height: 100).al
     let mut page = Page::open_bytes(&bytes, Trust::App, &[], &[], surface, &mut Lines).unwrap();
     page.step(&[], &[], Surface { now: 1., ..surface }, &mut Lines).unwrap();
     assert!(page.motion_schedule().0);
+}
+
+#[test]
+fn a_text_roll_stops_when_its_text_changes_but_not_for_tint() {
+    use loom_runtime::{model::SlotId, page::{Page, Surface}, session::{Event, Input}};
+    let bytes = drawing_document(r##"
+state value = "128"
+state tint = "#ff0000"
+VStack(alignment: .leading) { Text(value).color(tint).roll(at: 10, duration: 1) }.padding(20)
+"##);
+    let surface = Surface { viewport: Size { width: 320., height: 160. }, ..Surface::default() };
+    let mut page = Page::open_bytes(&bytes, Trust::App, &[], &[], surface, &mut Lines).unwrap();
+    let mut frame = |now, events: &[Event<'_>]| {
+        page.step(events, &[], Surface { now, ..surface }, &mut Lines).unwrap();
+        page.motion_schedule()
+    };
+    assert!(frame(10., &[]).0);
+    assert!(frame(10.2, &[Event::Set(SlotId(1), Input::Text("#00ff00"))]).0);
+    assert_eq!(frame(10.4, &[Event::Set(SlotId(0), Input::Text("129"))]), (false, f64::INFINITY));
+    assert_eq!(frame(10.5, &[]), (false, f64::INFINITY));
+}
+
+#[test]
+fn a_text_roll_keeps_moving_for_a_span_tint_and_restarts_at_a_new_time() {
+    use loom_runtime::{model::SlotId, page::{Page, Surface}, session::{Event, Input}};
+    let bytes = drawing_document(r##"
+state value = "128"
+state tint = "#ff0000"
+state start = 10.0
+VStack(alignment: .leading) { Text(spans: [["text": value, "color": tint]]).roll(at: start, duration: 1) }.padding(20)
+"##);
+    let surface = Surface { viewport: Size { width: 320., height: 160. }, ..Surface::default() };
+    let mut page = Page::open_bytes(&bytes, Trust::App, &[], &[], surface, &mut Lines).unwrap();
+    let mut frame = |now, events: &[Event<'_>]| {
+        page.step(events, &[], Surface { now, ..surface }, &mut Lines).unwrap();
+        page.motion_schedule()
+    };
+    assert!(frame(10., &[]).0);
+    assert!(frame(10.2, &[Event::Set(SlotId(1), Input::Text("#00ff00"))]).0);
+    assert_eq!(frame(10.4, &[Event::Set(SlotId(0), Input::Text("129"))]), (false, f64::INFINITY));
+    assert_eq!(frame(10.5, &[]), (false, f64::INFINITY));
+    assert!(frame(11., &[Event::Set(SlotId(2), Input::Double(11.))]).0);
+    assert!(frame(11.5, &[]).0);
+    assert_eq!(frame(12., &[]), (false, f64::INFINITY));
 }
 
 #[test]
@@ -4612,6 +4713,33 @@ ZStack {{
 }
 
 #[test]
+fn the_shader_tints_the_view_inside_its_shadow() {
+    use loom_runtime::{display::{Effect, Step}, page::{Page, Surface}};
+    let square = r##"Rect().fill("#FF0000").frame(width: 60, height: 40)"##;
+    let group = format!("HStack {{ {square} }}.frame(width: 100, height: 60)");
+    for (view, shadow, path) in [
+        (group.as_str(), ".shadow(radius: 4, y: 12, opacity: 1, path: false)", false),
+        (group.as_str(), ".shadow(radius: 4, y: 12, opacity: 1, path: true)", true),
+        (square, ".shadow(radius: 6)", true),
+    ] {
+        let source = format!(r##"ZStack {{ {view}.colorEffect("tint", "#0000FF"){shadow} }}.fillWidth().fillHeight()"##);
+        let bytes = compiled(&source);
+        let surface = Surface { viewport: Size { width: 160., height: 100. }, ..Surface::default() };
+        let page = Page::open_bytes(&bytes, Trust::App, &[], &[], surface, &mut Room).unwrap();
+        let snapshot = page.snapshot().unwrap();
+        let scene = snapshot.display.drawing().unwrap();
+        let order: Vec<_> = scene.commands.iter().filter_map(|command| match command.step {
+            Step::Shadow { .. } => Some("box"),
+            Step::Group { effect: Effect::Shadow { .. }, .. } => Some("content"),
+            Step::Group { effect: Effect::Shader { .. }, .. } => Some("shader"),
+            Step::Fill { .. } => Some("fill"),
+            _ => None,
+        }).collect();
+        assert_eq!(order, [if path { "box" } else { "content" }, "shader", "fill"], "{source}");
+    }
+}
+
+#[test]
 fn shadow_opacity_uses_single_precision_like_swift() {
     use loom_render::runtime::packed;
     use loom_runtime::{
@@ -4706,6 +4834,89 @@ Scene3D(camera: .ortho(size: 4, position: [0, 0, 10]), paused: true) {
     let image = pictures.images().first().expect("scene image");
     let center = (image.height / 2 * image.width + image.width / 2) * 4;
     assert!(image.pixels[center] > 200 && image.pixels[center + 3] > 200);
+}
+
+#[test]
+fn a_material_updates_both_inputs_but_only_asks_for_an_asset_in_the_app() {
+    use loom_render::scene_pictures::{FillPicture, ScenePictures, ShownTexture};
+    use loom_runtime::page::{Page, Surface};
+    let bytes = compiled(r##"
+shader glaze """
+LOOM_MATERIAL(glaze) {
+    return half4(inputs.sample0(float2(0.5, 0.5)).r, inputs.sample1(float2(0.5, 0.5)).g, 0, 1);
+}
+"""
+Scene3D(camera: ["position": [0, 0, 3], "target": [0, 0, 0]]) {
+    Mesh(.box).size([9, 9, 1]).material(.shader("glaze", textures: [
+        ["width": 1, "height": 1, "values": [1]],
+        ["asset": "paint", "filter": "trilinear"]
+    ]))
+}.frame(width: 20, height: 20)
+"##);
+    let surface = Surface { viewport: Size { width: 20., height: 20. }, ..Surface::default() };
+    for trust in [Trust::App, Trust::User] {
+        let page = Page::open_bytes(&bytes, trust, &[], &[], surface, &mut Room).unwrap();
+        let snap = page.snapshot().unwrap();
+        let mut pictures = ScenePictures::default();
+        for green in [0, 255, 0] {
+            pictures.await_sprite();
+            let mut asked = 0;
+            pictures.prepare_with_sprites(&snap, 1., true, |_, _| Ok(None), |_| None, |texture| {
+                assert_eq!(texture.id, "paint");
+                assert_eq!(texture.asset, Some([20., 20.]));
+                assert!(texture.is_reduced);
+                asked += 1;
+                let picture = FillPicture::new(1, 1, &[0, green, 0, 255], true);
+                Ok(Some(ShownTexture { picture, ..Default::default() }))
+            }).unwrap();
+            assert_eq!(asked, usize::from(trust == Trust::App));
+            let image = &pictures.images()[0];
+            let at = (10 * image.width + 10) * 4;
+            let expected = if trust == Trust::App { green } else { 0 };
+            assert_eq!(&image.pixels[at..at + 4], &[255, expected, 0, 255], "{trust:?}");
+        }
+    }
+}
+
+#[test]
+fn a_rebuilt_material_drops_a_picture_that_has_become_hidden() {
+    use loom_render::scene_pictures::{FillPicture, ScenePictures, ShownTexture};
+    use loom_runtime::{model::SlotId, page::{Page, Surface}, session::{Event, Input}};
+    let bytes = compiled(r##"
+state hidden = false
+shader glaze """
+LOOM_MATERIAL(glaze) { return half4(inputs.sample0(float2(0.5, 0.5)).rgb, 1); }
+"""
+HStack(spacing: 0) {
+    ZStack {
+        Rect().fill("#00FF00").frame(width: 20, height: 20).id("art").hidden(hidden)
+    }.frame(width: 20, height: 20)
+    Scene3D(camera: ["position": [0, 0, 3], "target": [0, 0, 0]]) {
+        Mesh(.box).size([9, 9, 1]).material(.shader("glaze", textures: [["element": "art"]]))
+    }.frame(width: 20, height: 20)
+}.frame(width: 40, height: 20)
+"##);
+    let surface = Surface { viewport: Size { width: 40., height: 20. }, ..Surface::default() };
+    let mut page = Page::open_bytes(&bytes, Trust::App, &[], &[], surface, &mut Room).unwrap();
+    let mut pictures = ScenePictures::default();
+    let green = FillPicture::new(1, 1, &[0, 255, 0, 255], false).unwrap();
+    let mut draw = |page: &Page<'_>| {
+        let snap = page.snapshot().unwrap();
+        pictures.prepare_with_sprites(&snap, 1., true, |_, _| Ok(None), |_| None, |texture| {
+            let source = loom_render::runtime::texture_source(&snap, texture.consumer, texture.id);
+            Ok(source.map(|_| ShownTexture { picture: Some(green.clone()), ..Default::default() }))
+        }).unwrap();
+        let image = &pictures.images()[0];
+        let at = (10 * image.width + 10) * 4;
+        <[u8; 4]>::try_from(&image.pixels[at..at + 4]).unwrap()
+    };
+    assert_eq!(draw(&page), [0, 255, 0, 255]);
+    let first = page.revision().unwrap();
+    for hidden in [true, false, true] {
+        page.step(&[Event::Set(SlotId(0), Input::Bool(hidden))], &[], surface, &mut Room).unwrap();
+    }
+    assert!(page.revision().unwrap() > first + 1);
+    assert_eq!(draw(&page), [0, 0, 0, 255]);
 }
 
 #[test]
@@ -8187,6 +8398,44 @@ Segments(
         .step(&[Event::Set(SlotId(0), Input::Bool(true))], &[], surface, &mut Room)
         .unwrap();
     assert!((opacity_of(disabled.display.drawing().unwrap()) - 0.36).abs() < 1e-6);
+}
+
+#[test]
+fn the_box_and_checkmark_ask_for_the_sizes_they_draw() {
+    use loom_render::{geometry::Affine, page_images::{ImageAsset, PageImages}};
+    use loom_runtime::{model::SlotId, page::{Page, Surface}, session::{Event, Input}};
+    for frame in ["width: 24, height: 20", "width: 10, height: 10", "width: 36, height: 36"] {
+        let bytes = drawing_document(&format!(r#"state on = true
+ZStack {{ Image("box").checkmark("tick").selected(on).frame({frame}) }}"#));
+        let surface = Surface { viewport: Size { width: 40., height: 40. }, renders_frames: true, ..Default::default() };
+        let mut page = Page::open_bytes(&bytes, Trust::App, &[], &[], surface, &mut Lines).unwrap();
+        let mut images = PageImages::default();
+        let mut show = |now, events: &[Event<'_>]| {
+            let snapshot = page.step(events, &[], Surface { now, ..surface }, &mut Lines).unwrap();
+            let mut sizes = Vec::new();
+            images.prepare(&snapshot, Affine::IDENTITY, |request| {
+                let frame = request.shape.frame;
+                let natural = match request.name.as_ref() {
+                    "box" => [16., 20.],
+                    "tick" => [24., 14.],
+                    name => panic!("{name}"),
+                };
+                let asked = request.asked.unwrap_or([frame.width, frame.height]);
+                sizes.push(if asked == [0.; 2] { natural } else { asked });
+                let size = Size { width: natural[0], height: natural[1] };
+                Ok(Some(ImageAsset { handle: sizes.len() as u32, size, tint: None, time: 0., grows: 1., viewport: None }))
+            }).unwrap();
+            let drawn: Vec<_> = images.placed_pictures().flatten().map(|p| [p.image.width, p.image.height]).collect();
+            (sizes, drawn)
+        };
+        let (sizes, drawn) = show(0., &[]);
+        assert_eq!(drawn, [[16., 20.], [24., 14.]]);
+        assert_eq!(sizes, drawn, "{frame}");
+        let off = [Event::Set(SlotId(0), Input::Bool(false))];
+        assert_eq!(show(1., &off).0, sizes);
+        assert_eq!(show(1.1, &[]).0, sizes);
+        assert_eq!(show(1.1, &[Event::Set(SlotId(0), Input::Bool(true))]).0, sizes);
+    }
 }
 
 #[test]

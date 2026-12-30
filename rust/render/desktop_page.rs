@@ -299,7 +299,11 @@ impl NativePage {
                 let place = media.transform.bounds(frame);
                 let in_view = media.opacity > 0. && place.x < snapshot.viewport.width && place.x + place.width > 0.
                     && place.y < snapshot.viewport.height && place.y + place.height > 0.;
-                players.frame_picture(element, layer.instance, &slot.source, [pixels(requested.width), pixels(requested.height)], emits, in_view)
+                let size = [pixels(requested.width), pixels(requested.height)];
+                let image = players.frame_picture(element, layer.instance, &slot.source, size, emits, in_view);
+                if image.id == 0 && in_view && !emits && !media.held && style.tint.shown().is_none() {
+                    players.reserve_frame(element, &slot.source, size)
+                } else { image }
             } else {
                 pictures.slot(&slot.source, mode, requested.width, requested.height, scale, snapshot.seconds, current)
             };
@@ -503,7 +507,9 @@ impl NativePage {
                 if visible {
                     let element = identity.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ *count;
                     let pixels = |side: f64| (side * f64::from(scale)).round().max(1.) as u32;
-                    let image = players.frame_picture(element, 0, &reel.name, [pixels(reel.frame.width), pixels(reel.frame.height)], false, true);
+                    let size = [pixels(reel.frame.width), pixels(reel.frame.height)];
+                    let image = players.frame_picture(element, 0, &reel.name, size, false, true);
+                    let image = if image.id == 0 { players.reserve_frame(element, &reel.name, size) } else { image };
                     handle = image.id;
                     let tinted = loom_render::motion::MediaSource::read(&reel.name).is_some_and(|source| source.has("tint"));
                     tint = (image.id != 0 && tinted && !image.is_inked()).then_some(reel.ink);
@@ -932,8 +938,8 @@ impl NativePage {
                         })?;
                         Ok(laid)
                     }) {
-                        Ok((block, _)) if request.is_keyframed || before < self.media.len() => self.blocks.push(block),
-                        Ok((block, _)) if field_lines.is_none() && !used_inline && output.written_backgrounds().is_empty()
+                        Ok((block, _)) if request.is_keyframed => self.blocks.push(block),
+                        Ok((block, _)) if field_lines.is_none() && before == self.media.len() && !used_inline && output.written_backgrounds().is_empty()
                             && output.written_spoilers().is_empty() && output.written_quotes().is_empty()
                             && snapshot.layout.text_path(layer.element).is_some() =>
                         {
@@ -950,6 +956,7 @@ impl NativePage {
                             }
                             self.blocks.push(block);
                         }
+                        Ok((block, _)) if before < self.media.len() => self.blocks.push(block),
                         Ok((mut block, spans)) if field_lines.is_none()
                             && (!ranged || !used_inline && request.content_transition() == "textMorph")
                             && desktop_morph::Labels::tracked(&request) => {

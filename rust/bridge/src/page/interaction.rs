@@ -369,7 +369,13 @@ fn typed_reply(live: &mut super::LivePage, input: Typed<'_>, surface: Surface, r
     track_editor(live);
     if report {
         live.page.perform_entry_reports(&outcome, surface, &mut live.metrics).ok()?;
-        outcome.reports.retain(|(at, report)| matches!(report, Report::Finished(_)) || matches!(report, Report::Submit(_)) && live.page.secret_name(*at).is_some());
+        let tells_time = live.page.host_holds_focus();
+        outcome.reports.retain(|(at, report)| match report {
+            Report::Finished(_) => true,
+            Report::Submit(_) => live.page.secret_name(*at).is_some(),
+            Report::Time(_) => tells_time,
+            _ => false,
+        });
         if matches!(outcome.stored, Some((Keeper::Slot(_), _))) || live.page.typing().is_some_and(|field| field.secure()) {
             outcome.stored = None;
         }
@@ -428,7 +434,7 @@ fn typed_reply(live: &mut super::LivePage, input: Typed<'_>, surface: Surface, r
         let end = w.0.len();
         let session = live.page.snapshot().ok()?.session;
         if before != session.revision() || !session.effects().is_empty() {
-            w = frame::Writer(super::state::outcome(session, before, w)?);
+            w = frame::Writer(super::state::outcome(live, before, w)?);
         }
         w.count(end)?;
         return Some(w.0);
@@ -817,6 +823,9 @@ pub(crate) fn dispatch(id: u64, data: Option<&[u8]>) -> super::LoomBridgeAnswer 
                 }
                 live.surface = surface;
                 consumed |= changes.contains(&Change::Consumed);
+                if snap.layout.row_took_click && events.iter().any(|input| matches!(input.event, Control::ClickPress { .. })) {
+                    live.pressed_search = None;
+                }
                 changed |= prior != snap.revision || !snap.session.effects().is_empty();
                 if changed {
                     super::selection::check(&mut live.selection, &snap, &live.metrics);
@@ -850,8 +859,28 @@ pub(crate) fn dispatch(id: u64, data: Option<&[u8]>) -> super::LoomBridgeAnswer 
             for input in events.iter().filter(is_release) {
                 if let Some(edit) = follow_press(live, &input.event, surface, modifiers) {
                     moved = Some(edit);
-                    changed |= live.page.revision().ok()? != revision || !live.page.snapshot().ok()?.session.effects().is_empty();
+                } else if let Some(field) = live.page.pending_token_field() {
+                    let target = loom_runtime::controls::typing::InputTarget::Mounted(field);
+                    let find = Typed::Find(target, Found::Caret);
+                    if report {
+                        let rules = field_rules(TYPING.get());
+                        let outcome = live.page.continue_edit(find, &rules, &Rows::default(), SYSTEM, surface, &mut live.metrics, true).ok()?;
+                        live.page.perform_entry_reports(&outcome, surface, &mut live.metrics).ok()?;
+                        if let Some((Keeper::Name(name), text)) = outcome.stored {
+                            let mut edit = frame::Writer(b"LPU1".to_vec());
+                            edit.byte(128 | outcome.handled as u8)?;
+                            edit.string(&name)?;
+                            edit.string(&text)?;
+                            moved = Some(edit.0);
+                        }
+                        track_editor(live);
+                    } else {
+                        moved = Some(type_into(live, find, surface)?);
+                    }
+                } else {
+                    continue;
                 }
+                changed |= live.page.revision().ok()? != revision || !live.page.snapshot().ok()?.session.effects().is_empty();
             }
             if topmost {
                 live.page.check_press_target(false, true);
@@ -888,7 +917,7 @@ pub(crate) fn dispatch(id: u64, data: Option<&[u8]>) -> super::LoomBridgeAnswer 
             if report {
                 let end = w.0.len();
                 if changed {
-                    w = frame::Writer(super::state::outcome(live.page.snapshot().ok()?.session, before, w)?);
+                    w = frame::Writer(super::state::outcome(live, before, w)?);
                 }
                 w.count(end)?;
             }
@@ -978,7 +1007,8 @@ fn act_spoken(live: &mut super::LivePage, part: u32, mode: u32, args: &[Input<'_
     let identity = InstanceId(id as u64);
     let at = live.page.snapshot().ok()?.layout.mounted_instance(identity)?;
     let asker = live.metrics.hosted.as_ref().map(|host| host.asker);
-    let host = super::Spoken(sensitive, asker.as_ref());
+    let recited = live.recited.clone();
+    let host = super::Spoken(sensitive, asker.as_ref(), (!recited.is_empty()).then_some((0, recited.as_slice())));
     let mut offered = None;
     let mut moved = false;
     let mut editable = false;
@@ -1204,9 +1234,10 @@ pub(crate) fn accessibility_action(
             let unanswered = live.page.take_unhandled_link();
             let snap = live.page.snapshot().ok()?;
             super::selection::check(&mut live.selection, &snap, &live.metrics);
-            let mut out = frame::Writer(super::state::outcome(snap.session, before, frame::Writer(Vec::new()))?);
+            let mut out = frame::Writer(super::state::outcome(live, before, frame::Writer(Vec::new()))?);
             if action == 14 { out.string(unanswered.as_deref().unwrap_or_default())?; }
             live.told = None;
+            let snap = live.page.snapshot().ok()?;
             let same_state = (0..snap.session.state().len()).all(|i| {
                 snap.session.slot_revision(loom_runtime::model::SlotId(i as u32)).is_some_and(|rev| rev <= before)
             });
@@ -1912,12 +1943,13 @@ pub(super) mod tests {
                     });
                 }
                 rows.iter().map(|row| {
-                    let List([Int(identity), Int(node), Bool(_), Bool(_), Double(direction), Double(_), Int(handle), ..]) = row else {
+                    let List(fields @ [Int(identity), Int(node), Bool(_), Bool(_), Double(direction), Double(_), Int(handle), ..]) = row else {
                         return None;
                     };
-                    let motion = find::<std::sync::Mutex<loom_motion::SwipeMotion>>(*handle as u64)?;
+                    assert_eq!(fields.len(), 15);
+                    let motion = find::<crate::scroll::SwipeMotionObject>(*handle as u64)?;
                     assert!(crate::free(*handle as u64));
-                    let motion = motion.lock().unwrap();
+                    let motion = motion.motion.lock().unwrap();
                     let scale = motion.parameters().display_scale;
                     let offset = direction * (motion.body().value * scale).round() / scale;
                     Some((*identity as u64, (*node).try_into().ok()?, offset))
@@ -2084,6 +2116,56 @@ pub(super) mod tests {
                 assert!(matches!(typed(Input::List(&input)), Some(Typed::Focus(Some(2), Some(found))) if found == press));
             }
         }
+    }
+
+    #[test]
+    fn closing_a_swiped_row_does_not_clear_the_search_behind_it() {
+        use Input::{Bool, Int, List, Null};
+        let id = hosted(r#"
+            state query = "cat"
+            ZStack(alignment: .topLeading) {
+                SearchField("Search", text: $query).frame(width: 200, height: 30)
+                Rect().frame(width: 180, height: 50).reveal(leading: [["id": "read", "title": "Read"]]) { }
+            }.fillWidth().fillHeight()
+        "#);
+        let surface = [Int(200), Int(100), Int(1), Int(1), Int(1), Int(12), Null, Int(1)];
+        for (dx, phase) in [(80, 1), (0, 8)] {
+            let wheel = [Int(3), Int(150), Int(15), Int(dx), Int(0), Int(phase), Int(0), Bool(true), Int(0), Bool(true)];
+            hosted_input(id, &surface, 150., 15., &[List(&wheel)]).unwrap();
+        }
+        let (x, y) = (Int(183), Int(15));
+        for (consumed, expected) in [(1, "cat"), (0, "")] {
+            let down = hosted_input(id, &surface, 183., 15., &[List(&[Int(0), x, y, Int(1)])]).unwrap();
+            assert_eq!(down[4], consumed);
+            hosted_input(id, &surface, 183., 15., &[List(&[Int(1), x, y, Null, Bool(false)])]).unwrap();
+            crate::with_page_snapshot(id, |s| {
+                assert_eq!(s.session.values().text(s.session.state()[0]).unwrap(), expected);
+            }).unwrap();
+        }
+        assert!(crate::free(id));
+    }
+
+    #[test]
+    fn a_view_swipe_in_the_same_packet_does_not_cancel_search_clear() {
+        use Input::{Bool, Int, List, Null};
+        let id = open(r#"
+            state query = "cat"
+            VStack(spacing: 0) {
+                SearchField("Search", text: $query).frame(width: 200, height: 30)
+                Rect().frame(width: 200, height: 70).onSwipe { emit("page", direction) }
+            }
+        "#);
+        let surface = [Int(200), Int(100), Int(1), Int(1), Int(1), Int(12), Null, Int(1)];
+        let wheel = [Int(3), Int(150), Int(60), Int(80), Int(0), Int(1), Int(0), Bool(true), Int(0), Bool(true)];
+        let press = [Int(0), Int(183), Int(15), Int(1)];
+        let down = hosted_input(id, &surface, 183., 15., &[List(&wheel), List(&press)]).unwrap();
+        assert_eq!(down[4], 1);
+        let release = [Int(1), Int(183), Int(15), Null, Bool(false)];
+        hosted_input(id, &surface, 183., 15., &[List(&release)]).unwrap();
+        crate::with_page_snapshot(id, |s| {
+            assert_eq!(s.session.values().text(s.session.state()[0]).unwrap(), "");
+        }).unwrap();
+        assert!(crate::free(id));
     }
 
     #[test]
@@ -2571,14 +2653,237 @@ pub(super) mod tests {
         }).unwrap()
     }
 
-    fn click_token_field(id: u64, x: Input<'_>, y: Input<'_>) -> bool {
-        use Input::{Bool, Int, Null};
+    fn token_point(id: u64) -> (Input<'static>, Input<'static>) {
+        let chips = told(id, false).unwrap();
+        let frame = &chips[0][7..11];
+        let number = |i: usize| frame[i].parse::<f64>().unwrap();
+        let x = number(0) + 4.;
+        (Input::Double(x), Input::Double(number(1) + number(3) / 2.))
+    }
 
+    fn token_editor(id: u64) -> Vec<u8> {
+        super::super::queries::query(id, &[Input::Text("editing")]).unwrap()
+    }
+
+    fn press_token_field(id: u64, x: Input<'_>, y: Input<'_>) -> bool {
+        use Input::{Bool, Int, Null};
         send_to_field(id, &[Int(0), x, y, Int(1)]);
         let flags = send_to_field(id, &[Int(16), Null, x, y, Int(1), Bool(false)]);
-        let opened = !super::super::queries::query(id, &[Input::Text("editing")]).unwrap().is_empty();
+        flags & 1 != 0 && !token_editor(id).is_empty()
+    }
+
+    fn release_token_field(id: u64, x: Input<'_>, y: Input<'_>) {
+        use Input::{Bool, Int, Null};
         send_to_field(id, &[Int(1), x, y, Null, Bool(false), Int(1)]);
-        flags & 1 != 0 && opened
+    }
+
+    fn click_token_field(id: u64, x: Input<'_>, y: Input<'_>) -> bool {
+        let opened = press_token_field(id, x, y);
+        release_token_field(id, x, y);
+        opened
+    }
+
+    #[test]
+    fn token_clear_press_released_on_the_name_opens_the_editor() {
+        use Input::{Bool, Double, Int, List, Text};
+        let id = token_field(1, "", "");
+        send_to_field(id, &[Int(16), Text("name"), Int(0)]);
+        let (x, y) = token_point(id);
+        let chips = told(id, false).unwrap();
+        let edge = |i: usize| chips[0][i].parse::<f64>().unwrap();
+        assert!(!press_token_field(id, Double(edge(7) + edge(9) - 14.5), y));
+        release_token_field(id, x, y);
+        assert_eq!(field_state(id).2, Some((0..0, Some(1))));
+        let editor = token_editor(id);
+        if !editor.is_empty() {
+            let [lease, field] = [0, 12].map(|at| i64::from_le_bytes(editor[at..at + 8].try_into().unwrap()));
+            let context = [Int(0), Int(0), Int(0), Bool(true), List(&[Int(id as i64), Int(field), Int(lease)])];
+            let packet = written(&[List(&small_surface(0.)), List(&[]), List(&context), List(&[List(&[Int(12), Text("b")])])]);
+            let sent = dispatch(id, Some(&[b"LPI1", &packet[..]].concat()));
+            assert_eq!(sent.state, crate::DONE);
+            assert!(crate::free(sent.id));
+        }
+        assert_eq!(field_state(id).1, "b");
+        assert!(crate::free(id));
+    }
+
+    fn release_token_after_composition(id: u64) -> Vec<u8> {
+        use Input::{Bool, Int, List, Null, Text};
+        let send = |event: &[Input<'_>]| reported(id, 0., &[List(event)]);
+        send(&[Int(16), Text("other"), Int(0)]);
+        send(&[Int(14), Text("7"), Int(1), Int(1)]);
+        assert_eq!(edited(id).unwrap().0, "7");
+        let (x, y) = token_point(id);
+        send(&[Int(0), x, y, Int(1)]);
+        send(&[Int(16), Null, x, y, Int(1), Bool(false)]);
+        send(&[Int(1), x, y, Null, Bool(false), Int(1)])
+    }
+
+    #[test]
+    fn token_release_returns_the_named_commit_to_the_host() {
+        let id = token_page(1, "", "", r#"TextField("Digits").id("other").allow("[0-9]")"#);
+        let reply = release_token_after_composition(id);
+        assert_eq!(field_state(id).2, Some((0..0, Some(1))));
+        assert_eq!(says(&reply, "LPF1"), 0);
+        let mut rest = &reply[5..];
+        let looks = count(&mut rest);
+        rest = &rest[5 * looks..];
+        assert_eq!(rest.first(), Some(&2));
+        assert_eq!(rest[1] & 128, 128);
+        rest = &rest[2..];
+        assert_eq!((text(&mut rest), text(&mut rest)), ("other".into(), "7".into()));
+        assert!(crate::free(id));
+    }
+
+    #[test]
+    fn token_release_refused_after_commit_does_not_select_on_later_focus() {
+        use Input::{Int, List, Text};
+        let id = token_page(1, "", r#".disabled(log == "7")"#, r#"TextField("Digits", text: $log).id("other").allow("[0-9]")"#);
+        release_token_after_composition(id);
+        assert_eq!(slot(id, 0), "7");
+        assert_eq!(edited(id).unwrap().0, "7");
+        requested(id, &[Text("send"), Int(1), List(&[Int(0), Int(0), Text("")])]);
+        reported(id, 1., &[List(&[Int(16), Text("find"), Int(0)])]);
+        assert_eq!(field_state(id).2, Some((0..0, None)));
+        assert!(crate::free(id));
+    }
+
+    #[test]
+    fn token_release_respects_tab_to_minutes() {
+        use Input::{Bool, Int, Text};
+        let id = token_page(1, "", "", r#"TimePicker(time: ["hours": 9, "minutes": 5]).id("time").frame(width: 180, height: 30)"#);
+        let part = || crate::with_page_snapshot(id, |s| {
+            (0..s.session.instances().len()).find_map(|at| s.layout.time_field(at as u32))
+        }).unwrap();
+        send_to_field(id, &[Int(16), Text("time"), Int(0)]);
+        assert_eq!(part(), Some(0));
+        let (x, y) = token_point(id);
+        assert!(press_token_field(id, x, y));
+        send_to_field(id, &[Int(5), Bool(true)]);
+        assert_eq!(part(), Some(1));
+        release_token_field(id, x, y);
+        assert_eq!(part(), Some(1));
+        assert!(crate::free(id));
+    }
+
+    #[test]
+    fn token_release_commits_the_previous_filtered_composition() {
+        use Input::{Int, Text};
+        let id = token_page(1, "", "", r#"TextField("Digits", text: $log).id("other").allow("[0-9]")"#);
+        send_to_field(id, &[Int(16), Text("other"), Int(0)]);
+        send_to_field(id, &[Int(14), Text("7"), Int(1), Int(1)]);
+        let composing = token_editor(id);
+        assert_eq!(edited(id).unwrap().0, "7");
+        let (x, y) = token_point(id);
+        assert!(press_token_field(id, x, y));
+        release_token_field(id, Int(0), Int(0));
+        assert_eq!(token_editor(id), composing);
+        assert_eq!(field_state(id).0, "");
+        assert!(click_token_field(id, x, y));
+        assert_eq!(field_state(id).0, "7");
+        assert_eq!(field_state(id).2, Some((0..0, Some(1))));
+        assert!(crate::free(id));
+    }
+
+    #[test]
+    fn token_press_waits_for_release_to_leave_a_special_editor() {
+        use Input::{Int, Text};
+        let fields = ["CodeField(count: 3)", r#"KeyEntry(text: "12", selection: [0, 0])"#,
+            r#"TimePicker(time: ["hours": 9, "minutes": 5])"#];
+        let kept = fields.map(|field| {
+            let id = token_page(1, "", "", &format!(r#"{field}.id("other").frame(width: 180, height: 30)"#));
+            send_to_field(id, &[Int(16), Text("other"), Int(0)]);
+            let other = token_editor(id);
+            assert!(!other.is_empty(), "{field}");
+            let (x, y) = token_point(id);
+            assert!(press_token_field(id, x, y));
+            release_token_field(id, Int(0), Int(0));
+            let kept = token_editor(id) == other;
+            assert!(click_token_field(id, x, y));
+            assert_eq!(field_state(id).2, Some((0..0, Some(1))));
+            assert!(!token_editor(id).is_empty(), "{field}");
+            send_to_field(id, &[Int(12), Text("b")]);
+            assert_eq!(field_state(id).1, "b");
+            assert!(crate::free(id));
+            kept
+        });
+        assert_eq!(kept, [true; 3]);
+    }
+
+    #[test]
+    fn token_release_reports_entry_focus_once() {
+        use Input::{Bool, Int, List, Null, Text};
+        let id = token_page(1, "", "", r#"
+            KeyEntry(text: "12", selection: [0, 0]).id("other").frame(width: 180, height: 30)
+                .onChange { log += newValue.kind == "focus" ? (newValue.focused ? "in" : "out") : newValue.kind }
+        "#);
+        let send = |event: &[Input<'_>]| reported(id, 0., &[List(event)]);
+        send(&[Int(16), Text("other"), Int(0)]);
+        let (x, y) = token_point(id);
+        let press = || {
+            send(&[Int(0), x, y, Int(1)]);
+            assert_ne!(send(&[Int(16), Null, x, y, Int(1), Bool(false)])[4] & 1, 0);
+        };
+        press();
+        send(&[Int(21), Int(100), Int(110), Bool(false)]);
+        send(&[Int(1), Int(100), Int(110), Null, Bool(false), Int(1)]);
+        let cancelled = field_state(id).0;
+        press();
+        let reply = send(&[Int(1), x, y, Null, Bool(false), Int(1)]);
+        assert_eq!((cancelled, field_state(id).0, says(&reply, "LPF1")), ("in".into(), "inout".into(), 0));
+        assert!(crate::free(id));
+    }
+
+    #[test]
+    fn token_release_survives_another_list_growing_on_commit() {
+        use Input::{Bool, Int, List, Null, Text};
+        install_field_host();
+        let id = hosted(r#"
+            state log = ""
+            state query = ""
+            state added = false
+            VStack(spacing: 0) {
+                TokenField("Find", text: $query, tokens: [["id": 1, "title": "A"]]).frame(width: 180, height: 60)
+                TextField("Digits", text: $log).id("other").allow("[0-9]").frame(height: 30)
+                    .onChange { added = newValue == "7" }
+                TokenField("More", text: $query, tokens: added ? [["id": 2, "title": "B"]] : []).frame(height: 30)
+            }
+        "#);
+        let send = |event: &[Input<'_>]| reported(id, 0., &[List(event)]);
+        send(&[Int(16), Text("other"), Int(0)]);
+        send(&[Int(14), Text("7"), Int(1), Int(1)]);
+        let (x, y) = token_point(id);
+        send(&[Int(0), x, y, Int(1)]);
+        send(&[Int(16), Null, x, y, Int(1), Bool(false)]);
+        send(&[Int(1), x, y, Null, Bool(false), Int(1)]);
+        assert_eq!(slot(id, 2), "true");
+        assert_eq!(field_state(id), ("7".into(), "".into(), Some((0..0, Some(1)))));
+        assert!(crate::free(id));
+    }
+
+    #[test]
+    fn token_release_respects_tab_during_the_press() {
+        use Input::{Bool, Int, Text};
+        let id = token_field(1, "", "");
+        send_to_field(id, &[Int(16), Text("find"), Int(0)]);
+        let (x, y) = token_point(id);
+        assert!(press_token_field(id, x, y));
+        let first = token_editor(id);
+        send_to_field(id, &[Int(5), Bool(true)]);
+        let next = token_editor(id);
+        assert!(!next.is_empty() && next != first);
+        release_token_field(id, x, y);
+        assert_eq!(token_editor(id), next);
+        send_to_field(id, &[Int(16), Text("find"), Int(0)]);
+        assert!(press_token_field(id, x, y));
+        field_list_input(id, 0., 0., &[
+            Input::List(&[Int(5), Bool(true)]),
+            Input::List(&[Int(1), x, y, Input::Null, Bool(false), Int(1)]),
+        ]).unwrap();
+        assert_eq!(field_state(id).2, Some((0..0, None)));
+        send_to_field(id, &[Int(12), Text("b")]);
+        assert_eq!(field_state(id).1, "");
+        assert!(crate::free(id));
     }
 
     #[test]
@@ -2608,6 +2913,33 @@ pub(super) mod tests {
         assert_eq!(field_state(id), (String::new(), String::new(), Some((1..1, None))));
         assert_eq!(after, name);
         assert!(crate::free(id));
+    }
+
+    #[test]
+    fn token_exit_publishes_the_query_caret() {
+        let ranges = ["right", "backspace"].map(|key| {
+            let id = token_field(1, "al", "");
+            send_to_field(id, &[Input::Int(16), Input::Text("find"), Input::Int(0)]);
+            let chips = told(id, false).unwrap();
+            let frame = &chips[0][7..11];
+            let number = |i: usize| frame[i].parse::<f64>().unwrap();
+            let x = Input::Double(number(0) + 4.);
+            let y = Input::Double(number(1) + number(3) / 2.);
+            assert!(click_token_field(id, x, y));
+            let range = || {
+                let editor = super::super::queries::query(id, &[Input::Text("editing")]).unwrap();
+                let mut rest = &editor[20..];
+                assert_eq!(text(&mut rest), "al");
+                [(); 3].map(|_| count(&mut rest))
+            };
+            assert_eq!(range(), [0, 0, 0]);
+            press_in_field(id, key, 0);
+            assert_eq!(field_state(id).2, Some((2..2, None)));
+            let published = range();
+            assert!(crate::free(id));
+            published
+        });
+        assert_eq!(ranges, [[0, 2, 2]; 2]);
     }
 
     #[test]
@@ -2666,6 +2998,41 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn releasing_a_chip_outside_preserves_a_focused_code_field() {
+        use Input::{Bool, Double, Int, Null, Text};
+
+        install_field_host();
+        let id = hosted(r#"
+            state query = ""
+            VStack(spacing: 0) {
+                TokenField("Find", text: $query, tokens: [["id": 1, "title": "Ada"]]).id("find").frame(width: 180, height: 60)
+                CodeField(count: 4).id("code").frame(width: 180, height: 30)
+            }
+        "#);
+        send_to_field(id, &[Int(16), Text("code"), Int(0)]);
+        let code_is_focused = || {
+            let handle = find::<PageHandle>(id).unwrap();
+            let mut guard = handle.lock().unwrap();
+            guard.as_mut().unwrap().page.code_caret(None).is_some()
+        };
+        assert!(code_is_focused());
+        let chips = told(id, false).unwrap();
+        let frame = &chips[0][7..11];
+        let number = |column: usize| frame[column].parse::<f64>().unwrap();
+        let (x, y) = (Double(number(0) + 4.), Double(number(1) + number(3) / 2.));
+        send_to_field(id, &[Int(0), x, y, Int(1)]);
+        send_to_field(id, &[Int(16), Null, x, y, Int(1), Bool(false)]);
+        assert!(code_is_focused());
+        send_to_field(id, &[Int(1), Int(10), Int(10), Null, Bool(false), Int(1)]);
+        assert!(code_is_focused());
+        send_to_field(id, &[Int(0), x, y, Int(1)]);
+        send_to_field(id, &[Int(16), Null, x, y, Int(1), Bool(false)]);
+        send_to_field(id, &[Int(1), x, y, Null, Bool(false), Int(1)]);
+        assert!(!code_is_focused());
+        assert!(crate::free(id));
+    }
+
+    #[test]
     fn token_clear_keeps_the_other_editor_until_a_chip_is_chosen() {
         use Input::{Bool, Double, Int, Null, Text};
 
@@ -2699,7 +3066,7 @@ pub(super) mod tests {
 
     fn token_action(id: u64, index: usize, request: i64) {
         use Input::{Bool, Int, Null, Text};
-        let reply = super::super::accessibility_in(id, false, Frame { x: 0., y: 0., width: 200., height: 100. });
+        let reply = super::super::accessibility_in(id, false, Frame { x: 0., y: 0., width: 200., height: 100. }, &[]);
         let bytes = find::<Vec<u8>>(reply.id).unwrap();
         assert!(crate::free(reply.id));
         let revision = u64::from_le_bytes(bytes[..8].try_into().unwrap());
@@ -3499,7 +3866,7 @@ pub(super) mod tests {
                 KeyEntry(text: "hidden value", selection: [0, 0]).accessibility(role: "sensitive")
             }"#);
         let tree = |sensitive| {
-            let reply = super::super::accessibility_in(id, sensitive, Frame { x: 0., y: 0., width: 200., height: 100. });
+            let reply = super::super::accessibility_in(id, sensitive, Frame { x: 0., y: 0., width: 200., height: 100. }, &[]);
             let bytes = find::<Vec<u8>>(reply.id).unwrap();
             assert!(crate::free(reply.id));
             bytes
@@ -4463,7 +4830,7 @@ pub(super) mod tests {
                     {
                         let mut guard = handle.lock().unwrap();
                         let live = guard.as_mut().unwrap();
-                        let host = crate::page::Spoken(sensitive, None);
+                        let host = crate::page::Spoken(sensitive, None, None);
                         let spoken_rows = live.page.spoken_nodes(&host).unwrap();
                         let (told_rows, _) = live.page.told_nodes(&host, area, &mut live.metrics, None).unwrap().unwrap();
                         for (path, rows) in [("spoken rows", &spoken_rows), ("told rows", &told_rows)] {
@@ -6489,6 +6856,25 @@ up 210 10 | press(false,210,10) tap(210,10) | - | -";
         assert_eq!(shown(), ["Annie", "Bob", "Eve", "found", "tea", ""]);
         give(&[Input::List(&pair("name", ""))]);
         assert_eq!(shown(), ["", "Bob", "Eve", "", "tea", ""]);
+        assert!(crate::free(id));
+    }
+
+    #[test]
+    fn a_draft_reaches_a_field_whose_secret_name_is_empty() {
+        use loom_runtime::layout::tree::Kind;
+        let id = open(
+            "VStack {
+                TextField(\"Word\").secretField(\"\").id(\"name\")
+                TextField(\"Pass\").secretField(\"word\").id(\"other\")
+            }",
+        );
+        let pair = |name, text| [Input::Text(name), Input::Text(text)];
+        assert!(crate::page::queries::query(id, &[Input::Text("drafts"), Input::List(&[Input::List(&pair("name", "Ann")), Input::List(&pair("other", "no"))])]).is_some());
+        let shown = crate::with_page_snapshot(id, |s| {
+            let fields = s.session.instances().iter().enumerate().filter(|(_, item)| item.kind == Kind::TextField as u8);
+            fields.map(|(at, _)| s.layout.content(s.session, at as u32).unwrap().0).collect::<Vec<_>>()
+        });
+        assert_eq!(shown.unwrap(), ["Ann", ""]);
         assert!(crate::free(id));
     }
 

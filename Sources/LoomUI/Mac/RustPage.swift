@@ -182,7 +182,7 @@ private final class ArrivingPicture {
     deinit { request.cancel() }
 }
 
-final class LoomRustPage: LoomRustSessionHost, LoomSegmentsWheelTarget, LoomPageRows, LoomInputPage {
+final class LoomRustPage: LoomRustSessionHost, LoomPageRows, LoomInputPage {
     static var isOn = true
     private final class OpeningText {
         let key: TextKey, theme: Int
@@ -784,14 +784,13 @@ final class LoomRustPage: LoomRustSessionHost, LoomSegmentsWheelTarget, LoomPage
                 if e.kind == .codeField { ink = CodeFieldLayer(); view.renderer.codeFieldsCount += 1 }
                 else if e.kind == .keyEntry { ink = KeyEntryLayer(); view.renderer.keyEntriesCount += 1 }
                 else { ink = TimePickerLayer(); view.renderer.timePickersCount += 1 }
-                ink.view = view; ink.owner = e; ink.rasterSpace = view.renderSpace; ink.followHub = view.renderer.followHub
+                ink.view = view; ink.owner = e; ink.rasterSpace = view.renderSpace
                 e.renderObject = ink
                 layer.addSublayer(ink)
             }
             layer.editor = .list([.int(Int(truncatingIfNeeded: page.id)), .int(Int(truncatingIfNeeded: identity))])
             layer.owner = e; fieldLayers[ObjectIdentifier(e)] = layer; inputsChanged = true
             if let ink = e.renderObject as? LoomKeyFieldLayer {
-                if let field = ink as? LoomInkedField, field.inkPlace !== layer { field.inkPlace = layer }
                 if ink.superlayer === layer { ink.frame = layer.bounds; ink.contentsScale = view.themeScale; ink.configure(e, theme: view.appliedTheme) }
             } else if e.renderObject == nil, !view.isAttached(e) { e.renderObject = layer }
             if e.kind.isInkedField && e.kind != .textField { placedFields.setObject(layer, forKey: e) }
@@ -1282,7 +1281,6 @@ final class LoomRustPage: LoomRustSessionHost, LoomSegmentsWheelTarget, LoomPage
             inked?.inkPlace = inRust ? place : nil
             let host = control?.view.superview ?? view
             (control as? LoomSearchFieldControl)?.search.attach(to: place, in: host)
-            (control as? LoomTokenFieldControl)?.field.attach(to: place, in: host)
             if element.kind == .scene3D { view.plugins.forEach { $0.didPlace(element) } }
         }
     }
@@ -1452,17 +1450,27 @@ final class LoomRustPage: LoomRustSessionHost, LoomSegmentsWheelTarget, LoomPage
     private var slide: LoomPageSlide { slid.map { .init(distance: shown, instance: UInt32($0)) } ?? .init() }
     func blocksPaging(_ p: CGPoint) -> Bool { page.map { loom_paging_blocked($0.id, p.x, p.y, slide) } ?? false }
     func blocksWheel(_ p: CGPoint, paging: Bool) -> Bool { page.map { loom_wheel_blocked($0.id, p.x, p.y, paging, slide) } ?? false }
-    private var segmentTarget = LoomSegmentTarget()
-    var maximumScrollOffset: CGFloat { CGFloat(segmentTarget.limit) }
-    func segments(at p: CGPoint) -> LoomSegmentsWheelTarget? {
-        guard let page else { return nil }; segmentTarget = loom_segment_target(page.id, p.x, p.y, slide)
-        return segmentTarget.page == 0 ? nil : self
+    var heldSegmentEvents: [NSEvent] = []
+    private(set) weak var segmentHost: NSResponder?
+    @objc private func segmentWindowClosed(_ note: Notification) {
+        heldSegmentEvents.removeAll()
+        segmentHost = nil
     }
-    func scrollWheel(deltaX: CGFloat, deltaY: CGFloat, shift: Bool) -> Bool {
-        guard isLive, segmentTarget.page == page?.id else { return false }
-        let step = loom_segment_turn(segmentTarget, deltaX, deltaY, shift)
-        if step == 2 { surface = nil; sync(.scroll); flushPendingSync() }
-        return step != 0
+    func segmentsWheel(_ event: NSEvent, at p: CGPoint) -> LoomSegmentStep {
+        guard let page, isLive else { return LoomSegmentStep() }
+        let host = (view.window as NSResponder?) ?? view
+        let continuing = segmentHost === host
+        let step = loom_segment_turn(page.id, p.x, p.y, slide, UInt64(event.phase.rawValue), UInt64(event.momentumPhase.rawValue),
+                                     event.scrollingDeltaX, event.scrollingDeltaY, event.modifierFlags.contains(.shift), continuing)
+        if !continuing, segmentHost != nil || step.consumed {
+            let center = NotificationCenter.default
+            center.removeObserver(self, name: NSWindow.willCloseNotification, object: nil)
+            heldSegmentEvents.removeAll()
+            segmentHost = host
+            if let window = view.window { center.addObserver(self, selector: #selector(segmentWindowClosed(_:)), name: NSWindow.willCloseNotification, object: window) }
+        }
+        if step.changed { surface = nil; sync(.scroll); flushPendingSync() }
+        return step
     }
     private struct LentRow { weak var row: Element?; var ordinal: Int? }
     private lazy var retiredSpoken = NSHashTable<Element>(options: [.weakMemory, .objectPointerPersonality])
@@ -1932,7 +1940,6 @@ final class LoomRustPage: LoomRustSessionHost, LoomSegmentsWheelTarget, LoomPage
         if let layer = old.layer as? FieldLayer, let e = layer.owner, layer.hosted == nil {
             let key = ObjectIdentifier(e)
             if let ink = e.renderObject as? LoomKeyFieldLayer {
-                (ink as? LoomInkedField)?.inkPlace = nil
                 if ink.superlayer === layer {
                     if let field = ink as? CodeFieldLayer { field.reset(); view.renderer.codeFieldsCount -= 1 }
                     if let field = ink as? KeyEntryLayer { field.reset(); view.renderer.keyEntriesCount -= 1 }
@@ -2082,6 +2089,7 @@ final class LoomRustPage: LoomRustSessionHost, LoomSegmentsWheelTarget, LoomPage
             if isLive { view.syncReveal() }
             if contentResized { contentResized = false; if isLive, view.rustDeferredLayout, reason != .open { view.onUpdate?(view.metrics) } }
             if !afterWork.isEmpty { let after = afterWork; afterWork = []; after.forEach { $0() } }
+            if isLive, view.tokenFieldControls > 0, reason != .scroll, reason != .motion { view.syncTokenFields() }
         }
         let opened = page != nil, start = CACurrentMediaTime()
         LoomMacDisplay.performFrame { TextRasterizer.shared.beginSync(); self.present(); self.flyScrolls(); self.placeFills(); self.showSelection(); self.view.placeFocusRing(); if self.isLive { self.scrollBars.show(afterStep: self.hasStepped); self.hasStepped = false }; TextRasterizer.shared.endSync() }
@@ -2722,7 +2730,7 @@ final class LoomRustPage: LoomRustSessionHost, LoomSegmentsWheelTarget, LoomPage
             var reader = LoomRustReader(packet); audio.receiveAudio(&reader)
         }
         let frames = isMoving || deadline.isFinite && cleanup == nil
-        if frames, stopFrames == nil { stopFrames = view.loomFrames(maxFps: 60) { [weak self] _ in self?.tick() } }
+        if frames, stopFrames == nil { stopFrames = view.loomFrames(maxFps: view.runtime.document.meta["framesPerSecond"]?.asFiniteDouble ?? 60) { [weak self] _ in self?.tick() } }
         else if !frames, let stop = stopFrames { stopFrames = nil; stop() }
     }
     private func tick() {

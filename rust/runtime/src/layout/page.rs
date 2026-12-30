@@ -456,6 +456,7 @@ pub struct PageLayout {
     pub(crate) defaults: Defaults,
     pub(crate) wallpaper: (HostWallpaper, i64),
     pub(crate) native_loops: bool,
+    pub(crate) hosts_text: bool,
     pub(super) host_insets: Option<[f64; 2]>,
     pub(crate) host_rows: Vec<HostRows>,
     pub(crate) host_heights: Vec<(u32, Vec<f64>)>,
@@ -491,6 +492,7 @@ pub struct PageLayout {
     pub wave_seed: Option<i64>,
     pub(crate) movers: Movers,
     pub(crate) row_flights: Vec<crate::display::RowFlight>,
+    pub row_took_click: bool,
     pub(crate) row_drag: Option<Box<crate::page::row_drag::RowDrag>>,
     pub(crate) given_rows: Option<Vec<crate::controls::reveal::RowState>>,
     pub(crate) matching: crate::display::Matches,
@@ -669,6 +671,7 @@ impl Default for PageLayout {
             defaults: Defaults::default(),
             wallpaper: Default::default(),
             native_loops: false,
+            hosts_text: false,
             host_insets: None,
             host_rows: Vec::new(),
             host_heights: Vec::new(),
@@ -702,6 +705,7 @@ impl Default for PageLayout {
             wave_seed: None,
             movers: Movers::default(),
             row_flights: Vec::new(),
+            row_took_click: false,
             row_drag: None,
             given_rows: None,
             matching: Default::default(),
@@ -953,7 +957,10 @@ pub(super) fn describe(
     } else {
         None
     };
-    if tilt.is_some() { effects.get_or_insert_default().extra_mut().tilt = tilt.map(std::sync::Arc::new); }
+    if let Some(mut tilt) = tilt {
+        tilt.reference = tilt.reference.or((name != NIL).then_some(name));
+        effects.get_or_insert_default().extra_mut().tilt = Some(std::sync::Arc::new(tilt));
+    }
     if loading_chart.is_some() {
         effects.get_or_insert_default().loading_chart = loading_chart;
     }
@@ -1433,6 +1440,7 @@ impl PageLayout {
         width: f64,
     ) -> Result<Size> {
         let mut measurer = PageMeasurer {
+            native: self.native_loops,
             frames_only: self.frames_only,
             compact: self.theme.compact,
             segment_widths: None,
@@ -1648,14 +1656,28 @@ impl PageLayout {
     ) -> bool {
         let previous = self.tilts.point();
         let tilted = self.tilts.point_at(point);
-        let point = self.tilts.point();
-        let changed = (tilted
-            && scene.is_none_or(|scene| scene.tilt_pointer_changed(self, previous, point)))
-            || (previous != point
-                && self.effects.has_pies()
-                && scene.is_none_or(|scene| scene.pie_pointer_changed(self, previous, point)));
+        let changed = self.pointer_touches(previous, self.tilts.point(), tilted, scene);
         self.worn += u64::from(changed);
         changed
+    }
+
+    pub(crate) fn hears_pointer(&self, point: [f64; 2], scene: Option<&Scene>) -> bool {
+        self.pointer_touches(self.tilts.point(), self.tilts.heard(Some(point)), true, scene)
+    }
+
+    fn pointer_touches(
+        &self,
+        previous: Option<[f64; 2]>,
+        point: Option<[f64; 2]>,
+        tilted: bool,
+        scene: Option<&Scene>,
+    ) -> bool {
+        previous != point
+            && ((tilted
+                && !self.tilts.is_empty()
+                && scene.is_none_or(|scene| scene.tilt_pointer_changed(self, previous, point)))
+                || (self.effects.has_pies()
+                    && scene.is_none_or(|scene| scene.pie_pointer_changed(self, previous, point))))
     }
 
     pub(crate) fn content_print(&self, e: u32) -> u64 {
@@ -1664,6 +1686,19 @@ impl PageLayout {
 
     pub(crate) fn redraw(&mut self) {
         self.worn += 1;
+    }
+
+    pub(crate) fn viewport(&self) -> Size {
+        self.laid.map_or_else(
+            || {
+                let frame = self.layout.tree.n(self.root).frame;
+                Size { width: frame.width, height: frame.height }
+            },
+            |key| Size {
+                width: f64::from_bits(key.numbers[3]),
+                height: f64::from_bits(key.numbers[4]),
+            },
+        )
     }
 
     pub(crate) fn stamp(&self) -> [u64; 5] {
@@ -2631,7 +2666,15 @@ impl PageLayout {
         if kind == Kind::Text {
             if next.effects.is_some() || had_effects {
                 self.text_paths.update(e, next.effects.as_ref().and_then(|fx| fx.text_path()));
-                self.text_rolls.update(e, next.effects.as_ref().and_then(|fx| fx.text_roll()));
+                let roll = next.effects.as_ref().and_then(|fx| fx.text_roll());
+                let text = if roll.is_none() {
+                    None
+                } else if let Some(Value::String(id)) = last(props, &[TEXT, BINDING, SPANS]) {
+                    Some(fingerprint_str(session.values().string(id)?))
+                } else {
+                    Some(fingerprint_str(&content(session.values(), kind, props)?.0))
+                };
+                self.text_rolls.update(e, roll, text);
             }
             if self.uncovered_texts.holds(e) {
                 let hides = side & side::HIDDEN_WORDS != 0;
@@ -3184,6 +3227,7 @@ impl PageLayout {
                 host.set_deferring_texts(true);
                 {
                     let mut probe = PageMeasurer {
+                        native: self.native_loops,
                         frames_only: self.frames_only,
                         compact: self.theme.compact,
                         segment_widths: Some(&mut self.segment_widths),
@@ -3233,6 +3277,7 @@ impl PageLayout {
         }
         let mut place = |page: &mut Self| {
             let mut measure = PageMeasurer {
+                native: page.native_loops,
                 frames_only: page.frames_only,
                 compact: page.theme.compact,
                 segment_widths: Some(&mut page.segment_widths),
@@ -3306,6 +3351,7 @@ impl PageLayout {
             None => self.root,
         };
         let mut measure = PageMeasurer {
+            native: self.native_loops,
             frames_only: self.frames_only,
             compact: self.theme.compact,
             segment_widths: Some(&mut self.segment_widths),
@@ -3339,6 +3385,7 @@ struct PageMeasurer<'a, 'd, H> {
     compact: Option<crate::controls::segments::Compact>,
     segment_widths: Option<&'a mut Map<u32, Vec<f64>>>,
     frames_only: bool,
+    native: bool,
     session: &'a Session<'d>,
     bound: &'a [Bound],
     host_texts: &'a std::collections::HashSet<String>,
@@ -3431,7 +3478,7 @@ impl<H: TextHost> Measurer for PageMeasurer<'_, '_, H> {
         }
         if tree.n(e).kind == Kind::TokenField {
             let (instance, props) = self.properties(e);
-            return crate::controls::tokens::measure(self.session, instance, props, max_width, self.host);
+            return crate::controls::tokens::measure(self.session, instance, props, max_width, self.native, self.host);
         }
         if tree.n(e).kind == Kind::TextField {
             let (instance, props) = self.properties(e);

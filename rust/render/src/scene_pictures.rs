@@ -266,6 +266,7 @@ pub struct DocumentEffect {
     pub name: Arc<str>,
     pub words: Vec<u32>,
     pub reaches: bool,
+    pub inputs: std::collections::HashMap<u32, crate::shader_texture::Inputs>,
 }
 
 #[derive(Default)]
@@ -327,18 +328,48 @@ impl ScenePictures {
                         program: 0,
                         words: effect.words.as_slice().into(),
                         reaches: effect.reaches,
+                        inputs: effect.inputs.clone(),
                     }
                 })
             })
             .collect()
     }
 
-    fn keep_effect(&mut self, session: &Session<'_>, name: &Arc<str>) {
-        if self.effects.iter().any(|effect| effect.name == *name) {
-            return;
+    fn named_pictures(
+        awaits: &mut bool,
+        consumer: u32,
+        textures: &[Option<ShaderTexture>; 2],
+        size: [f64; 2],
+        magnitude: f64,
+        named_texture: &mut impl FnMut(NamedTexture<'_>) -> Result<Option<ShownTexture>, Error>,
+    ) -> Result<(FillPictures, bool), Error> {
+        let mut pictures = FillPictures::default();
+        let mut shows_element = false;
+        for (shown, texture) in pictures.shown.iter_mut().zip(textures) {
+            let Some(ShaderTexture { source, filter, .. }) = texture else { continue };
+            let (id, asset) = match source {
+                TextureSource::Element(id) => (id, None),
+                TextureSource::Asset(name) => (name, Some(FillPicture::asked(size, magnitude))),
+                TextureSource::Numbers { .. } => continue,
+            };
+            let is_reduced = *filter == TextureFilter::Trilinear;
+            if let Some(found) = named_texture(NamedTexture { consumer, id, is_reduced, asset })? {
+                *shown = found.picture;
+                pictures.is_moving |= found.is_moving;
+                *awaits |= found.is_awaited;
+                shows_element |= asset.is_none();
+            }
+        }
+        Ok((pictures, shows_element))
+    }
+
+    fn keep_effect(&mut self, session: &Session<'_>, name: &Arc<str>) -> &mut DocumentEffect {
+        if let Some(at) = self.effects.iter().position(|effect| effect.name == *name) {
+            return &mut self.effects[at];
         }
         let (words, reaches) = self.fills.effect(session, name).unwrap_or_default();
-        self.effects.push(DocumentEffect { name: name.clone(), words, reaches });
+        self.effects.push(DocumentEffect { name: name.clone(), words, reaches, inputs: Default::default() });
+        self.effects.last_mut().unwrap()
     }
 
     pub fn independent(&self, snapshot: &Snapshot<'_, '_>, index: usize) -> Option<f64> {
@@ -446,6 +477,9 @@ impl ScenePictures {
         self.awaits = false;
         self.sharpens = false;
         self.images.clear();
+        for effect in &mut self.effects {
+            effect.inputs.clear();
+        }
         self.native_3d = native;
         for state in &mut self.retained {
             state.visible = false;
@@ -478,8 +512,22 @@ impl ScenePictures {
                     self.fills_active = !scene.shaders.is_empty();
                 }
                 let mut prepare = |index: usize, cmd: &loom_runtime::display::Command| -> Result<(), Error> {
-                if let Step::Group { effect: Effect::Shader { shader, .. }, .. } = cmd.step {
-                    self.keep_effect(snapshot.session, &scene.shaders.get(shader as usize).ok_or(Error::Index)?.name);
+                if let Step::Group { effect: Effect::Shader { shell, shader }, .. } = cmd.step {
+                    let program = scene.shaders.get(shader as usize).ok_or(Error::Index)?;
+                    let inputs = if program.textures.iter().any(Option::is_some) {
+                        let magnitude = turns.scale(scene, snapshot.layout, window, scale);
+                        let size = [shell.frame.width, shell.frame.height];
+                        let (pictures, _) = Self::named_pictures(&mut self.awaits, cmd.element, &program.textures, size, magnitude, &mut named_texture)?;
+                        Some(std::array::from_fn(|i| {
+                            crate::shader_texture::Texture::from_input(program.textures[i].as_ref()?, pictures.shown[i].as_ref())
+                        }))
+                    } else {
+                        None
+                    };
+                    let effect = self.keep_effect(snapshot.session, &program.name);
+                    if let Some(inputs) = inputs {
+                        effect.inputs.insert(shader, inputs);
+                    }
                 }
                 turns.enter(scene, index);
                 if let Step::Group { effect, end } = cmd.step && !matches!(effect,
@@ -502,23 +550,7 @@ impl ScenePictures {
                         .as_ref()
                         .and_then(|spec| self.atlas(spec, scale));
                     let element = snapshot.session.instances().get(cmd.instance as usize).map(|v| v.identity);
-                    let mut pictures = FillPictures::default();
-                    let mut shows_element = false;
-                    for (shown, texture) in pictures.shown.iter_mut().zip(&program.textures) {
-                        let Some(ShaderTexture { source, filter, .. }) = texture else { continue };
-                        let (id, asset) = match source {
-                            TextureSource::Element(id) => (id, None),
-                            TextureSource::Asset(name) => (name, Some(FillPicture::asked(size, magnitude))),
-                            TextureSource::Numbers { .. } => continue,
-                        };
-                        let is_reduced = *filter == TextureFilter::Trilinear;
-                        if let Some(found) = named_texture(NamedTexture { consumer: cmd.element, id, is_reduced, asset })? {
-                            *shown = found.picture;
-                            pictures.is_moving |= found.is_moving;
-                            self.awaits |= found.is_awaited;
-                            shows_element |= asset.is_none();
-                        }
-                    }
+                    let (mut pictures, shows_element) = Self::named_pictures(&mut self.awaits, cmd.element, &program.textures, size, magnitude, &mut named_texture)?;
                     if shows_element && self.fills.changes(element, program, size, magnitude, &pictures) {
                         pictures.is_moving = true;
                     }
@@ -685,7 +717,20 @@ impl ScenePictures {
                         has_other_sprites = true;
                     }
                 }
-                let independent = index >= composed_until && panels.is_empty() && state.sprites.is_empty() && state.models == 0 && world.fixed.is_none() && !world.host_ticks;
+                let mut has_material_inputs = false;
+                let mut material_changed = false;
+                for (textures, current) in world.document.driver.material_textures() {
+                    has_material_inputs = true;
+                    let (pictures, _) = Self::named_pictures(
+                        &mut self.awaits, cmd.element, textures, [frame.width, frame.height], magnitude, &mut named_texture,
+                    )?;
+                    self.sharpens |= pictures.is_moving;
+                    material_changed |= current.as_ref().is_none_or(|old| old.shown != pictures.shown);
+                    *current = Some(pictures);
+                }
+                let independent = !has_material_inputs && index >= composed_until
+                    && panels.is_empty() && state.sprites.is_empty() && state.models == 0
+                    && world.fixed.is_none() && !world.host_ticks;
                 if !panels.is_empty() {
                     let mut pictures = Vec::with_capacity(panels.len());
                     for (id, element, scale) in panels {
@@ -710,7 +755,7 @@ impl ScenePictures {
                 let lively = drawn.lively;
                 state.alone = independent && !drawn.snapshot.has_bodies() && !drawn.picture.view.ascii && !drawn.reads_time &&
                     !["tick", "fixedTick", "animationEvent", "hover3d", "contact3d", "collision3d"].iter().any(|h| snapshot.session.has_handler(h));
-                let is_same = is_same && (elapsed == 0. || !lively);
+                let is_same = is_same && !material_changed && (elapsed == 0. || !lively);
                 if native {
                     let picture = drawn.picture;
                     let motion = picture.view.clouds_moving && picture.view.light.clouds.is_some()

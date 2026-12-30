@@ -1097,14 +1097,41 @@ static inline bool loom_take_protected(uint8_t *_Nonnull data, size_t length) {
 }
 #endif
 #if defined(__linux__) && !defined(__ANDROID__)
-bool loom_webkit_start(const char *_Nonnull path, uint64_t generation, void (*_Nonnull event)(uint64_t generation, uint32_t kind, uint32_t page, const char *_Nonnull text));
-bool loom_webkit_send(const char *_Nonnull command);
-uint32_t loom_webkit_stage(const char *_Nonnull name);
-void loom_webkit_open(uint32_t page);
+typedef enum : uint32_t {
+    LoomWebkitWaiting, LoomWebkitStarted, LoomWebkitRedirected, LoomWebkitCommitted, LoomWebkitFinished, LoomWebkitFailed, LoomWebkitAddress,
+    LoomWebkitTitle, LoomWebkitProgress, LoomWebkitHistoryChanged, LoomWebkitMessage, LoomWebkitWindow, LoomWebkitClosed, LoomWebkitDecide,
+    LoomWebkitAlert, LoomWebkitConfirm, LoomWebkitFiles, LoomWebkitCapture, LoomWebkitResource, LoomWebkitCursor, LoomWebkitFieldChanged,
+    LoomWebkitOffered, LoomWebkitPaste, LoomWebkitCopied, LoomWebkitAnswer, LoomWebkitFullScreen, LoomWebkitPicture, LoomWebkitKey,
+    LoomWebkitEnded, LoomWebkitAbandoned,
+} __attribute__((enum_extensibility(closed))) LoomWebkitEventKind;
+typedef struct { double x, y, width, height; } LoomWebkitArea;
+typedef struct { double red, green, blue, alpha; } LoomWebkitColor;
+typedef struct { double size; LoomWebkitColor ink, paper; bool secret; } LoomWebkitField;
+typedef struct { const char *_Nonnull title, *_Nullable command; bool enabled, header, checked; } LoomWebkitOption;
+typedef struct { const LoomWebkitOption *_Nullable data; size_t length; } LoomWebkitOptions;
+typedef struct { const int64_t *_Nullable data; size_t back, forward; } LoomWebkitHistory;
+typedef struct {
+    LoomWebkitEventKind kind;
+    uint32_t page, ticket, code;
+    bool flag;
+    double value;
+    const char *_Nullable text, *_Nullable detail;
+    LoomWebkitArea area;
+    LoomWebkitField field;
+    LoomWebkitOptions options;
+    LoomWebkitHistory history;
+} LoomWebkitEvent;
+static inline LoomWebkitOption loom_webkit_option(LoomWebkitOptions options, size_t index) { return options.data[index]; }
+static inline int64_t loom_webkit_item(LoomWebkitHistory history, size_t index) { return history.data[index]; }
+typedef enum : uint32_t { LoomWebkitMove, LoomWebkitPress, LoomWebkitRelease, LoomWebkitWheel } __attribute__((enum_extensibility(closed))) LoomWebkitInputKind;
+typedef struct { LoomWebkitInputKind kind; double x, y, dx, dy; uint32_t button, clicks, modifiers; } LoomWebkitInput;
+bool loom_webkit_start(const char *_Nonnull path, void (*_Nonnull event)(LoomWebkitEvent event));
+void loom_webkit_receive(void);
+uint32_t loom_webkit_open(const char *_Nonnull options);
+bool loom_webkit_send(uint32_t page, const char *_Nonnull action, uint32_t ticket, const char *_Nonnull values);
+bool loom_webkit_input(uint32_t page, LoomWebkitInput input);
+void loom_webkit_focus(uint32_t page, bool focused, int32_t step);
 void loom_webkit_close(uint32_t page);
-bool loom_webkit_show(uint32_t page, uint32_t image);
-void loom_webkit_hold(uint32_t page, bool held);
-void loom_webkit_focus(uint32_t page, void (*_Nullable typed)(uint32_t page, uint32_t flags, const char *_Nonnull name, const char *_Nonnull text));
 typedef struct { double value; bool known; } LoomReading;
 typedef struct {
     double latitude, longitude, accuracy;
@@ -1195,10 +1222,21 @@ void loom_player_publish(const char *_Nonnull status, double rate, const char *_
 bool loom_player_register(void);
 void loom_player_seeked(int64_t position);
 void loom_player_withdraw(void);
-bool loom_tray_connect(void (*_Nonnull event)(uint32_t kind, int32_t id));
-void loom_tray_separator(int32_t id, int32_t parent);
-void loom_tray_command(int32_t id, int32_t parent, const char *_Nonnull label, bool checked, bool enabled);
-void loom_tray_publish(const char *_Nonnull id, const char *_Nonnull title, const char *_Nonnull icon, const char *_Nonnull tooltip);
+typedef struct { size_t start, end; } LoomTrayString;
+typedef struct {
+    size_t children;
+    LoomTrayString name, key, label;
+    bool separator, checked, enabled;
+} LoomTrayEntry;
+typedef struct { const LoomTrayEntry *_Nonnull data; size_t length; } LoomTrayEntries;
+typedef struct { const uint8_t *_Nonnull data; size_t length; } LoomTrayText;
+bool loom_tray_connect(void (*_Nonnull event)(uint32_t kind, LoomTrayText name));
+void loom_tray_publish(const char *_Nonnull id, const char *_Nonnull title, const char *_Nonnull icon, const char *_Nonnull tooltip,
+                       LoomTrayEntries entries, LoomTrayText text);
+static inline void loom_tray_publish_menu(const char *_Nonnull id, const char *_Nonnull title, const char *_Nonnull icon, const char *_Nonnull tooltip,
+                                         const LoomTrayEntry *_Nonnull entries, size_t count, const uint8_t *_Nonnull text, size_t length) {
+    loom_tray_publish(id, title, icon, tooltip, (LoomTrayEntries){entries, count}, (LoomTrayText){text, length});
+}
 bool loom_tray_register(void);
 void loom_tray_withdraw(void);
 bool loom_launcher_connect(void (*_Nonnull restarted)(void));

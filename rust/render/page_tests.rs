@@ -3576,6 +3576,48 @@ fn same_pixels_after_reusing_rounded_blurred_rows() {
 }
 
 #[test]
+fn digit_roll_keeps_the_colors_background_and_inline_picture() {
+    use safer_ffi::prelude::char_p;
+    use super::super::loom_host_page_inline_media;
+    thread_local! { static FRAMES: std::cell::RefCell<Vec<[f64; 4]>> = const { std::cell::RefCell::new(Vec::new()) }; }
+    extern "C" fn supply(_: u64, _: u32, _: u32, _: u32, _: char_p::Raw, x: f64, y: f64, width: f64, height: f64, _: bool) {
+        FRAMES.with_borrow_mut(|frames| frames.push([x, y, width, height]));
+    }
+    let _guard = media::tests::exclusive();
+    crate::desktop::text::tests::install_bundled();
+    let shot = |first: &str, last: &str, roll: &str, now: f64| {
+        let bytes = scroll_document(&format!(r##"VStack(alignment: .leading) {{ Text(spans: [["text": "{first} ", "color": "#ff0000", "size": 20], ["emoji": "7", "text": "7"], ["text": "{last}", "weight": "bold", "background": "#00ff0080"]]).font(size: 30, design: .monospaced){roll} }}.padding(20)"##));
+        let surface = PageSurface { viewport: Size { width: 320., height: 160. }, now, ..Default::default() };
+        let mut measure = DesktopMeasurer::new(1.);
+        let mut page = Page::open_bytes(&bytes, Trust::App, &[], &[], surface, &mut measure).unwrap();
+        let snapshot = page.step(&[], &[], surface, &mut measure).unwrap();
+        let mut native = NativePage::default();
+        let scene = native.proof_scene(&snapshot).unwrap();
+        let mut capture = Capture::open(320., 160., 1.).unwrap();
+        capture.render(scene.revision(), Input::Runtime(scene.frame())).unwrap();
+        (capture.expose().unwrap(), FRAMES.take())
+    };
+    for host in [false, true] {
+        loom_host_page_inline_media(host.then_some(supply));
+        let pending = shot("12", "+34", ".roll(pending: true, at: 0)", 0.);
+        let half = shot("26", "+08", r#".roll(at: 10, duration: 1, turns: 0, curve: "linear")"#, 10.5);
+        let zero = shot("00", "+00", "", 0.);
+        let plain = shot("12", "+34", "", 0.);
+        let expected = shot("13", "+04", "", 0.);
+        loom_host_page_inline_media(None);
+        assert!(plain.0 != zero.0);
+        if host {
+            assert_eq!(pending.1.len(), 1);
+            assert!(pending.1[0][2] > 0. && pending.1[0][3] > 0.);
+            assert_eq!(pending.1, zero.1);
+            assert_eq!(half.1, expected.1);
+        }
+        assert!(pending.0 == zero.0, "pending host={host}");
+        assert!(half.0 == expected.0, "half host={host}");
+    }
+}
+
+#[test]
 fn a_roll_turns_the_digits_in_and_ends_as_the_plain_text() {
     use loom_render::runtime::{PageEvent, SlotId, StateInput};
 
@@ -3633,6 +3675,40 @@ fn a_roll_turns_the_digits_in_and_ends_as_the_plain_text() {
     let (finished, moves_on) = hosted_frame(2., &[]);
     assert!(!moves_on && finished == plain);
     assert!(hosted_frame(3., &[]) == (plain, false));
+}
+
+#[test]
+fn a_reveal_of_changing_letters_uses_the_text_underneath() {
+    let _guard = media::tests::exclusive();
+    let drawn = |text: &str, tracks: &str| {
+        let source = format!(r##"ZStack {{ Text("{text}").font(24).background("#ffff00").frame(width: 160, height: 60).keyframes({tracks}, duration: 1).scrub(by: 0.5) }}.frame(width: 200, height: 100)"##);
+        let bytes = scroll_document(&source);
+        let mut capture = Capture::open_on(200., 100., 1., Some(0xffffffff)).unwrap();
+        let mut measure = DesktopMeasurer::new(1.);
+        let surface = PageSurface { viewport: Size { width: 200., height: 100. }, renders_frames: true, ..Default::default() };
+        let mut page = Page::open_bytes(&bytes, Trust::App, &[], &[], surface, &mut measure).unwrap();
+        let snapshot = page.step(&[], &[], surface, &mut measure).unwrap();
+        let mut native = NativePage::default();
+        let scene = native.proof_scene(&snapshot).unwrap();
+        let text_instance = snapshot.session.instances().iter().position(|item| item.kind == loom_render::Kind::Text as u8).unwrap();
+        let bands = scene.frame().resources.reveal_bands(text_instance as u32).unwrap().map(<[Frame]>::to_vec);
+        capture.render(scene.revision(), Input::Runtime(scene.frame())).unwrap();
+        (capture.expose().unwrap(), bands)
+    };
+    let letters = r#"text: ["MMMM", "WWWW"]"#;
+    let combined = format!("{letters}, reveal: [0, 4]");
+    let hidden = drawn("iiii", "opacity: [0, 0]").0;
+    let (plain, bands) = drawn("iiii", "reveal: [0, 4]");
+    let part = bands.unwrap().last().copied().unwrap();
+    let edge = part.x + part.width;
+    let half = format!("{letters}, maskRect: [[0, 0, {edge}, 60], [0, 0, {edge}, 60]]");
+    let changed = drawn("iiii", &combined).0;
+    let clipped = drawn("iiii", &half).0;
+    let empty = drawn("", letters).0;
+    let empty_revealed = drawn("", &combined).0;
+    assert!(changed != plain);
+    assert!(empty != hidden);
+    assert_eq!((changed == clipped, empty_revealed == hidden), (true, true));
 }
 
 #[test]
@@ -6983,6 +7059,50 @@ fn identical_loop_frames_only_keep_pace_when_the_player_emits_events() {
         let (id, moves, waits) = show(name, true);
         assert_ne!(id, 0);
         assert_eq!((moves, waits), (true, false));
+        if frames > 4 {
+            crate::desktop::window::set_test_time(Some(crate::desktop::window::now() + 2.5));
+            show(name, false);
+            let (kind, request, _) = taken_ask();
+            assert_eq!(kind, 2);
+            assert!(loom_frames_deliver(request, stride, pixels[..row * 2].into()));
+            let (_, moves, waits) = show(name, false);
+            assert!(!moves && waits);
+            assert!(show(name, true).1);
+            crate::desktop::window::set_test_time(None);
+        }
+    }
+}
+
+#[test]
+fn only_the_frames_in_the_selected_range_and_rate_need_to_be_equal() {
+    use media::frame_pictures::{loom_frames_deliver, loom_frames_opened};
+    let _guard = media::tests::exclusive();
+    let mut players = resources::MediaPlayers::default();
+    let mut show = |name, emits| {
+        players.begin(0., true, [7].into_iter());
+        let id = players.frame_picture(7, 0, name, [2, 2], emits, true).id;
+        players.finish_frames();
+        (id, players.moves())
+    };
+    for (name, key, count, changes) in [
+        ("frames:even:loop:rate=30", b"even".as_slice(), 3, false),
+        ("frames:late:loop:from=3", b"late".as_slice(), 3, false),
+        ("frames:one:loop:from=2:to=2", b"one".as_slice(), 1, false),
+        ("frames:last:loop:rate=30", b"last".as_slice(), 3, true),
+    ] {
+        assert_eq!(show(name, false).0, 0);
+        assert_eq!(taken_ask(), (1, 0, key.to_vec()));
+        loom_frames_opened(key.into(), 2, 2, 6, 60, false);
+        assert_eq!(show(name, false).0, 0);
+        let (kind, request, _) = taken_ask();
+        assert_eq!(kind, 2);
+        let mut pixels = vec![255; count * 16];
+        if changes { pixels[(count - 1) * 16] = 0; }
+        assert!(loom_frames_deliver(request, 8, pixels.as_slice().into()), "{name}");
+        let (id, moves) = show(name, false);
+        assert_ne!(id, 0);
+        assert_eq!(moves, changes, "{name}");
+        assert!(show(name, true).1, "{name}");
     }
 }
 

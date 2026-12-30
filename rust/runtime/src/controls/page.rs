@@ -2,7 +2,7 @@ use crate::display::PinPosition;
 use super::{
     Point,
     actions::{Actions, Tap},
-    batch::{Change, Controls, LookTarget, MorphRadius, Scene, SelectableTextTarget, Target, TextContentType, TextSelectionMode, TimedInput},
+    batch::{Change, Controls, LookTarget, MorphRadius, PagerTarget, Scene, SelectableTextTarget, Target, TextContentType, TextSelectionMode, TimedInput},
     choice::ChoiceInput,
     hit::{HitEdge, HitNode, HitTree, ProjectivePose},
     keyboard::{FocusNode, FocusOrder},
@@ -211,6 +211,7 @@ pub struct ControlPage {
     paths: Vec<Ridden>,
     own_poses: Vec<(u32, Option<ProjectivePose>)>,
     pub(crate) reduces_motion: bool,
+    pub(crate) skips_document_keys: bool,
     pub(crate) look_ahead: Option<f64>,
     pub(crate) row_dirty: bool,
     templates: ControlTemplates,
@@ -771,6 +772,7 @@ fn read_properties_iter<'a>(
                     && offer.offered()
                 {
                     target.reveal_edge = Some(offer.edge.unwrap_or_default());
+                    target.reveal_has_edge = offer.edge.is_some();
                     target.reveal_drag = offer.drag;
                     target.reveal_sides = offer.option_sides(values)?;
                 }
@@ -1384,6 +1386,7 @@ impl ControlPage {
         }
         let mut swallows = false;
         let mut blocks = false;
+        let mut has_pagers = false;
         let mut swipes = false;
         let mut scroll_handlers = false;
         let mut reveal_rows = false;
@@ -1517,6 +1520,28 @@ impl ControlPage {
                         target.scroll_policy.elastic_start = !horizontal;
                         target.scroll_policy.elastic_end = !horizontal;
                         read_scroll(tree, e, &mut node, &mut target);
+                        if target.scroll_policy.pager {
+                            let count = if tree.n(e).has(bit::LAID) {
+                                tree.n(e).laid.len() as u32
+                            } else {
+                                0
+                            };
+                            let rendered = tree.is_live(e)
+                                && !tree.is_off_slide(e)
+                                && !page.is_left_out(e, true)
+                                && page.is_in_shown_rows(e, page.viewport());
+                            let value = tree.scroll(e).map_or(0.0, |s| s.value);
+                            let selected = if value.is_nan() || value <= 0.0 {
+                                0
+                            } else {
+                                Tree::page_index(value, count as usize) as u32
+                            };
+                            target.pager = Some(PagerTarget {
+                                selected,
+                                count,
+                                rendered,
+                            });
+                        }
                         self.scrolls.push(Scrolled {
                             instance: index as u32,
                             element: e,
@@ -1693,6 +1718,7 @@ impl ControlPage {
             }
             swallows |= target.swallows_scroll;
             blocks |= target.blocks_paging;
+            has_pagers |= target.scroll_policy.pager;
             swipes |= target.on_swipe.is_some();
             scroll_handlers |= target.on_scroll.is_some();
             reveal_rows |= target.reveal_sides != 0;
@@ -1799,6 +1825,7 @@ impl ControlPage {
         if let Some(root) = self.targets.first_mut() {
             root.swallows_in_tree = swallows;
             root.blocks_paging_in_tree = blocks;
+            root.has_pagers_in_tree = has_pagers;
             root.has_swipe_handlers = Some(swipes || reveal_rows);
             root.has_reveal_rows = reveal_rows;
             root.has_reveal_drags = reveal_drags;
@@ -1953,6 +1980,20 @@ impl ControlPage {
         session: &mut Session<'_>,
         page: &mut PageLayout,
         inputs: &[TimedInput<'_>],
+        tap: impl FnMut(u32, Option<Point>, bool) -> Tap,
+        press: impl FnMut(TextSpot, &Session<'_>) -> Option<TextPress>,
+    ) -> Result<&'a [Change]> {
+        self.step_with(controls, actions, session, page, inputs, None, tap, press)
+    }
+
+    pub(crate) fn step_with<'a>(
+        &mut self,
+        controls: &'a mut Controls,
+        actions: &mut Actions,
+        session: &mut Session<'_>,
+        page: &mut PageLayout,
+        inputs: &[TimedInput<'_>],
+        mut typing: Option<&mut super::typing::Typing>,
         mut tap: impl FnMut(u32, Option<Point>, bool) -> Tap,
         mut press: impl FnMut(TextSpot, &Session<'_>) -> Option<TextPress>,
     ) -> Result<&'a [Change]> {
@@ -1967,6 +2008,12 @@ impl ControlPage {
             }
         }
         let look_ahead = self.look_ahead;
+        let routes_keys = !self.skips_document_keys;
+        let pre_captured = (routes_keys
+            && session.has_handler("key")
+            && inputs.iter().any(|i| matches!(i.event, super::batch::Input::Key(_))))
+        .then(|| controls.capture(session));
+        let mut key_stepped = false;
         let mut scene = self.scene().ok_or(Error::InvalidReference)?;
         let mut dirty = false;
         controls.bar_scale = page.scroller_scale();
@@ -1976,64 +2023,130 @@ impl ControlPage {
         let has_overlays = !page.row_flights.is_empty() || page.tabs.element().is_some();
         let mut failure = None;
         let mut presses = 0..;
-        controls.batch_with(&mut scene, inputs, |walk, scene, input, links, changes, keeps_focus| {
-            let press_index = match input.event {
-                super::batch::Input::ClickPress { .. } => presses.next(),
-                _ => None,
-            };
-            if failure.is_some() {
-                return true;
+        controls.batch_with(&mut scene, inputs, |hook| match hook {
+            super::batch::StepHook::CloseSwipes { time, lifted } => {
+                if failure.is_some() {
+                    return false;
+                }
+                let lifted_row = lifted.is_some_and(|gesture| page.cancel_row_swipe(gesture, reduces));
+                let closed = page.close_rows(time, reduces);
+                dirty |= lifted_row || closed;
+                closed
             }
-            if has_overlays {
-                if super::tab_press::route(page, scene, walk, input, changes) {
+            super::batch::StepHook::DocumentKey {
+                key,
+                shift,
+                repeated,
+            } => {
+                if !routes_keys || failure.is_some() || !session.has_handler("key") {
+                    return false;
+                }
+                let name = if key == "tab" && session.has_function("ui.pass") {
+                    "tab"
+                } else if let Some(documented) = super::input_keys::documented_key(key) {
+                    documented
+                } else {
+                    return false;
+                };
+                let shift_arg = [crate::session::Input::Text("shift")];
+                let mods = if shift { &shift_arg[..] } else { &[] };
+                let args = [
+                    crate::session::Input::Text(name),
+                    crate::session::Input::List(mods),
+                    crate::session::Input::Bool(repeated),
+                ];
+                match session.offer_handler("key", &args, !repeated) {
+                    Ok(taken) => {
+                        key_stepped = true;
+                        taken
+                    }
+                    Err(error) => {
+                        failure = Some(error);
+                        true
+                    }
+                }
+            }
+            super::batch::StepHook::Input {
+                walk,
+                scene,
+                input,
+                links,
+                changes,
+                keeps_focus,
+            } => {
+                let press_index = match input.event {
+                    super::batch::Input::ClickPress { .. } => {
+                        page.row_took_click = false;
+                        presses.next()
+                    }
+                    _ => None,
+                };
+                if failure.is_some() {
+                    return true;
+                }
+                if matches!(input.event, super::batch::Input::Key("escape"))
+                    && typing
+                        .as_deref_mut()
+                        .is_some_and(super::typing::Typing::cancel_active_drag)
+                {
                     dirty = true;
+                    changes.push(Change::Consumed);
                     return true;
                 }
-                match super::row_press::route(page, session, scene, walk, input, reduces, changes) {
-                    Ok((false, changed)) => dirty |= changed,
-                    Ok((true, changed)) => {
-                        dirty |= changed;
+                if has_overlays {
+                    if super::tab_press::route(page, scene, walk, input, changes) {
+                        dirty = true;
                         return true;
                     }
+                    match super::row_press::route(page, session, scene, walk, input, reduces, changes) {
+                        Ok((false, changed)) => dirty |= changed,
+                        Ok((true, changed)) => {
+                            if press_index.is_some() {
+                                page.row_took_click = true;
+                            }
+                            dirty |= changed;
+                            return true;
+                        }
+                        Err(error) => {
+                            failure = Some(error);
+                            return true;
+                        }
+                    }
+                }
+                if charts {
+                    match super::charts::route(page, session, scene, walk, input, changes) {
+                        Ok(chosen) => dirty |= chosen,
+                        Err(error) => {
+                            failure = Some(error);
+                            return true;
+                        }
+                    }
+                }
+                match super::token_input::route(page, session, scene, walk, input, changes, keeps_focus) {
+                    Ok(true) => return true,
+                    Ok(false) => {}
                     Err(error) => {
                         failure = Some(error);
                         return true;
                     }
                 }
-            }
-            if charts {
-                match super::charts::route(page, session, scene, walk, input, changes) {
-                    Ok(chosen) => dirty |= chosen,
-                    Err(error) => {
-                        failure = Some(error);
-                        return true;
+                links.route(&input.event, changes, |point, pressing| {
+                    let hit = super::links::text_at(scene, walk, point, pressing)?;
+                    let frame = scene.tree.nodes[hit.instance as usize].frame;
+                    match page.text_spot(session, hit.instance, hit.point) {
+                        Ok(spot) => Some(Link {
+                            text: scene.targets[hit.instance as usize].identity,
+                            instance: hit.instance,
+                            size: [frame.width, frame.height],
+                            target: press(TextSpot { press_index, ..spot? }, session)?,
+                        }),
+                        Err(error) => {
+                            failure = Some(error);
+                            None
+                        }
                     }
-                }
+                })
             }
-            match super::token_input::route(page, session, scene, walk, input, changes, keeps_focus) {
-                Ok(true) => return true,
-                Ok(false) => {}
-                Err(error) => {
-                    failure = Some(error);
-                    return true;
-                }
-            }
-            links.route(&input.event, changes, |point, pressing| {
-                let hit = super::links::text_at(scene, walk, point, pressing)?;
-                let frame = scene.tree.nodes[hit.instance as usize].frame;
-                match page.text_spot(session, hit.instance, hit.point) {
-                    Ok(spot) => Some(Link {
-                        text: scene.targets[hit.instance as usize].identity,
-                        instance: hit.instance,
-                        size: [frame.width, frame.height],
-                        target: press(TextSpot { press_index, ..spot? }, session)?,
-                    }),
-                    Err(error) => {
-                        failure = Some(error);
-                        None
-                    }
-                }
-            })
         });
         if let Some(error) = failure {
             return Err(error);
@@ -2053,6 +2166,12 @@ impl ControlPage {
             dirty |= page.close_other_rows(row, gesture.time, reduces);
         }
         if controls.changes().is_empty() {
+            if key_stepped && self.revision != session.revision() {
+                self.ready = false;
+                if let Some(captured) = pre_captured {
+                    controls.rebind(captured, session);
+                }
+            }
             self.row_dirty = dirty;
             return Ok(controls.changes());
         }
@@ -2091,7 +2210,11 @@ impl ControlPage {
                 }
             }
         }
-        let captured = controls.capture(session);
+        let captured = if key_stepped && self.revision != session.revision() {
+            pre_captured.unwrap_or_else(|| controls.capture(session))
+        } else {
+            controls.capture(session)
+        };
         actions.links = controls.links.opened();
         use super::batch::Input;
         let direct = inputs.iter().any(|i| matches!(i.event, Input::ClickPress { .. } | Input::Release { cancelled: false, .. } | Input::Key(_)))
@@ -2129,6 +2252,10 @@ impl ControlPage {
             controls.rebind(captured, session);
         }
         Ok(controls.changes())
+    }
+
+    pub(crate) fn nodes(&self) -> &[HitNode] {
+        &self.nodes
     }
 
     pub(crate) fn targets(&self) -> &[Target] {
@@ -4518,4 +4645,317 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn escape_closes_open_row_swipe_before_clearing_focus_and_respects_marked_text() {
+        use crate::controls::{
+            actions::Actions,
+            batch::{Change, Controls, Input},
+            reveal::Gesture,
+            wheel::Phase,
+        };
+        let bytes: Vec<u8> = include_str!("../../tests/fixtures/display-swipes.txt")
+            .trim()
+            .as_bytes()
+            .chunks_exact(2)
+            .map(|b| u8::from_str_radix(std::str::from_utf8(b).unwrap(), 16).unwrap())
+            .collect();
+        let mut session =
+            Session::open(decode(&bytes, DecodeProfile::Bundled).unwrap(), Trust::App).unwrap();
+        let mut page = PageLayout::default();
+        let size = Size { width: 420., height: 700. };
+        session.show(&mut page, &mut Measure, size).unwrap();
+        let mut view = ControlPage {
+            reduces_motion: true,
+            look_ahead: None,
+            ..Default::default()
+        };
+        view.sync(&session, &mut page).unwrap();
+        let scene = view.scene().unwrap();
+        let row_instance = scene
+            .targets
+            .iter()
+            .position(|t| t.reveal_edge.is_some())
+            .unwrap() as u32;
+        let row_identity = scene.targets[row_instance as usize].identity;
+        let open_row = |page: &mut PageLayout, session: &Session<'_>| {
+            page.row_flights.clear();
+            let start = Gesture {
+                instance: row_instance,
+                identity: row_identity,
+                rtl: false,
+                phase: Phase::Began,
+                direction: -1.,
+                translation: 0.,
+                time: 0.,
+            };
+            assert!(page.track_row(start, session, &mut Measure, false, true).unwrap().0);
+            let (row, _) = page.row_flights[0].controls();
+            row.buttons.tracking = false;
+            row.run.motion.settle(
+                row.run.motion.parameters().open_distance(),
+                0.,
+                false,
+                false,
+            );
+        };
+
+        let mut controls = Controls::default();
+        let mut actions = Actions::default();
+        let escape = [TimedInput { time: 1., event: Input::Key("escape") }];
+
+        open_row(&mut page, &session);
+        controls.focus = Some(row_instance);
+        let changes = view
+            .step(&mut controls, &mut actions, &mut session, &mut page, &escape, |_, _, _| unreachable!(), |_, _| None)
+            .unwrap()
+            .to_vec();
+        assert_eq!(changes, [Change::Consumed]);
+        assert!(view.row_dirty);
+        assert_eq!(controls.focus, Some(row_instance));
+        assert!(!page.row_flights[0].controls().0.run.motion.wants_open());
+
+        let changes = view
+            .step(&mut controls, &mut actions, &mut session, &mut page, &escape, |_, _, _| unreachable!(), |_, _| None)
+            .unwrap()
+            .to_vec();
+        assert_eq!(changes, [Change::Focus(None)]);
+        assert_eq!(controls.focus, None);
+
+        open_row(&mut page, &session);
+        let field_instance = view.targets.len() as u32 - 1;
+        view.targets[field_instance as usize].control.kind = Kind::Field;
+        controls.focus = Some(field_instance);
+        controls.has_marked_text = true;
+        let changes = view
+            .step(&mut controls, &mut actions, &mut session, &mut page, &escape, |_, _, _| unreachable!(), |_, _| None)
+            .unwrap()
+            .to_vec();
+        assert!(changes.is_empty(), "{changes:?}");
+        assert!(page.row_flights[0].controls().0.run.motion.wants_open());
+        assert_eq!(controls.focus, Some(field_instance));
+
+        controls.has_marked_text = false;
+        let changes = view
+            .step(&mut controls, &mut actions, &mut session, &mut page, &escape, |_, _, _| unreachable!(), |_, _| None)
+            .unwrap()
+            .to_vec();
+        assert_eq!(changes, [Change::Consumed]);
+        assert!(!page.row_flights[0].controls().0.run.motion.wants_open());
+        assert_eq!(controls.focus, Some(field_instance));
+    }
+
+    #[test]
+    fn escape_cancels_active_text_drag_toggle_and_bar_paging_before_closing_row_swipe() {
+        use crate::controls::{
+            actions::Actions,
+            batch::{Change, Controls, Input},
+            characters::AsciiCharacters,
+            hit::HitWalk,
+            input_keys::System,
+            reveal::Gesture,
+            typing::{Press as FieldPress, Row, Rows, Typed, Typing},
+            wheel::Phase,
+        };
+        let bytes: Vec<u8> = include_str!("../../tests/fixtures/display-swipes.txt")
+            .trim()
+            .as_bytes()
+            .chunks_exact(2)
+            .map(|b| u8::from_str_radix(std::str::from_utf8(b).unwrap(), 16).unwrap())
+            .collect();
+        let mut session =
+            Session::open(decode(&bytes, DecodeProfile::Bundled).unwrap(), Trust::App).unwrap();
+        let mut page = PageLayout::default();
+        let size = Size { width: 420., height: 700. };
+        session.show(&mut page, &mut Measure, size).unwrap();
+        let mut view = ControlPage {
+            reduces_motion: true,
+            look_ahead: None,
+            ..Default::default()
+        };
+        view.sync(&session, &mut page).unwrap();
+        let scene = view.scene().unwrap();
+        let row_instance = scene
+            .targets
+            .iter()
+            .position(|t| t.reveal_edge.is_some())
+            .unwrap() as u32;
+        let row_identity = scene.targets[row_instance as usize].identity;
+        let open_row = |page: &mut PageLayout, session: &Session<'_>| {
+            page.row_flights.clear();
+            let start = Gesture {
+                instance: row_instance,
+                identity: row_identity,
+                rtl: false,
+                phase: Phase::Began,
+                direction: -1.,
+                translation: 0.,
+                time: 0.,
+            };
+            assert!(page.track_row(start, session, &mut Measure, false, true).unwrap().0);
+            let (row, _) = page.row_flights[0].controls();
+            row.buttons.tracking = false;
+            row.run.motion.settle(
+                row.run.motion.parameters().open_distance(),
+                0.,
+                false,
+                false,
+            );
+        };
+
+        let mut controls = Controls::default();
+        let mut actions = Actions::default();
+        let escape = [TimedInput { time: 1., event: Input::Key("escape") }];
+
+        open_row(&mut page, &session);
+        let mut typing = Typing::new(row_identity, "alpha beta", false, 0, System::Mac);
+        use crate::controls::caret_places::{CaretPlaces, Letter};
+        let letters: Vec<_> = (0..10usize)
+            .map(|i| Letter {
+                start: i,
+                end: i + 1,
+                leading: i as f64 * 10.,
+                trailing: (i + 1) as f64 * 10.,
+                rtl: false,
+            })
+            .collect();
+        let rows = Rows {
+            rows: vec![Row {
+                units: 0..10,
+                y: 0.,
+                height: 20.,
+                right_to_left: false,
+                places: CaretPlaces::new(&letters, false, false),
+            }],
+            area: Frame { x: 0., y: 0., width: 120., height: 24. },
+        };
+        typing.apply(&AsciiCharacters, &rows, System::Mac, Typed::Select([0, 5])).unwrap();
+        assert!(typing.hold_selection(
+            FieldPress { point: Point { x: 12., y: 10. }, clicks: 1, extends: false },
+            1,
+            &rows,
+        ));
+        assert!(typing.lift_text(Point { x: 99., y: 10. }));
+        assert!(typing.active_drag().is_some());
+
+        let changes = view
+            .step_with(
+                &mut controls,
+                &mut actions,
+                &mut session,
+                &mut page,
+                &escape,
+                Some(&mut typing),
+                |_, _, _| unreachable!(),
+                |_, _| None,
+            )
+            .unwrap()
+            .to_vec();
+        assert_eq!(changes, [Change::Consumed]);
+        assert!(typing.active_drag().is_none());
+        assert!(page.row_flights[0].controls().0.run.motion.wants_open());
+
+        let changes = view
+            .step_with(
+                &mut controls,
+                &mut actions,
+                &mut session,
+                &mut page,
+                &escape,
+                Some(&mut typing),
+                |_, _, _| unreachable!(),
+                |_, _| None,
+            )
+            .unwrap()
+            .to_vec();
+        assert_eq!(changes, [Change::Consumed]);
+        assert!(!page.row_flights[0].controls().0.run.motion.wants_open());
+
+        let toggle = row_instance;
+        let saved = view.targets[toggle as usize].control;
+        view.targets[toggle as usize].control.kind = Kind::Toggle;
+        view.targets[toggle as usize].control.binding = true;
+        view.targets[toggle as usize].control.disabled = false;
+        let frame = view.nodes[toggle as usize].frame;
+        let scene = view.scene().unwrap();
+        let origin = HitWalk::default()
+            .local_point(&scene.tree, scene.root, toggle, Point::default())
+            .unwrap();
+        let center = Point {
+            x: frame.width * 0.5 - origin.x,
+            y: frame.height * 0.5 - origin.y,
+        };
+        let dragged = Point { x: center.x + 25., y: center.y };
+        let start_toggle = [
+            TimedInput { time: 0.1, event: Input::Press { point: center } },
+            TimedInput { time: 0.2, event: Input::MovePress { point: dragged, threshold: 1. } },
+        ];
+        view.targets[toggle as usize].toggled = false;
+        page.row_flights.clear();
+        let _ = view.step(&mut controls, &mut actions, &mut session, &mut page, &start_toggle, |_, _, _| unreachable!(), |_, _| None).unwrap();
+        assert!(controls.held_switch().is_some());
+        open_row(&mut page, &session);
+
+        let changes = view
+            .step(&mut controls, &mut actions, &mut session, &mut page, &escape, |_, _, _| unreachable!(), |_, _| None)
+            .unwrap()
+            .to_vec();
+        assert_eq!(
+            changes,
+            [
+                Change::PressLook(None),
+                Change::EndSwitchPreview { instance: toggle },
+                Change::Consumed,
+            ]
+        );
+        assert!(controls.held_switch().is_none());
+        assert!(page.row_flights[0].controls().0.run.motion.wants_open());
+
+        let changes = view
+            .step(&mut controls, &mut actions, &mut session, &mut page, &escape, |_, _, _| unreachable!(), |_, _| None)
+            .unwrap()
+            .to_vec();
+        assert_eq!(changes, [Change::Consumed]);
+        assert!(!page.row_flights[0].controls().0.run.motion.wants_open());
+        view.targets[toggle as usize].control = saved;
+
+        page.row_flights.clear();
+        let scroll = view
+            .targets
+            .iter()
+            .position(|t| t.scroll.is_some_and(|s| s.furthest > 0.))
+            .unwrap() as u32;
+        let bar_frame = view.nodes[scroll as usize].frame;
+        let scene = view.scene().unwrap();
+        let bar_origin = HitWalk::default()
+            .local_point(&scene.tree, scene.root, scroll, Point::default())
+            .unwrap();
+        let track = Point {
+            x: bar_frame.width - 5. - bar_origin.x,
+            y: bar_frame.height - 20. - bar_origin.y,
+        };
+        let start_bar = [
+            TimedInput { time: 0.3, event: Input::Hover { point: track, leave_local: None, content_changed: false } },
+            TimedInput { time: 0.4, event: Input::ClickPress { point: track, clicks: 1 } },
+        ];
+        let _ = view.step(&mut controls, &mut actions, &mut session, &mut page, &start_bar, |_, _, _| unreachable!(), |_, _| None).unwrap();
+        assert!(controls.bar_page_due().is_some());
+        open_row(&mut page, &session);
+
+        let changes = view
+            .step(&mut controls, &mut actions, &mut session, &mut page, &escape, |_, _, _| unreachable!(), |_, _| None)
+            .unwrap()
+            .to_vec();
+        assert_eq!(changes, [Change::Consumed]);
+        assert!(controls.bar_page_due().is_none());
+        assert!(page.row_flights[0].controls().0.run.motion.wants_open());
+
+        let changes = view
+            .step(&mut controls, &mut actions, &mut session, &mut page, &escape, |_, _, _| unreachable!(), |_, _| None)
+            .unwrap()
+            .to_vec();
+        assert_eq!(changes, [Change::Consumed]);
+        assert!(!page.row_flights[0].controls().0.run.motion.wants_open());
+    }
 }
+

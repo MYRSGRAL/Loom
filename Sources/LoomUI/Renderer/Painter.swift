@@ -41,8 +41,7 @@ public final class Painter {
     let type: Typesetter
     let images: Images
     let animations: Animations
-    let tilts: PointerTilts
-    var bodies: ElementBodies? { didSet { tilts.bodies = bodies } }
+    var bodies: ElementBodies?
     let cubes: Cubes
     let transitions: Transitions
     public var palette: Palette { type.palette }
@@ -100,7 +99,6 @@ public final class Painter {
     public var hovered: Element?
     var overlays: ((Canvas) -> Double?)?
     var flights: Flights? { didSet { settle() } }
-    var flightsPaint: ((Canvas) -> Void)?
     public var pressed: Element?
     var scrub: (element: Element, fraction: Double)?
     var mediaOffset = 0.0
@@ -179,7 +177,6 @@ public final class Painter {
     }
     var dusts: [String: LayerPart] = [:]
     var artworks: [String: UInt32] = [:]
-    var timeEntry: TimeEntry?
     var stepThumbs: [ObjectIdentifier: StepThumb] = [:]
     var toggleDrag: LoomToggleDrag.Session?
     var toggleChoices: [ObjectIdentifier: LoomToggleChoice] = [:]
@@ -199,7 +196,6 @@ public final class Painter {
     let hasCharts: Bool
     let stateContent: Bool
     public var fades = PressFades()
-    var segmentStrips: [ObjectIdentifier: SegmentStrip] = [:]
     var scrolled: (element: Element, at: Double)?
     let bar = ScrollBar()
     private(set) var strips: [ElementLink] = []
@@ -265,7 +261,6 @@ public final class Painter {
         cubes = Cubes(document)
         rowPins = document.uses(.rowPin) ? RowPins() : nil
         scrollPaths = document.uses(.scrollPath) ? ScrollPaths() : nil
-        tilts = PointerTilts(document, scrollPaths)
         loweredPaths = document.uses(.belowNatives) ? document.memoized("loweredPaths") { document.paths(to: document.nodes.map { $0.prop(.belowNatives) != nil }) } : []
         raisers = document.uses(.zIndex) ? document.memoized("raisers") { document.holders(of: document.nodes.map { $0.prop(.zIndex) != nil }) } : []
         pinsHeaders = document.uses(.sticky)
@@ -329,15 +324,13 @@ public final class Painter {
         animations.match(in: root, leaving: !transitions.isEmpty)
         beginAnimations(in: size)
         turn &+= 1
-        tilts.begin(at: time, reducesMotion: reducesMotion)
-        defer { tilts.end() }
         cubes.begin(at: time)
         animations.reordered = reorder.flatMap { $0.drag.isActive ? $0.container : nil }
         let exact = followed?.hostRules.fractionalFrameIDs ?? []
         exactFrames = exact
         watch?.begin(at: time)
         defer { watch?.end() }
-        isCalm = tilts.isEmpty && cubes.isEmpty && swipes.isEmpty && presses.isEmpty && pressed == nil && fades.isEmpty && reorder == nil && textDrag?.isActive != true && fieldDrop == nil && rowPins?.isFollowing != true && rowMoves.isEmpty && pulses.isEmpty
+        isCalm = cubes.isEmpty && swipes.isEmpty && presses.isEmpty && pressed == nil && fades.isEmpty && reorder == nil && textDrag?.isActive != true && fieldDrop == nil && rowPins?.isFollowing != true && rowMoves.isEmpty && pulses.isEmpty
         if let trust = followed?.runtime.trust { limits = LoomLimits.of(trust) }
         transitions.begin(root, size: size, scale: scale, at: time, rests: isFixture, blurLimit: limits.blur, order: { self.ordered($0) })
         if prepareExternalGlassPresses(in: root) { again(Self.glassFrame) }
@@ -380,7 +373,6 @@ public final class Painter {
     private func paintFront(on canvas: Canvas) {
         rowMoves.paint(on: canvas, at: time)
         if let next = overlays?(canvas) { again(next) }
-        flightsPaint?(canvas)
         editMenus(on: canvas)
     }
 
@@ -999,7 +991,7 @@ public final class Painter {
         let (shown, wakeUnlessCulled) = oldSide(e).map { ($0, nil) } ?? animated(e, deferringWake: leaf)
         var culled = false
         defer { if let wakeUnlessCulled, !culled { again(wakeUnlessCulled) } }
-        let swipe = swipes.swipe(e), pin = rowPins?.pose(of: e, at: time)
+        let pin = rowPins?.pose(of: e, at: time)
         if pin?.moves == true { again(1.0 / 60) }
         if look.oneSided, (shown?.turn ?? Turn(e)).facesAway { return }
         let frame = shown?.frame ?? (canvas.isShifted && !look.isFractional ? canvas.snapped(e) : e.layerFrame), side = cubes.face(e), turned = side?.face.pose(frame)
@@ -1010,16 +1002,11 @@ public final class Painter {
         let path = scrollPaths?.shift(of: e, look.scrollPath, on: CGRect(origin: .zero, size: frame.size))
         c.alpha *= pulsed(e) ?? side?.face.opacity ?? path?.opacity ?? shown?.opacity ?? look.opacity
         if let moving { c.alpha *= moving.opacity }
-        let tilt = tilts.tilt(e, palette, type.generation)
-        if let tilt {
-            if tilt.moving { again(1.0 / 60) }
-            guard tilt.visible else { return }
-        }
         let opacity = c.alpha
         dim(e, &c)
         guard c.alpha > 0.001 || moving != nil && !drawsGone && animations.matchesViews else { return }
         var bend: Homography?
-        if turned != nil || shown != nil || swipe != nil || pin != nil || look.moves(e) {
+        if turned != nil || shown != nil || pin != nil || look.moves(e) {
             let posture = shown?.turn, own = turned ?? pose(e, posture, frame), under = Affine.translation(0, Double(pin?.shift ?? 0)).then(path?.move ?? Affine()).then(canvas.t)
             c.t = own.then(under)
             if side != nil || posture?.isDeep ?? (look.hasMatrix || !e.style.rotation3D.isNull), bodies?.placement(of: e) == nil {
@@ -1030,20 +1017,10 @@ public final class Painter {
         } else {
             c.t = canvas.t.moved(frame.origin.x.native, frame.origin.y.native)
         }
-        let beside = swipe.map { (swipe: $0, canvas: c.opaque(opacity).moved(e.frameInLayer)) }
-        if let beside {
-            c.t = Affine.translation(Double(swipes.offset(e)), 0).then(c.t)
-            paint(beside.swipe, under: e, on: beside.canvas, at: e.frameInLayer.then(c.t))
-        }
-        defer { if let beside { paint(beside.swipe, beside.canvas) } }
         if let scale = moving?.scale, scale != 1 { c.t = Self.scaled(scale, e, frame).then(c.t) }
         if let press = presses.current(e, at: time) {
             c.t = Self.scaled(press.scale, e, frame).then(c.t)
             if press.isMoving { again(1.0 / 60) }
-        }
-        if let tilt, let matrix = tilt.matrix {
-            bend = .bend(matrix, tilt.whole, before: c.t, bend)
-            c.t = matrix.then(c.t)
         }
         let resting = c.place
         if let press = externalGlassPose(e, size: frame.size) { c.t = press.then(c.t) }
@@ -1057,7 +1034,7 @@ public final class Painter {
         }
         let blur = blur(of: e, look, shown)
         if (look.clips || leaf) && look.path == nil && !area.touches(visible, within: 60 + 3 * blur * c.t.magnitude) && (bend == nil || !c.reaches(visible.wider(60 + 3 * blur * c.t.magnitude), bounds, bend)) {
-            culled = animations.canSleepWhenCulled(e) || bend == nil && !look.hasMatrix && shown?.turn.matrix == nil && tilt?.matrix == nil && path == nil && bodies?.placement(of: e) == nil && !Self.sweeps(c.t, bounds, shown?.turn.anchor ?? e.style.transformAnchor, visible, within: 60 + 3 * blur * c.t.magnitude)
+            culled = animations.canSleepWhenCulled(e) || bend == nil && !look.hasMatrix && shown?.turn.matrix == nil && path == nil && bodies?.placement(of: e) == nil && !Self.sweeps(c.t, bounds, shown?.turn.anchor ?? e.style.transformAnchor, visible, within: 60 + 3 * blur * c.t.magnitude)
             return
         }
         let wasGuarded = isGuarded
@@ -1079,7 +1056,6 @@ public final class Painter {
             }
         }
         func content(_ c: Canvas, _ visible: Area) {
-            if let color = tilt?.color { c.fill(bounds, radii, color) }
             compose(e, look, shown, c, bounds, radii, resting: resting, visible)
         }
         func softened(_ body: () -> Void) {
@@ -1139,7 +1115,7 @@ public final class Painter {
             return false
         }
         let fadesView = c.alpha < canvas.alpha * 0.999
-        if let blend = look.blend, turns || look.isFractional || canvas.isShifted || tilt?.color != nil || bend != nil || blurs || !leaf || look.draws || !e.style.pathData.isEmpty || fadesView || !Self.mixesFill(e.style) {
+        if let blend = look.blend, turns || look.isFractional || canvas.isShifted || bend != nil || blurs || !leaf || look.draws || !e.style.pathData.isEmpty || fadesView || !Self.mixesFill(e.style) {
             let mixed = c.mixed(e, blend) { canvas in
                 glass.capture {
                     softened {
@@ -1152,7 +1128,7 @@ public final class Painter {
         }
         softened {
             if drawsTurned(c) { return }
-            if fadesView, !leaf || tilt?.color != nil || shown != nil || look.hasParticleOverlay || look.surface.isSeen || look.hasStateColor || look.draws && ![.text, .image, .media, .svg].contains(e.kind) {
+            if fadesView, !leaf || shown != nil || look.hasParticleOverlay || look.surface.isSeen || look.hasStateColor || look.draws && ![.text, .image, .media, .svg].contains(e.kind) {
                 let faded = c.faded { canvas in
                     glass.capture { content(canvas, visible) }
                 }

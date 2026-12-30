@@ -171,12 +171,14 @@ fn hex_parsing_and_formatting_match_editor_rules() {
 fn chrome_palette_contains_light_and_dark_tokens() {
     let dark = chrome_colors(true);
     let light = chrome_colors(false);
-    assert_eq!(dark.len(), 33);
-    assert_eq!(light.len(), 33);
+    assert_eq!(dark.len(), 37);
+    assert_eq!(light.len(), 37);
     assert_eq!(dark["background"], chrome_background(true));
     assert_eq!(light["background"], chrome_background(false));
     assert_eq!(dark["accent"], accent(true));
     assert_eq!(light["accent"], accent(false));
+    assert_eq!(dark["gutter"], gutter_background(true));
+    assert_eq!(light["currentLine"], current_line(false));
 }
 
 // LibraryBrowserDocumentTests
@@ -191,6 +193,7 @@ fn entry(name: &str, kind: &str, access: Option<Access>) -> BrowserEntry {
             access,
             permission: None,
             summary: format!("{name} summary"),
+            ..DocEntry::default()
         },
         qualified_name: name.into(),
         insert_template: None,

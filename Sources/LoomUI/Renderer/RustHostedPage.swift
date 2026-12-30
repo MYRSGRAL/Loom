@@ -13,10 +13,10 @@ final class RustHostedPage: ElementBodies, HostTextCache {
     private struct Appearance: Equatable { let theme: Int, isDark: Bool, locale: String }
     struct Surface: Equatable {
         var size: CGSize; let scale: Double; var flags: Int; let resources: Int, below: CGFloat, fields: [Value], indicator: Value?, spoken: String?
-        func values(_ now: Double, _ names: Value? = nil) -> [Value] {
+        func values(_ now: Double, _ names: Value? = nil, collectingPins: Bool = false) -> [Value] {
             let grid = RenderWindows.current.grid(density: scale)
             let extra = below > 0 ? [names ?? .null, indicator ?? .null, .double(Double(below))] : indicator.map { [names ?? .null, $0] } ?? names.map { [$0] } ?? []
-            return [.double(Double(size.width)), .double(Double(size.height)), .double(now), .double(Double(grid.factor)), .double(Double(grid.backing)), .int(flags), .null, .int(resources)] + fields + extra
+            return [.double(Double(size.width)), .double(Double(size.height)), .double(now), .double(Double(grid.factor)), .double(Double(grid.backing)), .int(collectingPins ? flags | 0x2000000 : flags), .null, .int(resources)] + fields + extra
         }
     }
     struct RowRules: Equatable { var fades = false, suppressesMotion = false, isRigid = false, backdrop: String? }
@@ -27,9 +27,9 @@ final class RustHostedPage: ElementBodies, HostTextCache {
     }
     private(set) var now = 0.0, hasRow = false, hasTab = false
     private var holdsTab = false { didSet { if holdsTab != oldValue { TabGroup.holdHand(holdsTab) } } }
+    fileprivate var collectingPins = false
     private let swipes: RowSwipes
     private(set) var usesSwipes = false, holdsSwipes = true, isSwiping = false
-    private var held: LoomRustSwipe.Held?
     var rowRules = RowRules() { didSet { if rowRules != oldValue { sendRowRules() } } }
 
     private let clock: Clock
@@ -46,7 +46,7 @@ final class RustHostedPage: ElementBodies, HostTextCache {
     func focusTakes(_ name: String) -> Bool? { page?.focusTakes(name) }
     private(set) var keyTarget: Element?
     func followKeys() { keyTarget = target([.string("keyboardFocus")]) }
-    private var frameRevision: UInt64?
+    private(set) var frameRevision: UInt64?
     var isAwake = true, framesCurrent = false, wheelFrames = false
     private var landing: [ElementLink] = [], skipsEntrances = false, pulsed: [(row: ElementLink, start: Double)] = []
     private var concealed: [ElementLink] = [], hasAirborne = false, concealsAgain = false, holds: [(element: ElementLink?, at: Double)] = []
@@ -163,20 +163,20 @@ final class RustHostedPage: ElementBodies, HostTextCache {
             guard observe([.string("dropHostTexts"), .list(dropped.map(Value.string))]) != nil else { return false }
             needsHostTexts = true
         }
-        guard settle(nextSurface), namesToSend != nil || giveHostTexts(hostText), hang(palette) else { return false }
+        guard settle(nextSurface), hang(palette) else { return false }
         if forward, namesToSend == nil, !runtime.dirty, nextSurface == surface, !isMoving, !needsHostTexts, deadline > time, (runtime.delegate as? Screen)?.bar.held == nil { return true }
-        return step(nextSurface, [], [], namesToSend) && giveHostTexts(hostText) && hang(palette)
+        return giveHostTexts(hostText, names: namesToSend, stepping: true) && step(nextSurface, [], []) && giveHostTexts(hostText) && hang(palette)
     }
 
-    func giveHostTexts(_ fetch: (String) -> HostedText?) -> Bool {
-        for _ in 0 ..< 8 where needsHostTexts {
-            guard var reader = observe([.string("neededHostTexts")]),
+    func giveHostTexts(_ fetch: (String) -> HostedText?, names: Value? = nil, stepping: Bool = false) -> Bool {
+        for _ in 0 ..< (stepping ? 1 : 8) where needsHostTexts || names != nil {
+            guard var reader = observe([.string("neededHostTexts")] + (names.map { [$0] } ?? [])),
                   let batch: [Value] = reader.items(minimum: 12, { input in
                       guard let name = input.text(), let raw = input.integer(8) else { return nil }
                       return fetch(name)?.rustPacket(id: name, generation: Int64(bitPattern: raw)) ?? .list([.string(name), .int(Int(truncatingIfNeeded: raw)), .int(2)])
                   }), reader.isAtEnd else { return false }
             if batch.isEmpty { needsHostTexts = false; return true }
-            guard observe([.string("hostTextLayouts"), .list(batch)]) != nil, tick() else { return false }
+            guard observe([.string("hostTextLayouts"), .list(batch)]) != nil, stepping || tick() else { return false }
         }
         return true
     }
@@ -304,7 +304,7 @@ final class RustHostedPage: ElementBodies, HostTextCache {
         }
         (surface, hasStepped, concealsAgain, pinTable, pinEntriesRead) = (next, true, true, nil, nil)
         guard events.allSatisfy({ session.deliver($0) != nil }) else { return false }
-        guard session.render(next.values(now, names), scrolls, theme: theme) else { return false }
+        guard session.render(next.values(now, names, collectingPins: collectingPins), scrolls, theme: theme) else { return false }
         if keyTarget != nil { followKeys() }
         return readMotion()
     }
@@ -416,15 +416,14 @@ final class RustHostedPage: ElementBodies, HostTextCache {
         guard usesSwipes, !holdsSwipes else { return }
         guard isSwiping || !swipes.isEmpty else { holdsSwipes = true; return }
         guard let read = ask([.string("swipes")]).flatMap(LoomRustSwipe.read) else { return }
-        (holdsSwipes, held) = (true, read.held)
-        swipes.take(read.rows, held: held, root: runtime.root) { element($0, $1) }
+        holdsSwipes = true
+        swipes.take(read.rows, held: read.held) { element($0, $1) }
     }
 
     func followSwipes(wake: () -> Void) {
         guard usesSwipes, !holdsSwipes, let read = ask([.string("swipes")]).flatMap(LoomRustSwipe.read) else { return }
-        held = read.held
         if read.rows.allSatisfy(swipes.holds) {
-            swipes.take(read.rows, held: held, root: nil) { _, _ in nil }
+            swipes.take(read.rows, held: read.held) { _, _ in nil }
         } else { wake() }
     }
 
@@ -514,7 +513,7 @@ final class RustHostedPage: ElementBodies, HostTextCache {
     func slidePins(_ command: [Value], _ state: LoomRowPinState) -> Bool { !pins.isEmpty && state.present(observe(command), pins: pins) != nil && tick() }
 
     func placePins(_ state: LoomRowPinState, scale: CGFloat, _ shift: (Element) -> CGFloat?) -> Bool {
-        pins.isEmpty || slidePins(state.projection(pins, scale: scale, shift: shift), state)
+        pins.isEmpty ? !collectingPins || tick() : slidePins(state.projection(pins, scale: scale, shift: shift), state)
     }
 
     private func path(_ element: Element) -> [Value]? { var known: [ObjectIdentifier: [Value]] = [:]; return runtime.pagePath(to: element, &known) }
@@ -968,7 +967,10 @@ extension Screen {
         guard held.startSlides(), held.giveDrafts(of: self), held.giveFound(of: self), held.giveRaised(of: self),
               held.uncover(type.spoilers) else { return failure("rows") }
         runtime.retirePageRows()
-        if let pins = painter.rowPins, !pins.update(self, on: held, again: step) { return failure("pinned views") }
+        if let pins = painter.rowPins {
+            defer { held.collectingPins = false }
+            guard pins.update(self, on: held, again: { held.collectingPins = true; return step() }) else { return failure("pinned views") }
+        }
         guard held.conceal(in: self, flights: painter.flights), held.giveHolds() else { return failure("views that the app hides or holds") }
         painter.pulses.removeSettled(at: time)
         guard held.followHost(painter.pulses), held.giveGlassPresses(of: self) else { return failure("effects") }
