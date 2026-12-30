@@ -107,6 +107,35 @@ impl View {
             .collect()
     }
 
+    fn assert_keys(&self, rows: &[Row], key_expr: &str) {
+        let observed = self.rows();
+        assert_eq!(observed.len(), rows.len(), "{key_expr}: observed key count");
+        let values = self.page.session().values();
+        let matches_key = |value: Value, expected: Key| match (value, expected) {
+            (Value::Null, Key::Null) => true,
+            (Value::Int(actual), Key::Int(expected)) => actual == expected,
+            (Value::Double(actual), Key::Double(expected)) => actual.to_bits() == expected,
+            (Value::String(actual), Key::Text(expected)) => values.text(Value::String(actual)).unwrap() == expected,
+            _ => false,
+        };
+        for ((observed, _), expected) in observed.iter().zip(rows) {
+            let matches = match key_expr {
+                "r.id" => matches_key(*observed, expected.id),
+                "[r.id, 1]" => match *observed {
+                    Value::List(range) => {
+                        let list = values.list(range).unwrap();
+                        list.len() == 2
+                            && matches_key(list[0], expected.id)
+                            && list[1] == Value::Int(1)
+                    }
+                    _ => false,
+                }
+                _ => unreachable!(),
+            };
+            assert!(matches, "{key_expr}: observed key {observed:?} does not match {expected:?}");
+        }
+    }
+
     fn frames(&self) -> Vec<Frame> {
         let session = self.page.session();
         (0..session.instances().len())
@@ -201,6 +230,7 @@ fn keyed_rows_follow_random_edits_and_reuse_first_matching_rows() {
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(12);
+    assert!(seeds > 0, "LIST_DIFF_FUZZ_SEEDS must be positive");
     for key in ["r.id", "[r.id, 1]"] {
         let data = fixture(key);
         for trust in [Trust::Untrusted, Trust::App] {
@@ -238,6 +268,7 @@ fn keyed_rows_follow_random_edits_and_reuse_first_matching_rows() {
                     view.set(&rows);
                     view.show();
                     let after = view.rows();
+                    view.assert_keys(&rows, key);
                     assert_eq!(
                         after.len(),
                         rows.len(),
