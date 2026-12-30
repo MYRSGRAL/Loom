@@ -3845,7 +3845,7 @@ fn a_host_clock_fires_only_the_live_timer_and_keeps_the_actions_in_rust() {
         Rect()
     "#);
     let start = || ask(page, &[text("send"), int(1), list(&[int(1), text("go"), list(&[])]), vec![2]]).unwrap();
-    let fire = |timer| ask(page, &[text("tick"), int(timer)]);
+    let fire = |timer| ask(page, &[text("tick"), int(timer), int(1)]);
     let value = || ask(page, &[text("read"), int(0)]).unwrap();
     let timers = || ask(page, &[text("timers")]).unwrap();
     let scheduled = start();
@@ -3864,6 +3864,58 @@ fn a_host_clock_fires_only_the_live_timer_and_keeps_the_actions_in_rust() {
     ask(page, &[text("cancel")]).unwrap();
     assert!(fire(5).is_none());
     assert_eq!(value(), int(4));
+    assert!(crate::free(page));
+}
+
+#[test]
+fn a_page_runs_its_clocks_by_the_time_of_the_host() {
+    let page = motion_tests::test_page(r#"
+        import time
+        state open = false
+        state ticks = 0 from time.tick(100, 0, 0, !open)
+        state now = 0 from time.now(1000, !open)
+        state woke = 0
+        state late = 0 from time.tick(50, 1, 0, open)
+        on nap() { let _ = await time.sleep(50); woke += 1 }
+        on later() { after(5) { open = true } }
+        Rect()
+    "#);
+    let at = |now, wall| list(&[num(now), num(wall)]);
+    let send = |time, event: &[Vec<u8>], hosted: u8| ask(page, &[text("send"), time, list(event), vec![hosted]]).unwrap();
+    let run = |time, name, hosted| send(time, &[int(1), text(name), list(&[])], hosted);
+    let read = |slot| ask(page, &[text("read"), int(slot)]).unwrap();
+    let sleeping = || ask(page, &[text("sleeping")]).unwrap()[0];
+    let waits = |reply: &[u8], due: f64| {
+        let deadline = f64::from_le_bytes(reply[reply.len() - 8..].try_into().unwrap());
+        assert!(deadline == due || (deadline - due).abs() < 1e-4, "{deadline} {due}");
+    };
+    let suspend = |keeps: u8| ask(page, &[text("suspend"), vec![keeps]]).unwrap();
+    let resume = |time| ask(page, &[text("resume"), time]).unwrap();
+    let wake = [int(2), int(0)];
+
+    waits(&suspend(1), f64::INFINITY);
+    waits(&resume(at(10., 1000.25))[..12], 10.1);
+    assert_eq!((read(1), read(2)), (int(0), num(1000.25)));
+    waits(&send(at(10.1, 1000.35), &wake, 1)[..12], 10.2);
+    assert_eq!((read(1), read(2)), (int(1), num(1000.25)));
+    send(at(10.12, 5000.5), &[int(13)], 1);
+    assert_eq!((read(1), read(2)), (int(1), num(5000.5)), "the host says that the clock was set");
+    run(at(10.13, 5000.51), "nap", 1);
+    assert_eq!((read(3), sleeping()), (int(0), 1));
+    send(at(10.21, 5000.59), &wake, 1);
+    assert_eq!((read(1), read(3), sleeping()), (int(2), int(1), 0));
+
+    waits(&suspend(2), f64::INFINITY);
+    waits(&resume(at(20., 5010.4))[..12], 20.1);
+    assert_eq!((read(1), read(2)), (int(2), num(5010.4)), "a hidden page goes on");
+    suspend(1);
+    resume(at(30., 5020.4));
+    assert_eq!(read(1), int(0), "a stopped page starts again");
+
+    run(at(30., 5020.4), "later", 2);
+    waits(&ask(page, &[text("tick"), int(1), at(35., 5025.4)]).unwrap()[..12], 35.05);
+    waits(&send(at(35.06, 5025.46), &wake, 2)[..12], f64::INFINITY);
+    assert_eq!((read(4), read(3)), (int(1), int(1)));
     assert!(crate::free(page));
 }
 
@@ -5413,6 +5465,86 @@ fn scrolling_across_a_list_edit_only_sends_records_entering_the_window() {
         assert!(added > 0 && added < next.len());
         assert_eq!(records(&packet), added);
         old = next;
+    }
+    assert!(crate::free(page));
+}
+
+#[test]
+fn rows_that_share_a_large_list_are_kept_when_only_the_window_moves() {
+    let page = motion_tests::test_page(r#"
+        state rows = []
+        state y = 0
+        ScrollView(offset: $y) { List(spacing: 0) {
+            for n in range(200) key n { HStack(spacing: 0) {
+                for shared, k in map(range(8), i => rows) key k { Rect().frame(width: 9, height: 9).id("cell \(n) \(k)") }
+            }.frame(height: 20) }
+        } }
+    "#);
+    let send = |slot, value| ask(page, &[text("send"), int(1), list(&[int(0), int(slot), value])]).unwrap();
+    let surface = list(&[100, 200, 1, 1, 1, 0, 0, 0].map(int));
+    let options = list(&[vec![1], vec![1], vec![1], int(250), int(16384), int(64), vec![1], list(&[])]);
+    let cells = |packet: &[u8]| packet.windows(5).filter(|part| *part == b"cell ").count();
+    let shown = || super::with_page_snapshot(page, |s| {
+        let all = s.session.instances();
+        all.iter().filter(|i| i.parent.is_some_and(|at| s.session.lazy_rows(all[at as usize].identity).is_some())).map(|i| i.row_index).collect::<Vec<_>>()
+    }).unwrap();
+    send(0, rows(2000));
+    ask(page, &[text("render"), surface.clone(), list(&[])]).unwrap();
+    let scroll = super::with_page_snapshot(page, |s| {
+        s.session.instances().iter().find(|i| i.kind == loom_runtime::layout::tree::Kind::Scroll as u8).unwrap().node.0
+    }).unwrap();
+    let mut old = shown();
+    let mut packet = super::queries::query(page, &[Input::Text("hostElements"), Input::Null]).unwrap();
+    assert_eq!(cells(&packet), 8 * old.len());
+    for offset in [100, 120, 180, 300] {
+        let change = list(&[int(scroll as usize), vec![0], int(0), int(offset), int(0), int(0), int(0), int(0), vec![1], vec![1]]);
+        ask(page, &[text("place"), surface.clone(), options.clone(), list(&[change]), list(&[]), vec![1], int(0), int(0)]).unwrap();
+        send(1, int(offset));
+        let next = shown();
+        let revision = i64::from_le_bytes(packet[16..24].try_into().unwrap());
+        packet = super::queries::query(page, &[Input::Text("hostElements"), Input::Int(revision)]).unwrap();
+        let added = next.iter().filter(|row| !old.contains(row)).count();
+        assert!(added < next.len());
+        assert_eq!(cells(&packet), 8 * added);
+        old = next;
+    }
+    assert!(crate::free(page));
+}
+
+#[test]
+fn elements_are_sent_again_only_when_their_own_list_changes() {
+    let page = motion_tests::test_page(r#"
+        state a = []
+        state b = []
+        state order = 0
+        VStack {
+            for shared, k in (order == 0 ? [a, b] : (order == 1 ? [b, a] : [a, a])) key k {
+                for n in range(3) key n { Rect().frame(width: 9, height: 9).id("cell \(k) \(n)") }
+            }
+        }
+    "#);
+    let send = |slot, value| ask(page, &[text("send"), int(1), list(&[int(0), int(slot), value])]).unwrap();
+    let mut since = Input::Null;
+    let mut sent = || {
+        let packet = super::queries::query(page, &[Input::Text("hostElements"), since]).unwrap();
+        since = Input::Int(i64::from_le_bytes(packet[16..24].try_into().unwrap()));
+        [b"cell 0", b"cell 1"].map(|cell| packet.windows(6).filter(|part| part == cell).count())
+    };
+    send(0, rows(300));
+    send(1, rows(400));
+    assert_eq!(sent(), [3, 3]);
+    for (changes, expected) in [
+        (vec![(2, int(1))], [3, 3]),
+        (vec![(2, int(0))], [3, 3]),
+        (vec![(2, int(2))], [0, 3]),
+        (vec![(2, int(0))], [0, 3]),
+        (vec![(0, rows(301))], [3, 0]),
+        (vec![(0, rows(300)), (0, rows(301))], [0, 0]),
+        (vec![(0, rows(400))], [3, 0]),
+        (vec![(2, int(1))], [0, 0]),
+    ] {
+        changes.into_iter().for_each(|(slot, value)| { send(slot, value); });
+        assert_eq!(sent(), expected);
     }
     assert!(crate::free(page));
 }
