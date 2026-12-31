@@ -229,8 +229,6 @@ fn inline_declarations(css: &str) -> impl Iterator<Item = Cow<'_, str>> {
     })
 }
 
-// CSS function names are ASCII case-insensitive. Keep the SVG attribute parser
-// case-sensitive by normalizing only inline declarations, before the two merge.
 fn inline_transform(value: &str) -> Cow<'_, str> {
     const FUNCTIONS: [&str; 10] = [
         "matrix",
@@ -340,7 +338,6 @@ pub(crate) fn apply_inline_style<'a>(
 fn apply_owned(cleaned: &str, out: &mut Attributes, warnings: &mut Vec<String>) {
     let mut own = Attributes::default();
     apply_cleaned(cleaned, Text::Borrowed, &mut own, warnings);
-    // A normalized transform already owns its text, unlike slices of cleaned.
     if let Some(Text::Shared(css)) = own.text(Name::Transform) {
         out.set(Name::Transform, Text::Shared(Rc::clone(css)));
         own.remove(Name::Transform);
